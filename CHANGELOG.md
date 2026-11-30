@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **BREAKING** **`hdbconnect-mcp`**: `JwtValidator::new` now returns `Result` and rejects an empty HS secret (`jsonwebtoken` 11.1 → 12.0)
+
+### Security
+
+- **Dependencies**: Fix `RUSTSEC-2026-0620` by moving to `curve25519-dalek` 5.1.0; drop the obsolete `RUSTSEC-2026-0387` ignore
+
 ## [0.5.0] - 2026-11-16
 
 ### Changed

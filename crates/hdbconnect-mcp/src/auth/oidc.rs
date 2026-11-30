@@ -152,7 +152,7 @@ impl OidcClient {
         // Initial JWKS fetch
         jwks_cache.refresh().await?;
 
-        let jwt_validator = JwtValidator::new(jwt_config, Some(jwks_cache));
+        let jwt_validator = JwtValidator::new(jwt_config, Some(jwks_cache))?;
 
         tracing::info!("OIDC discovery complete");
 
@@ -179,7 +179,7 @@ impl OidcClient {
         // Initial JWKS fetch
         jwks_cache.refresh().await?;
 
-        let jwt_validator = JwtValidator::new(jwt_config, Some(jwks_cache));
+        let jwt_validator = JwtValidator::new(jwt_config, Some(jwks_cache))?;
 
         tracing::info!("OIDC client created with explicit JWKS URI");
 

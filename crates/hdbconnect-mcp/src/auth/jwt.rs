@@ -27,17 +27,23 @@ impl std::fmt::Debug for JwtValidator {
 }
 
 impl JwtValidator {
-    #[must_use]
-    pub fn new(config: JwtConfig, jwks_cache: Option<Arc<JwksCache>>) -> Self {
+    /// Builds a validator, preparing the HMAC key if the config carries one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AuthError::Config`] if the configured HS secret is rejected, e.g. when empty.
+    pub fn new(config: JwtConfig, jwks_cache: Option<Arc<JwksCache>>) -> Result<Self> {
         let hs_key = config
             .hs_secret
             .as_ref()
-            .map(|s| DecodingKey::from_secret(s.as_bytes()));
-        Self {
+            .map(|s| DecodingKey::from_secret(s.as_bytes()))
+            .transpose()
+            .map_err(|e| AuthError::Config(format!("invalid HS secret: {e}")))?;
+        Ok(Self {
             config,
             jwks_cache,
             hs_key,
-        }
+        })
     }
 
     pub async fn validate(&self, token: &str) -> Result<JwtClaims> {
@@ -121,7 +127,7 @@ mod tests {
         encode(
             &Header::new(jsonwebtoken::Algorithm::HS256),
             claims,
-            &EncodingKey::from_secret(secret.as_bytes()),
+            &EncodingKey::from_secret(secret.as_bytes()).unwrap(),
         )
         .unwrap()
     }
@@ -143,7 +149,7 @@ mod tests {
             ..Default::default()
         };
 
-        let validator = JwtValidator::new(config, None);
+        let validator = JwtValidator::new(config, None).unwrap();
 
         let claims = TestClaims {
             sub: "user123".to_string(),
@@ -171,7 +177,7 @@ mod tests {
             ..Default::default()
         };
 
-        let validator = JwtValidator::new(config, None);
+        let validator = JwtValidator::new(config, None).unwrap();
 
         let claims = TestClaims {
             sub: "user123".to_string(),
@@ -197,7 +203,7 @@ mod tests {
             ..Default::default()
         };
 
-        let validator = JwtValidator::new(config, None);
+        let validator = JwtValidator::new(config, None).unwrap();
 
         let claims = TestClaims {
             sub: "user123".to_string(),
@@ -222,7 +228,7 @@ mod tests {
             ..Default::default()
         };
 
-        let validator = JwtValidator::new(config, None);
+        let validator = JwtValidator::new(config, None).unwrap();
 
         let claims = TestClaims {
             sub: "user123".to_string(),
@@ -249,7 +255,7 @@ mod tests {
             ..Default::default()
         };
 
-        let validator = JwtValidator::new(config, None);
+        let validator = JwtValidator::new(config, None).unwrap();
 
         let claims = TestClaims {
             sub: "user123".to_string(),
@@ -276,7 +282,7 @@ mod tests {
             ..Default::default()
         };
 
-        let validator = JwtValidator::new(config, None);
+        let validator = JwtValidator::new(config, None).unwrap();
 
         let claims = TestClaims {
             sub: "user123".to_string(),
@@ -301,9 +307,19 @@ mod tests {
             ..Default::default()
         };
 
-        let validator = JwtValidator::new(config, None);
+        let validator = JwtValidator::new(config, None).unwrap();
         let result = validator.validate("not.a.valid.token").await;
 
         assert_matches!(result, Err(AuthError::InvalidToken));
+    }
+
+    #[test]
+    fn test_empty_hs_secret_rejected() {
+        let config = JwtConfig {
+            hs_secret: Some(String::new()),
+            ..Default::default()
+        };
+
+        assert_matches!(JwtValidator::new(config, None), Err(AuthError::Config(_)));
     }
 }
