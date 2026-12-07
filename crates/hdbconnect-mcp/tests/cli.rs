@@ -1,7 +1,6 @@
 //! Regression tests that run the server binary with an isolated environment.
 
 #![expect(
-    clippy::expect_used,
     clippy::unwrap_used,
     reason = "integration test helpers fail by panicking"
 )]
@@ -319,6 +318,10 @@ fn server_info_and_tools_describe_this_server() {
 }
 
 #[cfg(unix)]
+#[expect(
+    clippy::expect_used,
+    reason = "integration test helpers fail by panicking"
+)]
 fn assert_exits_cleanly_on(signal: &str, command: &mut Command) {
     let mut child = command.spawn().unwrap();
     // Kept open so that only the signal can end a stdio server.

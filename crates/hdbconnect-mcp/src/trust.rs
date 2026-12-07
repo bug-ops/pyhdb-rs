@@ -127,12 +127,21 @@ fn is_intact(directory: &Path, anchors: &[CertificateDer<'static>]) -> bool {
         })
 }
 
+#[cfg(unix)]
+fn owner_only_directory() -> tempfile::Builder<'static, 'static> {
+    let mut builder = tempfile::Builder::new();
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    builder
+}
+
+#[cfg(not(unix))]
+fn owner_only_directory() -> tempfile::Builder<'static, 'static> {
+    tempfile::Builder::new()
+}
+
 fn write_anchors(anchors: &[CertificateDer<'static>]) -> Result<TempDir> {
     let failed = |e: std::io::Error| ConfigError::unusable("cannot write the trust anchors", e);
-    let mut builder = tempfile::Builder::new();
-    #[cfg(unix)]
-    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
-    let directory = builder.tempdir().map_err(failed)?;
+    let directory = owner_only_directory().tempdir().map_err(failed)?;
     for (index, anchor) in anchors.iter().enumerate() {
         std::fs::write(anchor_path(directory.path(), index), anchor).map_err(failed)?;
     }

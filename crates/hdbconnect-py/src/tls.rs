@@ -222,15 +222,26 @@ fn anchor_file(index: usize) -> String {
     format!("{index}.cer")
 }
 
+#[cfg(unix)]
+fn owner_only_directory() -> tempfile::Builder<'static, 'static> {
+    let mut builder = tempfile::Builder::new();
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    builder
+}
+
+#[cfg(not(unix))]
+fn owner_only_directory() -> tempfile::Builder<'static, 'static> {
+    tempfile::Builder::new()
+}
+
 fn write_anchors(anchors: &[CertificateDer<'static>]) -> Result<TempDir, PyHdbError> {
     let failed = |e: std::io::Error| {
         PyHdbError::interface(format!("cannot store trust anchors temporarily: {e}"))
     };
-    let mut builder = tempfile::Builder::new();
-    builder.prefix("pyhdb-trust-");
-    #[cfg(unix)]
-    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
-    let directory = builder.tempdir().map_err(failed)?;
+    let directory = owner_only_directory()
+        .prefix("pyhdb-trust-")
+        .tempdir()
+        .map_err(failed)?;
     for (index, anchor) in anchors.iter().enumerate() {
         std::fs::write(directory.path().join(anchor_file(index)), anchor).map_err(failed)?;
     }
@@ -441,13 +452,6 @@ mod tests {
         let dir = TempDir::new().unwrap();
         std::fs::write(dir.path().join("a.crt"), DER).unwrap();
         let missing = dir.path().join("missing");
-        let resolve = || {
-            TlsMode::Verify(vec![
-                TrustSource::Directory(dir.path().into()),
-                TrustSource::SystemRoots,
-            ])
-            .resolve()
-        };
         let both = TlsMode::Verify(vec![
             TrustSource::Directory(dir.path().into()),
             TrustSource::Directory(missing.clone()),
@@ -459,6 +463,13 @@ mod tests {
         {
             let dangling = dir.path().join("b.pem");
             std::os::unix::fs::symlink(&missing, &dangling).unwrap();
+            let resolve = || {
+                TlsMode::Verify(vec![
+                    TrustSource::Directory(dir.path().into()),
+                    TrustSource::SystemRoots,
+                ])
+                .resolve()
+            };
             assert_matches!(resolve(), Err(PyHdbError::Interface(m)) if m.contains(&named(&dangling)));
         }
     }
