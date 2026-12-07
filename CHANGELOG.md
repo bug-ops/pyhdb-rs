@@ -7,8 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Docs**: draft specification set in `specs/` covering all three crates and planned features (#315)
+
 ### Changed
 
+- **CI**: skip lint, build and test jobs for documentation-only changes (#315)
 - **BREAKING** **`hdbconnect-mcp`**: `JwtValidator::new` now returns `Result` and rejects an empty HS secret (`jsonwebtoken` 11.1 → 12.0) (#241)
 
 ### Security

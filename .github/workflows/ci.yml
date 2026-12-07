@@ -17,8 +17,54 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Docs-only changes skip the build and test jobs. A workflow-level paths filter
+  # would leave the required "CI Gate" check pending, so jobs are skipped instead.
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - name: Classify changed files
+        id: filter
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+        run: |
+          names='.filename, (.previous_filename // empty)'
+          # Any doubt (API error, empty or truncated list) means a full run.
+          if [[ -n "$PR" ]]; then
+            files=$(gh api --paginate "repos/$REPO/pulls/$PR/files" --jq ".[] | $names") || files=""
+            limit=3000
+          else
+            files=$(gh api "repos/$REPO/compare/$BEFORE...$AFTER" --jq ".files[] | $names") || files=""
+            limit=300
+          fi
+          code=false
+          if [[ -z "$files" || $(wc -l <<<"$files") -ge $limit ]]; then
+            code=true
+          else
+            while IFS= read -r file; do
+              case "$file" in
+                *.md | specs/* | LICENSE* | .github/ISSUE_TEMPLATE/*) ;;
+                *) code=true ;;
+              esac
+            done <<<"$files"
+          fi
+          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+
   lint-rust-fmt:
     name: Lint Rust (fmt)
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -35,6 +81,8 @@ jobs:
 
   lint-rust-clippy:
     name: Lint Rust (clippy)
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -54,6 +102,8 @@ jobs:
 
   lint-python:
     name: Lint Python
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -351,6 +401,7 @@ jobs:
     name: CI Gate
     if: always()
     needs:
+      - changes
       - lint-rust-fmt
       - lint-rust-clippy
       - lint-python
@@ -370,6 +421,8 @@ jobs:
 
   msrv:
     name: MSRV Check
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

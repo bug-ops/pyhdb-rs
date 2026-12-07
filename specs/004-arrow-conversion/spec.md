@@ -1,0 +1,174 @@
+---
+aliases:
+  - Arrow Conversion
+tags:
+  - sdd
+  - spec
+  - arrow
+created: 2026-12-07
+status: draft
+related:
+  - "[[constitution]]"
+  - "[[004-arrow-conversion/plan|plan]]"
+---
+
+# Capability: HANA to Arrow conversion (`hdbconnect-arrow`)
+
+> [!info] Metadata
+> **Baseline**: version 0.5.0, commit bc9eea8
+> **Evidence**: current behavior below comes from code reading unless an issue states otherwise; no live HANA was available.
+
+## 1. Overview
+
+### Problem Statement
+
+Analytics users need HANA result sets as Arrow data without a SAP client or row-by-row Python conversion.
+
+### Goal
+
+Every supported HANA column converts to a documented Arrow type with values preserved, in batches of bounded size.
+
+### Out of Scope
+
+Arrow to HANA ingestion (#273), vector types ([[002-hana-vector-types-support/spec|002]]), transport and connection handling.
+
+## 2. User Stories
+
+### US-001: Columnar fetch
+
+AS A data engineer
+I WANT result sets as `RecordBatch` values with a matching schema
+SO THAT I can analyze them without type surprises
+
+```
+GIVEN a result set with N rows and a batch size B
+WHEN it is converted
+THEN batches of at most B rows contain all N rows in order
+```
+
+## 3. Functional Requirements
+
+### FR-001
+
+WHEN a schema is derived from result metadata THE SYSTEM SHALL name each field by its display name (column name when empty), keep nullability, and use the mapping in section 5.
+
+**Priority**: must
+
+### FR-002
+
+WHEN rows are appended THE SYSTEM SHALL emit a batch each time the batch size is reached and the remainder on flush.
+
+**Priority**: must
+
+### FR-003
+
+IF a value cannot be represented in its target type (overflow, range, unexpected variant) THEN THE SYSTEM SHALL return a typed `ArrowConversionError` and SHALL NOT wrap, truncate or format it as debug text.
+
+**Priority**: must
+
+### FR-004
+
+WHEN a row's column count differs from the schema THE SYSTEM SHALL return a schema mismatch error.
+
+**Priority**: must
+
+### FR-005
+
+WHEN a caller supplies any valid Arrow schema THE SYSTEM SHALL either convert or return an error; it SHALL NOT panic.
+
+**Priority**: must
+
+### FR-006
+
+WHEN a LOB column is converted THE SYSTEM SHALL materialize its full content, and SHALL fail if a configured `max_lob_bytes` is exceeded.
+
+**Priority**: must
+
+### FR-007
+
+WHEN a column type has no mapping THE SYSTEM SHALL report the unsupported type rather than guess one.
+
+**Priority**: should
+
+## 4. Non-Functional Requirements
+
+### NFR-PERF-001
+
+Conversion memory is proportional to one batch. Benchmarks live in `benches/conversion.rs`.
+
+### NFR-MNT-001
+
+Conversion is testable offline through `RowLike` and `MockRow` (feature `test-utils`).
+
+## 5. Data Model
+
+| HANA type | Arrow type |
+|-----------|------------|
+| TINYINT | UInt8 |
+| SMALLINT / INT / BIGINT | Int16 / Int32 / Int64 |
+| REAL / DOUBLE | Float32 / Float64 |
+| DECIMAL(p, s) | Decimal128(p, s), p capped at 38 |
+| BOOLEAN | Boolean |
+| CHAR, NCHAR, VARCHAR, NVARCHAR, SHORTTEXT, ALPHANUM, STRING | Utf8 |
+| BINARY, VARBINARY, GEOMETRY, POINT | Binary |
+| CLOB, NCLOB, TEXT | LargeUtf8 |
+| BLOB | LargeBinary |
+| DAYDATE | Date32 |
+| SECONDTIME | Time64(Nanosecond) |
+| SECONDDATE, LONGDATE | Timestamp(Nanosecond, no zone) |
+| FIXED8 / FIXED12 / FIXED16 | intended: Decimal128; current: FixedSizeBinary (#263) |
+
+`BatchConfig`: `batch_size` (default 65536, presets 1024 and 131072), string and binary capacity hints, `coerce_types`, `max_lob_bytes`.
+
+## 6. Edge Cases and Error Handling
+
+| Scenario | Expected Behavior |
+|----------|-------------------|
+| Empty result | Schema with no batches |
+| NULL in any type | Arrow null |
+| Dates outside the nanosecond timestamp range (about 1677 to 2262), such as `9999-12-31` | Exact value or error. [NEEDS CLARIFICATION: error, or a coarser time unit] |
+| DECIMAL without a fixed scale (floating decimal, SMALLDECIMAL) | Fraction preserved. [NEEDS CLARIFICATION: what precision and scale the driver reports, and the target type] |
+| Value with more fraction digits than the column scale | Error, not truncation |
+| BSTRING, BINTEXT | Binary-compatible mapping (#313) |
+
+## 7. Current Gaps
+
+| Gap | Requirement | Evidence | Reference |
+|-----|-------------|----------|-----------|
+| FIXED8/12/16 decimals cannot be converted | FR-001 | observed with mock | #263 |
+| Panics on some valid schemas | FR-005 | code reading | #299 |
+| Unknown types fall back to Utf8 | FR-007 | code reading | #313 |
+| Async CLOB, NCLOB, BLOB materialization returns "not yet supported"; `max_lob_bytes` has no effect on it | FR-006 | code reading | #316 |
+| Timestamp nanoseconds are computed with unchecked arithmetic | FR-003 | code reading | #317 |
+| Non-string values in a Utf8 column are appended as debug text | FR-003 | code reading | #318 |
+| Decimal scale-down divides without reporting lost digits | FR-003 | code reading | #319 |
+| Duplicated type dispatch; unused parallel models | maintainability | code reading | #300, #308, #310 |
+
+## 8. Success Criteria
+
+| ID | Metric | Target |
+|----|--------|--------|
+| SC-001 | Round trip of every mapped type against HANA | Values identical |
+| SC-002 | Panics under property tests of schema and value combinations | 0 |
+
+## 9. Agent Boundaries
+
+### Always
+- Add offline tests for each type change
+
+### Ask First
+- Changing a type mapping or a public error variant
+
+### Never
+- Substitute a default value for an unconvertible one
+
+## 10. Open Questions
+
+- [NEEDS CLARIFICATION: markers in section 6]
+- [NEEDS CLARIFICATION: intended meaning of `coerce_types`]
+
+## 11. See Also
+
+- [[004-arrow-conversion/plan|plan]]
+- [[005-python-dbapi/spec|Python DB-API]]
+- [[MOC-specs]]

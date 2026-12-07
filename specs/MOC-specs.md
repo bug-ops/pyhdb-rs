@@ -1,0 +1,38 @@
+---
+aliases:
+  - Specifications Index
+tags:
+  - moc
+  - sdd
+created: 2026-12-07
+status: moc
+---
+
+# Specifications
+
+> [!abstract]
+> Index of all pyhdb-rs specifications (baseline 0.5.0). Requirements state intended behavior. "Current Gaps" sections record known differences with their evidence; a requirement without a listed gap is not thereby verified.
+
+## Foundation
+
+- [[constitution]]: non-negotiable principles
+- [[nfr]]: project-wide quality requirements
+- [[roadmap]]: open issues in delivery order
+
+## Capabilities (existing functionality)
+
+| ID | Capability | Documents |
+|----|------------|-----------|
+| 004 | Arrow conversion | [[004-arrow-conversion/spec\|spec]], [[004-arrow-conversion/plan\|plan]] |
+| 005 | Python synchronous driver | [[005-python-dbapi/spec\|spec]], [[005-python-dbapi/plan\|plan]] |
+| 006 | Python async and pool | [[006-python-async-and-pool/spec\|spec]], [[006-python-async-and-pool/plan\|plan]] |
+| 007 | MCP tools and guardrails | [[007-mcp-tools-and-guardrails/spec\|spec]], [[007-mcp-tools-and-guardrails/plan\|plan]] |
+| 008 | MCP server runtime | [[008-mcp-server-runtime/spec\|spec]], [[008-mcp-server-runtime/plan\|plan]] |
+
+## Feature changes (planned)
+
+| ID | Feature | Issue | Extends | Documents |
+|----|---------|-------|---------|-----------|
+| 001 | Async parameter binding | #267 | 006 | [[001-async-cursor-parameter-binding/spec\|spec]], [[001-async-cursor-parameter-binding/plan\|plan]], [[001-async-cursor-parameter-binding/tasks\|tasks]] |
+| 002 | HANA vector types | #268 | 004, 005, 007 | [[002-hana-vector-types-support/spec\|spec]], [[002-hana-vector-types-support/plan\|plan]], [[002-hana-vector-types-support/tasks\|tasks]] |
+| 003 | MCP view and schema discovery | #269 | 007 | [[003-mcp-view-and-schema-discovery/spec\|spec]], [[003-mcp-view-and-schema-discovery/plan\|plan]], [[003-mcp-view-and-schema-discovery/tasks\|tasks]] |
