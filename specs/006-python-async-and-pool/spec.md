@@ -125,10 +125,10 @@ THE SYSTEM SHALL report `size`, `available` and `max_size`, and expose public na
 |-----|-------------|----------|-----------|
 | No parameter binding | spec 001 | code reading | #267 |
 | `min_idle` has no effect | FR-004 | code reading | #308 |
-| Recycle runs a validation query only; session state is not reset | FR-005 | code reading | not filed |
+| Recycle runs a validation query only; session state is not reset | FR-005 | code reading | #320 |
 | Stubs and module names disagree with the extension | FR-009 | observed | #297, #306 |
 | `create_pool` import documented but missing | FR-009 | observed | #296 |
-| `aio` module docstring says async Arrow loads all rows, the code streams through a bounded channel | documentation | code reading | not filed |
+| `aio` module docstring says async Arrow loads all rows, the code streams through a bounded channel | documentation | code reading | #321 |
 | Password in builder `repr` | NFR-SEC-001 | code reading | #252 |
 | Release outside runtime aborts | NFR-REL-001 | observed with mock | #261 |
 

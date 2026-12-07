@@ -138,10 +138,10 @@ Conversion is testable offline through `RowLike` and `MockRow` (feature `test-ut
 | FIXED8/12/16 decimals cannot be converted | FR-001 | observed with mock | #263 |
 | Panics on some valid schemas | FR-005 | code reading | #299 |
 | Unknown types fall back to Utf8 | FR-007 | code reading | #313 |
-| Async CLOB, NCLOB, BLOB materialization returns "not yet supported"; `max_lob_bytes` has no effect on it | FR-006 | code reading | not filed |
-| Timestamp nanoseconds are computed with unchecked arithmetic | FR-003 | code reading | not filed |
-| Non-string values in a Utf8 column are appended as debug text | FR-003 | code reading | not filed |
-| Decimal scale-down divides without reporting lost digits | FR-003 | code reading | not filed |
+| Async CLOB, NCLOB, BLOB materialization returns "not yet supported"; `max_lob_bytes` has no effect on it | FR-006 | code reading | #316 |
+| Timestamp nanoseconds are computed with unchecked arithmetic | FR-003 | code reading | #317 |
+| Non-string values in a Utf8 column are appended as debug text | FR-003 | code reading | #318 |
+| Decimal scale-down divides without reporting lost digits | FR-003 | code reading | #319 |
 | Duplicated type dispatch; unused parallel models | maintainability | code reading | #300, #308, #310 |
 
 ## 8. Success Criteria
