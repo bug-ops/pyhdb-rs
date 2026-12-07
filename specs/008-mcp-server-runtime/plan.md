@@ -44,11 +44,11 @@ graph TD
 
 | Decision | Choice | Rationale |
 |----------|--------|-----------|
-| Precedence | Optional flag values; merge layers once into a validated type | #256, #290, #286 |
+| Precedence | Optional flag values; merge layers once into a validated type | FR-001, #286, #330 |
 | Shutdown | One cancellation token for serving and signal handling | #283 |
 | Cache | Always present behind the provider trait, no-op when disabled | #305 |
 | Instrumentation | One wrapper around tool dispatch | #287 |
-| TLS | Install the `aws-lc-rs` provider at start | #246, #247 |
+| TLS | Install the `aws-lc-rs` provider at start and on pool creation | FR-013 |
 
 ## 3. Testing Strategy
 

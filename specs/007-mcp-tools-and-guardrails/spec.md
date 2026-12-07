@@ -18,6 +18,7 @@ related:
 > [!info] Metadata
 > **Baseline**: version 0.5.0, commit bc9eea8
 > **Nature**: requirements state intended behavior. Implementation status is not asserted except where section 7 lists a gap.
+> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA.
 
 ## 1. Overview
 
@@ -101,7 +102,7 @@ THE SYSTEM SHALL validate every caller-supplied identifier before use and handle
 
 ### FR-009
 
-WHEN a result value is returned THE SYSTEM SHALL encode it as JSON that preserves content: numbers exactly, temporal values as ISO 8601, binary as base64, LOBs as their content.
+WHEN a result value is returned THE SYSTEM SHALL encode it as JSON that preserves content: numbers exactly, temporal values as ISO 8601, binary as base64, LOBs as their content. A binary or LOB value above 1 MiB is returned as an object with `truncated`, `total_bytes` and the leading `data`. Row data of one response is limited to 8 MiB, and omitted rows set `truncated`.
 
 **Priority**: must
 
@@ -146,7 +147,7 @@ WHEN a request is cancelled or times out during a database exchange THE SYSTEM S
 | `ping` | none | status, latency |
 | `list_tables` | schema? | tables with type |
 | `describe_table` | table, schema? | columns |
-| `execute_sql` | sql, limit? | columns, rows, row_count |
+| `execute_sql` | sql, limit? | columns, rows, row_count, truncated |
 | `execute_dml` | sql, schema?, force? | operation, affected rows, status |
 | `list_procedures` | schema?, name_pattern? | procedures |
 | `describe_procedure` | procedure, schema? | parameters |
@@ -162,6 +163,7 @@ WHEN a request is cancelled or times out during a database exchange THE SYSTEM S
 | Caller `limit` above the server limit | Server limit applies |
 | Several statements in one request | Rejected |
 | Keywords inside literals or comments | Do not change classification |
+| `execute_dml` with `schema` | The statement runs in that schema; the session is not reused |
 
 ## 7. Current Gaps
 
@@ -170,14 +172,11 @@ WHEN a request is cancelled or times out during a database exchange THE SYSTEM S
 | Server reports the SDK name and version | FR-001 | observed | #270 |
 | Valid statements rejected by SQL checks | FR-008 | observed with mock | #284 |
 | `execute_sql` buffers whole results; caller limit raises the cap | FR-007 | code reading | #253 |
-| Temporal, binary and LOB values returned as debug strings | FR-009 | observed with mock | #280 |
-| DML with `schema` sends two statements | FR-004 | observed with mock | #281 |
-| Named parameters bound in alphabetical order; no OUT values; transaction left open on errors | FR-010 | code reading | #257, #285, #254 |
+| Named parameters bound in alphabetical order; no OUT values | FR-010 | code reading | #257, #285 |
 | Database errors hidden | FR-011 | observed with mock | #282 |
 | Missing table described as empty | FR-012 | observed with mock | #292 |
 | `name_pattern` ignored without schema | FR-001 | observed with mock | #291 |
 | No annotations or output schema | FR-013 | observed | #271 |
-| Panic on connection drop; broken connections kept | NFR-REL-001 | observed with mock | #278, #279 |
 | Raw identifier strings validated per handler; no fuzz tests | FR-008 | code reading | #301, #255 |
 
 ## 8. Success Criteria

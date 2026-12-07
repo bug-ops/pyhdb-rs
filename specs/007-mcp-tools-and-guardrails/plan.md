@@ -40,14 +40,14 @@ graph LR
 |----------|--------|-----------|
 | Identifiers | Parsed `Identifier` type | #301 |
 | Policy | One typed decision before any execution; only an approved request type can be executed | Uniform enforcement |
-| Values | Exhaustive match on driver values | #280 |
+| Values | Exhaustive match on driver values, with per-value and per-response size budgets | FR-009 |
 | Fetch | Incremental, stop at limit plus one | #253 |
-| Pool | Health-aware recycle and discard | #278, #279 |
+| Pool | Recycle rejects broken connections; `SessionLease` discards sessions with changed or unknown state | FR-014 |
 | Features | Additive; constructor signature independent of features | #305 |
 
 ## 3. Testing Strategy
 
-Policy unit tests, property and fuzz tests (#255), tool tests over a HANA stand-in (#314).
+Policy unit tests, property and fuzz tests (#255), tool tests over the HANA stand-in (`tests/e2e`).
 
 ## 4. Contracts
 

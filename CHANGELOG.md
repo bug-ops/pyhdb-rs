@@ -10,29 +10,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **Docs**: draft specification set in `specs/` covering all three crates and planned features (#315)
-- **Tests/CI**: in-repo HANA stand-in with end-to-end tests of the wheel and the MCP server, and an MCP image build job
+- **Tests/CI**: in-repo HANA stand-in with end-to-end tests of the wheel and the MCP server, and an MCP image build job (#336)
 
 ### Changed
 
 - **CI**: skip lint, build and test jobs for documentation-only changes (#315)
 - **BREAKING** **`hdbconnect-mcp`**: `JwtValidator::new` now returns `Result` and rejects an empty HS secret (`jsonwebtoken` 11.1 → 12.0) (#241)
-- **BREAKING** **`hdbconnect-arrow`**: `FIXED8/12/16` columns map to `Decimal128(p,s)` instead of `FixedSizeBinary`
-- **BREAKING** **`pyhdb-rs`**: `fetchone`/`fetchmany`/`fetchall` without a result set raise `ProgrammingError`
-- **BREAKING** **`pyhdb-rs`**: aware `datetime` parameters are converted to UTC; `time` with microseconds or `tzinfo` raises `DataError`
-- **BREAKING** **`hdbconnect-mcp`**: `load_config_from_path` is replaced by `load_config(path)`
-- **BREAKING** **`hdbconnect-mcp`**: configuration precedence is CLI flag > environment > config file > default
-- **BREAKING** **`hdbconnect-mcp`**: schema filter settings are merged per field across layers; an incomplete filter configuration fails startup
-- **BREAKING** **`hdbconnect-mcp`**: `QueryResult` has a new `truncated` field; responses are capped at 8 MiB
+- **BREAKING** **`hdbconnect-arrow`**: `FIXED8/12/16` columns map to `Decimal128(p,s)` instead of `FixedSizeBinary` (#336)
+- **BREAKING** **`pyhdb-rs`**: `fetchone`/`fetchmany`/`fetchall` without a result set raise `ProgrammingError` (#336)
+- **BREAKING** **`pyhdb-rs`**: aware `datetime` parameters are converted to UTC; `time` with microseconds or `tzinfo` raises `DataError` (#336)
+- **BREAKING** **`hdbconnect-mcp`**: `load_config_from_path` is replaced by `load_config(path)` (#336)
+- **BREAKING** **`hdbconnect-mcp`**: configuration precedence is CLI flag > environment > config file > default (#336)
+- **BREAKING** **`hdbconnect-mcp`**: schema filter settings are merged per field across layers; an incomplete filter configuration fails startup (#336)
+- **BREAKING** **`hdbconnect-mcp`**: `QueryResult` has a new `truncated` field; responses are capped at 8 MiB (#336)
 
 ### Fixed
 
-- **`hdbconnect-arrow`**: CLOB, NCLOB and BLOB values convert; out-of-range timestamps return an error instead of overflowing
-- **`pyhdb-rs`**: no process abort on parameterized execution or object teardown; DML/DDL and binary parameters work
-- **`pyhdb-rs`**: `execute_arrow` streams and propagates fetch errors; a failed `execute` no longer leaves previous rows
-- **`hdbconnect-mcp`**: failed or cancelled `call_procedure`/`execute_dml` transactions no longer return a dirty connection to the pool
-- **`hdbconnect-mcp`**: a timed-out or cancelled query no longer lets the next request read its reply; `--url` errors no longer print the password
-- **`hdbconnect-mcp`**: TLS connections and connection teardown no longer panic; the pool discards broken connections
-- **`hdbconnect-mcp`**: date, time, binary and LOB values, `execute_dml` with `schema`, environment variables and the Dockerfile work
+- **`hdbconnect-arrow`**: CLOB, NCLOB and BLOB values convert; out-of-range timestamps return an error instead of overflowing (#336)
+- **`pyhdb-rs`**: no process abort on parameterized execution or object teardown; DML/DDL and binary parameters work (#336)
+- **`pyhdb-rs`**: `execute_arrow` streams and propagates fetch errors; a failed `execute` no longer leaves previous rows (#336)
+- **`hdbconnect-mcp`**: failed or cancelled `call_procedure`/`execute_dml` transactions no longer return a dirty connection to the pool (#336)
+- **`hdbconnect-mcp`**: a timed-out or cancelled query no longer lets the next request read its reply; `--url` errors no longer print the password (#336)
+- **`hdbconnect-mcp`**: TLS connections and connection teardown no longer panic; the pool discards broken connections (#336)
+- **`hdbconnect-mcp`**: date, time, binary and LOB values, `execute_dml` with `schema`, environment variables and the Dockerfile work (#336)
 
 ### Security
 

@@ -18,6 +18,7 @@ related:
 > [!info] Metadata
 > **Baseline**: version 0.5.0, commit bc9eea8
 > **Evidence**: code reading unless an issue states otherwise.
+> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA.
 
 ## 1. Overview
 
@@ -27,7 +28,7 @@ related:
 
 ### Out of Scope
 
-Parameter binding is specified in [[001-async-cursor-parameter-binding/spec|001]]. Row fetch methods on `AsyncCursor` raise `NotSupportedError`.
+Parameter binding is specified in [[001-async-cursor-parameter-binding/spec|001]]. Row fetch methods on `AsyncCursor` raise `NotSupportedError`. Without parameters, `AsyncCursor.execute` and `callproc` accept queries, DML and DDL, update `description` and `rowcount` together, and reset them on failure.
 
 ## 2. User Stories
 
@@ -117,6 +118,7 @@ THE SYSTEM SHALL report `size`, `available` and `max_size`, and expose public na
 |----------|-------------------|
 | Database restart | Dead connections discarded, new ones created |
 | Release during active reader | [NEEDS CLARIFICATION: reject, drain or discard] |
+| `execute_arrow` on DML or DDL | Empty reader with no columns |
 | `ASYNC_AVAILABLE` false build | `aio` names are unusable with a clear error |
 
 ## 7. Current Gaps
@@ -130,7 +132,7 @@ THE SYSTEM SHALL report `size`, `available` and `max_size`, and expose public na
 | `create_pool` import documented but missing | FR-009 | observed | #296 |
 | `aio` module docstring says async Arrow loads all rows, the code streams through a bounded channel | documentation | code reading | #321 |
 | Password in builder `repr` | NFR-SEC-001 | code reading | #252 |
-| Release outside runtime aborts | NFR-REL-001 | observed with mock | #261 |
+| `ArrowConfig` cannot limit LOB size | [[004-arrow-conversion/spec\|004]] FR-006 | code reading | #329 |
 
 ## 8. Success Criteria
 

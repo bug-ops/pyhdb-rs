@@ -32,7 +32,8 @@ graph TD
 | Module | Role |
 |--------|------|
 | `connection/` | `Connection`, builders |
-| `cursor/` | Cursor state and execution |
+| `cursor/` | Cursor state, execution, parameter conversion (`params.rs`) |
+| `statement.rs` | Interpretation of server responses, shared by sync and async |
 | `reader/` | Arrow PyCapsule reader |
 | `types/` | Value conversion, statement cache |
 | `config.rs`, `tls.rs`, `utils/` | Configuration, TLS, URL parsing, validation |
@@ -43,17 +44,17 @@ graph TD
 
 | Decision | Choice | Rationale |
 |----------|--------|-----------|
-| Runtime context | Every driver future and drop runs inside the runtime | #260, #261 |
+| Runtime context | Every driver future runs on the runtime; stored driver values are dropped inside it (`InRuntime`) | Release on any thread is safe |
 | GIL | Convert arguments, release the GIL for I/O, reacquire to build results | #304 |
-| Execution | One path that accepts any server response | #264 |
+| Execution | One path that accepts any server response (`StatementOutcome`) | FR-003 |
 | Connection setup | One builder used by sync, async and pool | #303 |
 | Errors | Classify from `ServerError` code and SQLSTATE | #302 |
-| Sync reader | Pull batches on demand and forward errors | #262, #295 |
-| Crypto provider | `aws-lc-rs` replacing `ring` | #247 |
+| Sync reader | Pull batches on demand and forward errors | FR-009 |
+| Crypto provider | `aws-lc-rs` | NFR-SEC-002 |
 
 ## 3. Testing Strategy
 
-Offline pytest (signatures, stubs, conversion), wire-level HANA stand-in for execution paths (#314), live integration tests gated by `HANA_HOST`, benchmarks.
+Offline pytest (signatures, stubs, conversion), wire-level HANA stand-in for execution paths (`tests/e2e`), live integration tests gated by `HANA_HOST`, benchmarks.
 
 ## 4. Contracts
 
@@ -63,15 +64,16 @@ Offline pytest (signatures, stubs, conversion), wire-level HANA stand-in for exe
 | `execute` | Open connection; parameters convertible | New result state; on error, empty state | Concurrent use of one cursor |
 | `executemany` | Rows match placeholders | `rowcount` set | Partial batch effects under autocommit |
 | `callproc` | Valid name | Result sets available; inputs returned | OUT and INOUT parameters |
-| `execute_arrow`, `fetch_arrow` | A statement with a result set | One-shot reader; errors raised during iteration | Using the connection while streaming |
+| `execute_arrow` | At most one result set | One-shot reader, empty without a result set; errors raised during iteration | Using the connection while streaming |
+| `fetch_arrow` | An active result set | One-shot reader that takes over the result set; otherwise `ProgrammingError` | Using the connection while streaming |
 | `close` | none | Idempotent; resources freed | none |
 
 ## 5. Risks
 
 | Risk | Mitigation |
 |------|------------|
-| Fixes unverified without HANA | #314 |
-| Provider change affects wheel builds | Build matrix in CI |
+| Behavior unverified against a real HANA | Live integration tests |
+| `aws-lc-rs` affects wheel builds | Build matrix in CI |
 
 ## See Also
 

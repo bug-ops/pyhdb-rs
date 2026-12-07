@@ -16,11 +16,11 @@ Quality attributes that apply to all capability specs. A listed issue is a known
 
 ## NFR-REL-001
 
-No data from the server, arguments from a caller or order of object release SHALL abort or panic the host process. Gaps: #260, #261, #278, #299.
+No data from the server, arguments from a caller or order of object release SHALL abort or panic the host process. Gap: #299.
 
 ## NFR-REL-002
 
-An operation that fails SHALL surface an error and leave the object in a defined state; a connection that cannot be proven usable SHALL be discarded rather than reused. Gaps: #262, #264, #279, #294.
+An operation that fails SHALL surface an error and leave the object in a defined state; a connection that cannot be proven usable SHALL be discarded rather than reused. Gap: #331.
 
 ## NFR-REL-003
 
@@ -28,7 +28,7 @@ Network operations SHALL be bounded by a configurable timeout.
 
 ## NFR-PERF-001
 
-Fetch memory SHALL be proportional to the batch size, not the result size, wherever an interface is described as streaming. Gaps: #253, #295.
+Fetch memory SHALL be proportional to the batch size, not the result size, wherever an interface is described as streaming. Gap: #253.
 
 ## NFR-PERF-002
 
@@ -44,7 +44,7 @@ Credentials and tokens SHALL be redacted in every textual representation. Gap: #
 
 ## NFR-SEC-002
 
-TLS SHALL verify the server certificate unless the user explicitly disables verification, and SHALL prefer hybrid post-quantum key exchange (`X25519MLKEM768`). Gaps: #246, #247.
+TLS SHALL verify the server certificate unless the user explicitly disables verification, and SHALL prefer hybrid post-quantum key exchange (`X25519MLKEM768`). Gaps: #322, #325, #335.
 
 ## NFR-SEC-003
 
@@ -60,7 +60,7 @@ Every public item is documented; clippy runs with warnings denied. Gaps: #231, #
 
 ## NFR-MNT-002
 
-Database-dependent paths SHALL be exercised in CI against a HANA stand-in or a real instance. Gap: #314.
+Database-dependent paths SHALL be exercised in CI against a HANA stand-in or a real instance. Gaps: #327, #332, #334.
 
 ## NFR-OBS-001
 

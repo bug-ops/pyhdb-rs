@@ -18,6 +18,7 @@ related:
 > [!info] Metadata
 > **Baseline**: version 0.5.0, commit bc9eea8
 > **Nature**: requirements state intended behavior. Implementation status is not asserted except where section 7 lists a gap.
+> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA.
 
 ## 1. Overview
 
@@ -47,7 +48,7 @@ THEN it serves HTTP and answers /health
 
 ### FR-001
 
-THE SYSTEM SHALL resolve configuration with the precedence: command-line flag, environment variable, configuration file, built-in default. An unset flag SHALL NOT override a lower layer.
+THE SYSTEM SHALL resolve configuration with the precedence: command-line flag, environment variable, configuration file, built-in default. An unset flag SHALL NOT override a lower layer. The schema filter mode and schema list are resolved separately by the same precedence, a blank value counting as unset. IF schemas are given without a mode, or mode `whitelist` or `blacklist` without schemas, THEN THE SYSTEM SHALL refuse to start.
 
 **Priority**: must
 
@@ -154,17 +155,17 @@ Features: `auth`, `cache`, `http`, `metrics`, `telemetry`; all off by default.
 
 | Gap | Requirement | Evidence | Reference |
 |-----|-------------|----------|-----------|
-| CLI defaults overwrite environment variables | FR-001 | observed | #256 |
-| `HANA_USER`/`HANA_PASSWORD` ignored | FR-001 | observed | #290 |
+| `HANA_USER`/`HANA_PASSWORD` apply only when the URL comes from `HANA_URL` | FR-001 | code reading | #330 |
+| `--verbose` has no effect when `RUST_LOG` is set | FR-001 | code reading | #333 |
 | Invalid values silently replaced | FR-002 | observed | #286 |
 | Non-loopback `Host` rejected | FR-004 | code reading | #312 |
 | HTTP ignores Ctrl-C | FR-005 | observed | #283 |
 | Cache caches nothing unless two variables are set; non-additive feature | FR-007 | observed, code reading | #289, #305 |
-| Request, query and pool metrics not exported; exporter versions must move together | FR-008 | observed | #287, #250 |
+| Request, query and pool metrics not exported; exporter versions must move together; no end-to-end assertion on `/metrics` | FR-008 | observed | #287, #250, #327 |
 | `https` OTLP rejected | FR-009 | observed | #249 |
 | Reload reports success without reloading | FR-010 | observed | #288 |
-| Docker build fails; builder image below MSRV | FR-012 | observed, code reading | #293, #258 |
-| TLS connection panics; classical-only provider for OIDC | FR-013 | observed, dependency graph | #246, #247 |
+| OIDC client uses `ring`, without post-quantum key exchange | FR-013 | dependency graph | #322 |
+| Server authentication uses classical signatures | NFR-SEC-002 | dependency and server support | #335 |
 | JWT algorithm coverage: no ML-DSA, PS*, EdDSA | FR-006 | code reading | #248, #272 |
 
 ## 8. Success Criteria
