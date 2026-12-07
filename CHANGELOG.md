@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Docs**: draft specifications for async parameter binding, HANA vector types and MCP view/schema discovery (#315)
+- **Docs**: draft specification set in `specs/` covering all three crates and planned features (#315)
 
 ### Changed
 

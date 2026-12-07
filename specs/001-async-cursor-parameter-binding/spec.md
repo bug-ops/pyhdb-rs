@@ -120,7 +120,7 @@ THE SYSTEM SHALL convert Python values with one converter shared by sync and asy
 
 ### FR-006
 
-WHEN a `bytes` value is bound THE SYSTEM SHALL send it as one binary value. By code reading, the current sync converter serializes it as a sequence of integers, which the driver treats as one parameter per byte; parity must not copy this.
+WHEN a `bytes` value is bound THE SYSTEM SHALL send it as one binary value. By code reading, the current sync converter serializes it as a sequence of integers, which the driver treats as one parameter per byte; parity must not copy this (#265).
 
 **Priority**: must
 
@@ -173,7 +173,7 @@ Existing positional calls such as `execute_arrow(sql, config)` SHALL keep workin
 | Empty `seq_of_parameters` | Same as sync. [NEEDS CLARIFICATION: sync errors for statements with input parameters; is a no-op preferred for both?] |
 | `str` passed as `parameters` | Same as sync (treated as a character sequence). [NEEDS CLARIFICATION: reject in both APIs?] |
 | `int` outside 64-bit range | Conversion error, as sync |
-| `time` with microseconds, aware `datetime` | Same as sync: fraction of `time` and timezone are dropped |
+| `time` with microseconds, aware `datetime` | Same as sync: fraction of `time` and timezone are dropped (known defect #266; sync and async change together) |
 | Closed or returned connection | `OperationalError`, as today |
 | Failed call | Cursor does not report the previous call's `description` or `rowcount` |
 | `execute_arrow` on a non-query | Error from the driver. The statement may already have run |

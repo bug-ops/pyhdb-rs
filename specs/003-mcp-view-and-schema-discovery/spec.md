@@ -151,7 +151,7 @@ Each discovery request uses a bounded number of catalog queries, independent of 
 
 ### NFR-COM-001
 
-Table results stay as they are today except for the added views and the changes required by FR-005, FR-006 and FR-007. Breaking changes are recorded in the CHANGELOG.
+Table results stay as they are today except for the added views and the changes required by FR-005 and FR-007. Breaking changes are recorded in the CHANGELOG.
 
 ### NFR-MNT-001
 
@@ -214,5 +214,4 @@ SC-001 and SC-002 need confirmation against a live HANA instance, including one 
 - [NEEDS CLARIFICATION: How is truncation (FR-007) reported? A wrapper around the current list result is a breaking change, acceptable before 1.0 only if approved.]
 - [NEEDS CLARIFICATION: Should system schemas (`SYS`, `_SYS_*` other than `_SYS_BIC`) be hidden by default when no filter is configured? Recommended: no, the filter alone decides.]
 - [NEEDS CLARIFICATION: Must calculation views be distinguishable from SQL views in listings? Recommended: yes if the catalog provides the distinction at no extra query cost.]
-- [NEEDS CLARIFICATION: Under multi-tenant authentication, must discovery be limited to the tenant's schema?]
 - [NEEDS CLARIFICATION: Is a live HANA instance with calculation views available for verification?]

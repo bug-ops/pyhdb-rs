@@ -134,7 +134,7 @@ One PR, additive API. `CHANGELOG.md` entries: async parameter binding; fixed `by
 
 ## 10. Constitution Compliance
 
-No constitution file exists. Project rules applied: strict typing (newtypes, enum), DRY, `#[expect]` with reason instead of `#[allow]` in new code, MSRV from `Cargo.toml`.
+Checked against [[constitution]]. Rules applied: strict typing (newtypes, enum), DRY, `#[expect]` with reason instead of `#[allow]` in new code, MSRV from `Cargo.toml`.
 
 ## 11. Risks and Mitigations
 
@@ -142,7 +142,6 @@ No constitution file exists. Project rules applied: strict typing (newtypes, enu
 |------|--------|-------------|------------|
 | No live HANA: behavior verified only by reading code | high | med | Run integration tests before release |
 | `bytes` fix changes behavior for a caller relying on per-byte expansion | low | low | CHANGELOG entry |
-| Cancelled awaitable interrupts a request mid-protocol (existing behavior) | med | low | Not changed here; test and file a follow-up if reproduced |
 | `AsyncConnection` ignores `autocommit` state for batches | med | low | [NEEDS CLARIFICATION: expected transaction behavior of a partially failing batch] |
 
 ### Open Questions

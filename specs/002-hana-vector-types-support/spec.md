@@ -104,7 +104,7 @@ SO THAT the assistant can explore vector tables without errors or unusable outpu
 
 ```
 GIVEN a table with a vector column
-WHEN the assistant calls describe_table and execute_query
+WHEN the assistant calls describe_table and execute_sql
 THEN the type name and dimension are reported, and values are JSON numbers within the response limits
 ```
 

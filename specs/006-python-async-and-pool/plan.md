@@ -1,0 +1,51 @@
+---
+aliases:
+  - Python Async and Pool Plan
+tags:
+  - sdd
+  - plan
+  - python/async
+created: 2026-12-07
+status: draft
+related:
+  - "[[006-python-async-and-pool/spec|spec]]"
+---
+
+# Technical Plan: Python async API and pool
+
+## 1. Architecture
+
+`async_support/` bridges to asyncio with `pyo3-async-runtimes`; the pool is a `deadpool` managed pool.
+
+| Module | Role |
+|--------|------|
+| `common.rs` | Operations shared by direct and pooled connections |
+| `connection.rs` | `AsyncConnection` behind a Tokio mutex |
+| `cursor.rs` | `AsyncCursor` |
+| `pool.rs` | Manager, `AcquireGuard`, `ConnectionPool`, `PooledConnection` |
+
+## 2. Target Design Decisions
+
+| Decision | Choice | Rationale |
+|----------|--------|-----------|
+| Connection health | Mark the slot in-flight before each exchange, clear on completion; discard if still marked | FR-005, FR-007 |
+| Recycle | Roll back, restore autocommit and settings, validate | FR-005 |
+| Streaming | Producer task with bounded channel | FR-003 |
+
+## 3. Testing Strategy
+
+pytest-asyncio with a HANA stand-in (#314): concurrency limits, timeouts, restart, cancellation, release order.
+
+## 4. Contracts
+
+| Item | Preconditions | Postconditions | Undefined behaviour |
+|------|---------------|----------------|---------------------|
+| `acquire()` | Pool open | Healthy connection, or `OperationalError` after timeout | Entering one guard twice |
+| `__aexit__` | Entered guard | Connection returned or discarded | none |
+| `execute_arrow` | Held, open connection | Streaming reader | Concurrent statements on the connection while streaming |
+| `ConnectionPool.close` | none | No further acquisitions | Borrowed connections' return order |
+
+## See Also
+
+- [[006-python-async-and-pool/spec|spec]]
+- [[001-async-cursor-parameter-binding/plan|001 plan]]
