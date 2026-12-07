@@ -54,7 +54,7 @@ pub enum BuilderKind {
     Binary,
     /// `LargeBinary` builder (HANA BLOB)
     LargeBinary,
-    /// `FixedSizeBinary` builder (HANA FIXED8, FIXED12, FIXED16)
+    /// `FixedSizeBinary` builder (explicit Arrow schemas only)
     FixedSizeBinary,
     /// `Date32` builder (HANA DAYDATE)
     Date32,

@@ -39,14 +39,14 @@ graph LR
 |----------|--------|-----------|
 | Dispatch | One closed enum of column kinds, derived once from `DataType`; construction fails for unsupported types | Removes duplicated matches (#300) and panic paths (#299) |
 | Temporal conversion | From driver values with checked arithmetic | No unchecked overflow |
-| LOB | Row conversion becomes able to await LOB reads | Required by FR-006 |
-| FIXED types | Decode to Decimal128 using column scale | #263 |
+| LOB | `process_row_async` loads locators before the synchronous builders; size is checked before download | FR-006 |
+| FIXED types | Mapped to Decimal128 with the column precision and scale; the driver delivers decimal values | Wire format only |
 
-[NEEDS CLARIFICATION: whether the driver exposes what is needed to decode temporal and FIXED values without going through text]
+[NEEDS CLARIFICATION: whether the driver exposes what is needed to decode temporal values without going through text]
 
 ## 3. Testing Strategy
 
-Unit tests with `MockRow`; property tests over schema and value pairs; doc-tests; CodSpeed benchmarks; live round-trip when a HANA target exists (#314).
+Unit tests with `MockRow`; property tests over schema and value pairs; doc-tests; CodSpeed benchmarks; end-to-end tests against the HANA stand-in; live round-trip when a HANA target exists.
 
 ## 4. Contracts
 
@@ -54,7 +54,8 @@ Unit tests with `MockRow`; property tests over schema and value pairs; doc-tests
 |------|---------------|----------------|---------------------|
 | `hana_type_to_arrow` / `SchemaMapper` | Driver metadata | One field per column per section 5 of the spec | Types the driver does not recognize |
 | `HanaBatchProcessor::new` | A schema | Processor, or error for unsupported types (target) | none |
-| `process_row` | Row matches schema width | `Some(batch)` exactly when the batch is full; on error the caller discards the processor | Reusing a processor after an error |
+| `process_row_async` | Row matches schema width; awaited in the runtime that drives the connection | As `process_row`, with LOB content loaded; error if a LOB exceeds `max_lob_bytes` or cannot be read | Reusing a processor after an error |
+| `process_row` | Row matches schema width and holds no LOB locator | `Some(batch)` exactly when the batch is full; on error the caller discards the processor | Reusing a processor after an error |
 | `flush` | none | Remaining rows, or `None` | none |
 
 ## 5. Risks
@@ -62,7 +63,7 @@ Unit tests with `MockRow`; property tests over schema and value pairs; doc-tests
 | Risk | Mitigation |
 |------|------------|
 | Mapping changes break consumers | CHANGELOG entry, pre-1.0 |
-| Behavior unverified without HANA | #314 |
+| Behavior unverified against a real HANA | Live round-trip tests |
 
 ## See Also
 

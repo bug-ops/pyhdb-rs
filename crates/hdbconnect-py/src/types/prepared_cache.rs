@@ -24,6 +24,11 @@ use std::time::Instant;
 
 use lru::LruCache;
 
+use crate::runtime::InRuntime;
+
+/// Cache of driver statements, as held by connections.
+pub type StatementCache = PreparedStatementCache<InRuntime<hdbconnect_async::PreparedStatement>>;
+
 /// Default number of prepared statements to cache per connection.
 pub const DEFAULT_CACHE_CAPACITY: usize = 16;
 

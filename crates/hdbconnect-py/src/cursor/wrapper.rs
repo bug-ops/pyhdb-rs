@@ -4,17 +4,17 @@
 
 use parking_lot::Mutex;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyFloat, PyInt, PyList, PySequence, PyString, PyTuple};
+use pyo3::types::{PyList, PySequence, PyTuple};
 
 use crate::config::{DEFAULT_ARROW_BATCH_SIZE, PyArrowConfig};
 use crate::connection::{ConnectionInner, SharedConnection};
+use crate::cursor::params::{convert_to_serializable, convert_to_serializable_batch};
 use crate::cursor::state::ColumnDescription;
 use crate::error::PyHdbError;
 use crate::reader::PyRecordBatchReader;
-use crate::runtime::block_on;
-use crate::types::{
-    get_date_cls, get_datetime_cls, get_decimal_cls, get_time_cls, hana_value_to_python,
-};
+use crate::runtime::{InRuntime, block_on};
+use crate::statement::{StatementOutcome, build_description};
+use crate::types::hana_value_to_python;
 
 /// Internal cursor state.
 #[derive(Debug)]
@@ -23,14 +23,14 @@ pub enum CursorInner {
     Idle,
     /// Single result set from `execute()`.
     SingleResultSet {
-        result_set: hdbconnect_async::ResultSet,
+        result_set: InRuntime<hdbconnect_async::ResultSet>,
         description: Vec<ColumnDescription>,
     },
     /// Multiple return values from `callproc()`.
     MultipleReturnValues {
-        return_values: Vec<hdbconnect_async::HdbReturnValue>,
+        return_values: InRuntime<Vec<hdbconnect_async::HdbReturnValue>>,
         current_index: usize,
-        current_result_set: Option<hdbconnect_async::ResultSet>,
+        current_result_set: Option<InRuntime<hdbconnect_async::ResultSet>>,
         current_description: Option<Vec<ColumnDescription>>,
     },
 }
@@ -64,37 +64,79 @@ impl PyCursor {
         }
     }
 
-    /// Activate the first `ResultSet` in the `return_values` vector if available.
-    #[allow(clippy::needless_range_loop)]
-    fn activate_first_resultset(&self) {
-        let mut guard = self.inner.lock();
-        if let CursorInner::MultipleReturnValues {
-            return_values,
-            current_index,
-            current_result_set,
-            current_description,
-        } = &mut *guard
-        {
-            for i in 0..return_values.len() {
-                if matches!(
-                    return_values[i],
-                    hdbconnect_async::HdbReturnValue::ResultSet(_)
-                ) {
-                    *current_index = i;
-                    let rv = std::mem::replace(
-                        &mut return_values[i],
-                        hdbconnect_async::HdbReturnValue::Success,
-                    );
-                    if let hdbconnect_async::HdbReturnValue::ResultSet(rs) = rv {
-                        let desc = build_description(&rs);
-                        *current_result_set = Some(rs);
-                        *current_description = Some(desc);
-                    }
-                    return;
+    /// Discard the previous result before a new statement runs (PEP 249), so a
+    /// failing statement cannot leave stale rows behind.
+    fn reset(&mut self) {
+        *self.inner.get_mut() = CursorInner::Idle;
+        self.rowcount = -1;
+    }
+
+    /// Store what the server returned for the executed statement.
+    fn apply(&mut self, outcome: StatementOutcome) {
+        let state = match outcome {
+            StatementOutcome::Rows(result_set) => CursorInner::SingleResultSet {
+                description: build_description(&result_set),
+                result_set,
+            },
+            StatementOutcome::RowCount(count) => {
+                self.rowcount = count;
+                CursorInner::Idle
+            }
+            StatementOutcome::Multiple(mut return_values) => {
+                let (current_index, current_result_set) = take_result_set(&mut return_values, 0)
+                    .map_or((0, None), |(i, rs)| (i, Some(rs)));
+                CursorInner::MultipleReturnValues {
+                    current_description: current_result_set.as_deref().map(build_description),
+                    return_values,
+                    current_index,
+                    current_result_set,
                 }
             }
-        }
+        };
+        *self.inner.get_mut() = state;
     }
+
+    /// Run a statement on the shared connection, preparing it if it has parameters.
+    fn run(&self, sql: &str, parameters: Option<&Bound<'_, PyAny>>) -> PyResult<StatementOutcome> {
+        let params = parameters.map(convert_to_serializable).transpose()?;
+        let mut conn_guard = self.connection.lock();
+        let ConnectionInner::Connected(conn) = &mut *conn_guard else {
+            return Err(PyHdbError::operational("connection is closed").into());
+        };
+        let outcome = block_on(async {
+            let response = match &params {
+                Some(params) => {
+                    let mut stmt = InRuntime::new(conn.prepare(sql).await?);
+                    stmt.execute(params).await?
+                }
+                None => conn.statement(sql).await?,
+            };
+            Ok::<_, hdbconnect_async::HdbError>(StatementOutcome::from(response))
+        })
+        .map_err(PyHdbError::from)?;
+        drop(conn_guard);
+        Ok(outcome)
+    }
+}
+
+/// Take the first result set at or after `start`, with its index.
+fn take_result_set(
+    return_values: &mut [hdbconnect_async::HdbReturnValue],
+    start: usize,
+) -> Option<(usize, InRuntime<hdbconnect_async::ResultSet>)> {
+    return_values
+        .iter_mut()
+        .enumerate()
+        .skip(start)
+        .find_map(|(i, value)| {
+            if !matches!(value, hdbconnect_async::HdbReturnValue::ResultSet(_)) {
+                return None;
+            }
+            std::mem::replace(value, hdbconnect_async::HdbReturnValue::Success)
+                .into_result_set()
+                .ok()
+                .map(|rs| (i, InRuntime::new(rs)))
+        })
 }
 
 /// Validate procedure name for safety and correctness.
@@ -139,26 +181,6 @@ fn build_call_statement(procname: &str, parameters: Option<&Bound<'_, PyAny>>) -
     }
 }
 
-/// Build column descriptions from result set metadata.
-fn build_description(rs: &hdbconnect_async::ResultSet) -> Vec<ColumnDescription> {
-    rs.metadata()
-        .iter()
-        .map(|f| {
-            let precision = f.precision();
-            let scale = f.scale();
-            ColumnDescription {
-                name: f.columnname().to_string(),
-                type_code: f.type_id() as i16,
-                display_size: None,
-                internal_size: None,
-                precision: if precision > 0 { Some(precision) } else { None },
-                scale: if scale > 0 { Some(scale) } else { None },
-                nullable: f.is_nullable(),
-            }
-        })
-        .collect()
-}
-
 #[pymethods]
 impl PyCursor {
     /// Column descriptions from the last query.
@@ -200,45 +222,10 @@ impl PyCursor {
     /// Parameters are passed as a tuple or list and bound to ? placeholders in the SQL.
     #[pyo3(signature = (sql, parameters=None))]
     fn execute(&mut self, sql: &str, parameters: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
-        let mut conn_guard = self.connection.lock();
-        match &mut *conn_guard {
-            ConnectionInner::Connected(conn) => {
-                let rs = match parameters {
-                    Some(params) => {
-                        // Convert Python params to serde-serializable values
-                        let serializable_params = convert_to_serializable(params)?;
-                        // Prepare, execute, and drop stmt inside one block_on so that
-                        // PreparedStatement::drop() runs with an active tokio reactor.
-                        block_on(async {
-                            let mut stmt = conn.prepare(sql).await.map_err(PyHdbError::from)?;
-                            let response = stmt
-                                .execute(&serializable_params)
-                                .await
-                                .map_err(PyHdbError::from)?;
-                            // stmt drops here, inside block_on context
-                            response.into_result_set().map_err(PyHdbError::from)
-                        })?
-                    }
-                    None => block_on(conn.query(sql)).map_err(PyHdbError::from)?,
-                };
-
-                // Build description from metadata
-                let description = build_description(&rs);
-
-                drop(conn_guard);
-
-                *self.inner.lock() = CursorInner::SingleResultSet {
-                    result_set: rs,
-                    description,
-                };
-
-                self.rowcount = -1;
-                Ok(())
-            }
-            ConnectionInner::Disconnected => {
-                Err(PyHdbError::operational("connection is closed").into())
-            }
-        }
+        self.reset();
+        let outcome = self.run(sql, parameters)?;
+        self.apply(outcome);
+        Ok(())
     }
 
     /// Execute a DML statement with optional batch parameters.
@@ -250,39 +237,29 @@ impl PyCursor {
         sql: &str,
         seq_of_parameters: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<()> {
+        self.reset();
+        let Some(seq) = seq_of_parameters else {
+            let outcome = self.run(sql, None)?;
+            self.apply(outcome);
+            return Ok(());
+        };
+        let param_batches = convert_to_serializable_batch(seq)?;
         let mut conn_guard = self.connection.lock();
-        match &mut *conn_guard {
-            ConnectionInner::Connected(conn) => {
-                let affected = match seq_of_parameters {
-                    Some(seq) => {
-                        // Use prepared statement with batch execution
-                        let param_batches = convert_to_serializable_batch(seq)?;
-                        let mut stmt = block_on(conn.prepare(sql)).map_err(PyHdbError::from)?;
-
-                        // Add all parameter sets to batch
-                        for params in &param_batches {
-                            stmt.add_batch(params).map_err(PyHdbError::from)?;
-                        }
-
-                        // Execute the batch
-                        let response = block_on(stmt.execute_batch()).map_err(PyHdbError::from)?;
-                        response.count()
-                    }
-                    None => block_on(conn.dml(sql)).map_err(PyHdbError::from)?,
-                };
-                drop(conn_guard);
-
-                let mut inner_guard = self.inner.lock();
-                *inner_guard = CursorInner::Idle;
-                drop(inner_guard);
-
-                self.rowcount = affected as i64;
-                Ok(())
+        let ConnectionInner::Connected(conn) = &mut *conn_guard else {
+            return Err(PyHdbError::operational("connection is closed").into());
+        };
+        let outcome = block_on(async {
+            let mut stmt = InRuntime::new(conn.prepare(sql).await?);
+            for params in &param_batches {
+                stmt.add_batch(params)?;
             }
-            ConnectionInner::Disconnected => {
-                Err(PyHdbError::operational("connection is closed").into())
-            }
-        }
+            let response = stmt.execute_batch().await?;
+            Ok::<_, hdbconnect_async::HdbError>(StatementOutcome::from(response))
+        })
+        .map_err(PyHdbError::from)?;
+        drop(conn_guard);
+        self.apply(outcome);
+        Ok(())
     }
 
     /// Call a stored database procedure.
@@ -315,47 +292,14 @@ impl PyCursor {
         procname: &str,
         parameters: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Option<Bound<'py, PyAny>>> {
+        self.reset();
         validate_procedure_name(procname)?;
         let call_sql = build_call_statement(procname, parameters)?;
+        let outcome = self.run(&call_sql, parameters)?;
+        self.apply(outcome);
 
-        let mut conn_guard = self.connection.lock();
-        match &mut *conn_guard {
-            ConnectionInner::Connected(conn) => {
-                // Execute CALL statement and collect all return values
-                let response = match parameters {
-                    Some(params) => {
-                        let serializable_params = convert_to_serializable(params)?;
-                        let mut stmt =
-                            block_on(conn.prepare(&call_sql)).map_err(PyHdbError::from)?;
-                        block_on(stmt.execute(&serializable_params)).map_err(PyHdbError::from)?
-                    }
-                    None => block_on(conn.statement(&call_sql)).map_err(PyHdbError::from)?,
-                };
-
-                // Collect all return values from HdbResponse
-                let return_values: Vec<hdbconnect_async::HdbReturnValue> =
-                    response.into_iter().collect();
-                drop(conn_guard);
-
-                // Initialize cursor state with collected return values
-                *self.inner.lock() = CursorInner::MultipleReturnValues {
-                    return_values,
-                    current_index: 0,
-                    current_result_set: None,
-                    current_description: None,
-                };
-
-                // Activate first result set if available
-                self.activate_first_resultset();
-                self.rowcount = -1;
-
-                // DB-API 2.0: return input parameters unchanged
-                Ok(parameters.map(|p| p.clone().into_any().unbind().into_bound(py)))
-            }
-            ConnectionInner::Disconnected => {
-                Err(PyHdbError::operational("connection is closed").into())
-            }
-        }
+        // DB-API 2.0: return input parameters unchanged
+        Ok(parameters.map(|p| p.clone().into_any().unbind().into_bound(py)))
     }
 
     /// Skip to next result set from a stored procedure.
@@ -376,55 +320,38 @@ impl PyCursor {
     /// if cursor.nextset():
     ///     third_results = cursor.fetchall()
     /// ```
-    #[allow(clippy::needless_range_loop)]
     fn nextset(&self) -> bool {
         let mut guard = self.inner.lock();
+        let CursorInner::MultipleReturnValues {
+            return_values,
+            current_index,
+            current_result_set,
+            current_description,
+        } = &mut *guard
+        else {
+            return false;
+        };
 
-        match &mut *guard {
-            CursorInner::Idle | CursorInner::SingleResultSet { .. } => false,
-            CursorInner::MultipleReturnValues {
-                return_values,
-                current_index,
-                current_result_set,
-                current_description,
-            } => {
-                // Drop current result set (discards remaining rows)
-                *current_result_set = None;
-                *current_description = None;
+        // Drop current result set (discards remaining rows)
+        *current_result_set = None;
+        *current_description = None;
 
-                // Scan from current_index + 1 for next ResultSet
-                let start_scan = *current_index + 1;
-                for i in start_scan..return_values.len() {
-                    if matches!(
-                        return_values[i],
-                        hdbconnect_async::HdbReturnValue::ResultSet(_)
-                    ) {
-                        *current_index = i;
-
-                        // Extract the ResultSet - take ownership
-                        let rv = std::mem::replace(
-                            &mut return_values[i],
-                            hdbconnect_async::HdbReturnValue::Success,
-                        );
-
-                        if let hdbconnect_async::HdbReturnValue::ResultSet(rs) = rv {
-                            let desc = build_description(&rs);
-                            *current_result_set = Some(rs);
-                            *current_description = Some(desc);
-                            return true;
-                        }
-                    }
-                }
-
-                // No more result sets found - transition to Idle
-                *guard = CursorInner::Idle;
-                false
-            }
+        if let Some((index, rs)) = take_result_set(return_values, *current_index + 1) {
+            *current_index = index;
+            *current_description = Some(build_description(&rs));
+            *current_result_set = Some(rs);
+            true
+        } else {
+            *guard = CursorInner::Idle;
+            false
         }
     }
 
     /// Fetch one row from the result set.
-    #[allow(clippy::significant_drop_tightening)]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the lock guards the result set while rows are read"
+    )]
     fn fetchone<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyTuple>>> {
         let mut guard = self.inner.lock();
         let result_set = match &mut *guard {
@@ -440,23 +367,23 @@ impl PyCursor {
             } => None,
         };
 
-        if let Some(rs) = result_set {
-            match block_on(rs.next_row()) {
-                Ok(Some(row)) => {
-                    let values = row_to_python(py, &row)?;
-                    Ok(Some(PyTuple::new(py, values)?))
-                }
-                Ok(None) => Ok(None),
-                Err(e) => Err(PyHdbError::from(e).into()),
+        let rs = result_set.ok_or_else(no_result_set)?;
+        match block_on(rs.next_row()) {
+            Ok(Some(row)) => {
+                let values = row_to_python(py, &row)?;
+                Ok(Some(PyTuple::new(py, values)?))
             }
-        } else {
-            Ok(None)
+            Ok(None) => Ok(None),
+            Err(e) => Err(PyHdbError::from(e).into()),
         }
     }
 
     /// Fetch multiple rows from the result set.
     #[pyo3(signature = (size=None))]
-    #[allow(clippy::significant_drop_tightening)]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the lock guards the result set while rows are read"
+    )]
     fn fetchmany<'py>(&self, py: Python<'py>, size: Option<usize>) -> PyResult<Bound<'py, PyList>> {
         let size = size.unwrap_or(self.arraysize);
         let mut rows = Vec::with_capacity(size);
@@ -471,16 +398,15 @@ impl PyCursor {
             _ => None,
         };
 
-        if let Some(rs) = result_set {
-            for _ in 0..size {
-                match block_on(rs.next_row()) {
-                    Ok(Some(row)) => {
-                        let values = row_to_python(py, &row)?;
-                        rows.push(PyTuple::new(py, values)?);
-                    }
-                    Ok(None) => break,
-                    Err(e) => return Err(PyHdbError::from(e).into()),
+        let rs = result_set.ok_or_else(no_result_set)?;
+        for _ in 0..size {
+            match block_on(rs.next_row()) {
+                Ok(Some(row)) => {
+                    let values = row_to_python(py, &row)?;
+                    rows.push(PyTuple::new(py, values)?);
                 }
+                Ok(None) => break,
+                Err(e) => return Err(PyHdbError::from(e).into()),
             }
         }
 
@@ -488,7 +414,10 @@ impl PyCursor {
     }
 
     /// Fetch all remaining rows from the result set.
-    #[allow(clippy::significant_drop_tightening)]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the lock guards the result set while rows are read"
+    )]
     fn fetchall<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let mut rows = Vec::new();
 
@@ -502,16 +431,15 @@ impl PyCursor {
             _ => None,
         };
 
-        if let Some(rs) = result_set {
-            loop {
-                match block_on(rs.next_row()) {
-                    Ok(Some(row)) => {
-                        let values = row_to_python(py, &row)?;
-                        rows.push(PyTuple::new(py, values)?);
-                    }
-                    Ok(None) => break,
-                    Err(e) => return Err(PyHdbError::from(e).into()),
+        let rs = result_set.ok_or_else(no_result_set)?;
+        loop {
+            match block_on(rs.next_row()) {
+                Ok(Some(row)) => {
+                    let values = row_to_python(py, &row)?;
+                    rows.push(PyTuple::new(py, values)?);
                 }
+                Ok(None) => break,
+                Err(e) => return Err(PyHdbError::from(e).into()),
             }
         }
 
@@ -568,13 +496,13 @@ impl PyCursor {
                     current_result_set: None,
                     ..
                 } => {
-                    return Err(PyHdbError::programming("no active result set").into());
+                    return Err(no_result_set());
                 }
             }
         };
 
         // Release GIL for CPU-bound schema building and processor creation
-        py.detach(|| PyRecordBatchReader::from_resultset(result_set, batch_size))
+        Ok(py.detach(|| PyRecordBatchReader::from_resultset(Some(result_set), batch_size)))
     }
 
     /// Execute a query and return Arrow `RecordBatchReader`.
@@ -601,29 +529,21 @@ impl PyCursor {
     /// ```
     #[pyo3(signature = (sql, config=None))]
     fn execute_arrow(
-        &self,
+        &mut self,
         py: Python<'_>,
         sql: &str,
         config: Option<&PyArrowConfig>,
     ) -> PyResult<PyRecordBatchReader> {
         let batch_size = config.map_or(DEFAULT_ARROW_BATCH_SIZE, PyArrowConfig::batch_size);
-
-        let result_set = {
-            let mut conn_guard = self.connection.lock();
-            match &mut *conn_guard {
-                ConnectionInner::Connected(conn) => {
-                    let rs = block_on(conn.query(sql)).map_err(PyHdbError::from)?;
-                    drop(conn_guard);
-                    rs
-                }
-                ConnectionInner::Disconnected => {
-                    return Err(PyHdbError::operational("connection is closed").into());
-                }
-            }
-        };
+        self.reset();
+        let outcome = self.run(sql, None)?;
+        if let StatementOutcome::RowCount(count) = outcome {
+            self.rowcount = count;
+        }
+        let result_set = outcome.into_result_set()?;
 
         // Release GIL for CPU-bound schema building and processor creation
-        py.detach(|| PyRecordBatchReader::from_resultset(result_set, batch_size))
+        Ok(py.detach(|| PyRecordBatchReader::from_resultset(result_set, batch_size)))
     }
 
     // Iterator protocol
@@ -674,139 +594,8 @@ fn row_to_python<'py>(
     Ok(values)
 }
 
-/// Serializable parameter value for hdbconnect prepared statements.
-///
-/// hdbconnect uses serde for parameter binding, so we convert Python values
-/// to this enum which implements Serialize.
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(untagged)]
-enum SerializableValue {
-    Null,
-    Bool(bool),
-    Int(i64),
-    Float(f64),
-    String(String),
-    Bytes(Vec<u8>),
-}
-
-/// Convert Python parameters (tuple/list) to serializable values.
-fn convert_to_serializable(params: &Bound<'_, PyAny>) -> PyResult<Vec<SerializableValue>> {
-    let sequence = params.cast::<PySequence>()?;
-    let len = sequence.len()?;
-    let mut result = Vec::with_capacity(len);
-
-    for i in 0..len {
-        let item = sequence.get_item(i)?;
-        let value = python_to_serializable(&item)?;
-        result.push(value);
-    }
-
-    Ok(result)
-}
-
-/// Convert sequence of Python parameter tuples/lists to batch serializable values.
-fn convert_to_serializable_batch(seq: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<SerializableValue>>> {
-    let sequence = seq.cast::<PySequence>()?;
-    let len = sequence.len()?;
-    let mut result = Vec::with_capacity(len);
-
-    for i in 0..len {
-        let params = sequence.get_item(i)?;
-        let values = convert_to_serializable(&params)?;
-        result.push(values);
-    }
-
-    Ok(result)
-}
-
-/// Convert a single Python value to a serializable value.
-fn python_to_serializable(obj: &Bound<'_, PyAny>) -> PyResult<SerializableValue> {
-    if obj.is_none() {
-        return Ok(SerializableValue::Null);
-    }
-
-    // Check for datetime types first (before generic checks)
-    let py = obj.py();
-
-    // Check if it's a datetime.datetime (must check before date since datetime is a subclass)
-    let datetime_cls = get_datetime_cls(py)?;
-    if obj.is_instance(&datetime_cls)? {
-        let year: i32 = obj.getattr("year")?.extract()?;
-        let month: u32 = obj.getattr("month")?.extract()?;
-        let day: u32 = obj.getattr("day")?.extract()?;
-        let hour: u32 = obj.getattr("hour")?.extract()?;
-        let minute: u32 = obj.getattr("minute")?.extract()?;
-        let second: u32 = obj.getattr("second")?.extract()?;
-        let microsecond: u32 = obj.getattr("microsecond")?.extract()?;
-
-        let ts_str = if microsecond > 0 {
-            format!(
-                "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{microsecond:06}"
-            )
-        } else {
-            format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}")
-        };
-        return Ok(SerializableValue::String(ts_str));
-    }
-
-    // Check if it's a datetime.date
-    let date_cls = get_date_cls(py)?;
-    if obj.is_instance(&date_cls)? {
-        let year: i32 = obj.getattr("year")?.extract()?;
-        let month: u32 = obj.getattr("month")?.extract()?;
-        let day: u32 = obj.getattr("day")?.extract()?;
-        let date_str = format!("{year:04}-{month:02}-{day:02}");
-        return Ok(SerializableValue::String(date_str));
-    }
-
-    // Check if it's a datetime.time
-    let time_cls = get_time_cls(py)?;
-    if obj.is_instance(&time_cls)? {
-        let hour: u32 = obj.getattr("hour")?.extract()?;
-        let minute: u32 = obj.getattr("minute")?.extract()?;
-        let second: u32 = obj.getattr("second")?.extract()?;
-        let time_str = format!("{hour:02}:{minute:02}:{second:02}");
-        return Ok(SerializableValue::String(time_str));
-    }
-
-    // Check for Python Decimal
-    let decimal_cls = get_decimal_cls(py)?;
-    if obj.is_instance(&decimal_cls)? {
-        let s: String = obj.str()?.extract()?;
-        return Ok(SerializableValue::String(s));
-    }
-
-    // Boolean must be checked before int (bool is subclass of int in Python)
-    if let Ok(b) = obj.extract::<bool>() {
-        return Ok(SerializableValue::Bool(b));
-    }
-
-    if obj.is_instance_of::<PyInt>() {
-        let v: i64 = obj.extract()?;
-        return Ok(SerializableValue::Int(v));
-    }
-
-    if obj.is_instance_of::<PyFloat>() {
-        let v: f64 = obj.extract()?;
-        return Ok(SerializableValue::Float(v));
-    }
-
-    if obj.is_instance_of::<PyString>() {
-        let s: String = obj.extract()?;
-        return Ok(SerializableValue::String(s));
-    }
-
-    if obj.is_instance_of::<PyBytes>() {
-        let b: Vec<u8> = obj.extract()?;
-        return Ok(SerializableValue::Bytes(b));
-    }
-
-    // Unsupported type
-    Err(PyHdbError::data(format!(
-        "cannot convert Python type {} to SQL parameter",
-        obj.get_type().name()?
-    ))
-    .into())
+fn no_result_set() -> PyErr {
+    PyHdbError::programming("no active result set").into()
 }
 
 #[cfg(test)]

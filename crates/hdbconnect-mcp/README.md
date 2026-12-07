@@ -69,17 +69,17 @@ Add to `claude_desktop_config.json`:
 ```
 
 > [!TIP]
-> `--url` also reads from the `HANA_URL` environment variable, so credentials don't need to live in the args array: `"env": { "HANA_URL": "hdbsql://user:password@host:39017" }`
+> Set the `HANA_URL` environment variable instead of passing `--url`, so credentials don't need to live in the args array: `"env": { "HANA_URL": "hdbsql://user:password@host:39017" }`
 
 ## Configuration
 
-Precedence (highest to lowest): **environment variables** > **config file** (`--config`) > **CLI flags** > defaults.
+Precedence (highest to lowest): **CLI flags** > **environment variables** > **config file** (`--config`) > defaults. See [`config::env`](src/config/env.rs) for the variable names.
 
 ### Connection & Query
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--url` / `-u` (env `HANA_URL`) | required | HANA connection URL (`hdbsql://user:password@host:port`) |
+| `--url` / `-u` | required | HANA connection URL (`hdbsql://user:password@host:port`) |
 | `--row-limit` / `-l` | `10000` | Maximum rows per query result |
 | `--pool-size` / `-p` | `4` | Database connection pool size |
 | `--query-timeout` | `30` | Query timeout in seconds |
@@ -179,9 +179,23 @@ Execute SQL queries with configurable row limits.
     [1, "Alice", "Engineering"],
     [2, "Bob", "Sales"]
   ],
-  "row_count": 2
+  "row_count": 2,
+  "truncated": false
 }
 ```
+
+**Value encoding** in result rows:
+
+| HANA type | JSON value |
+|-----------|------------|
+| `DECIMAL` | String |
+| Date, time and timestamp types | ISO 8601 string |
+| `CLOB`, `NCLOB` | String with the text content |
+| `BLOB`, binary and spatial types | Base64 string |
+
+A LOB or binary value larger than 1 MiB is cut and returned as `{ "truncated": true, "total_bytes": 5242880, "data": "..." }`.
+
+Row data in one response is limited to 8 MiB. The result's `truncated` field is `true` when rows are omitted because of this limit or the row limit. Value conversion, including LOB reads, must finish within `--query-timeout`.
 
 > [!CAUTION]
 > In read-only mode (default), only `SELECT`, `WITH`, `EXPLAIN`, and `CALL` statements are permitted. Other SQL commands will be rejected.
@@ -259,7 +273,7 @@ Execute a stored procedure with parameter binding. Disabled by default — requi
   "procedure": "GET_CUSTOMER_ORDERS",
   "status": "success",
   "result_sets": [
-    { "index": 0, "columns": ["ORDER_ID", "TOTAL"], "rows": [[1001, 249.99]], "row_count": 1 }
+    { "index": 0, "columns": ["ORDER_ID", "TOTAL"], "rows": [[1001, "249.99"]], "row_count": 1, "truncated": false }
   ]
 }
 ```

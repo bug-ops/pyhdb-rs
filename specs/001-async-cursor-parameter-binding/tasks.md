@@ -14,8 +14,8 @@ related:
 
 # Implementation Tasks: Async parameter binding (#267)
 
-> [!warning]
-> Sync parameterized execution has a P0 defect (#260). Fix it, and #261, first.
+> [!note]
+> The sync defects #260, #261 and #265 are fixed (#336). The converter now lives in `cursor/params.rs`; async parameter binding itself is not implemented.
 
 ## Progress
 
@@ -38,7 +38,7 @@ graph TD
 **Spec reference**: FR-005, FR-006 (#265)
 **Acceptance criteria**:
 - [ ] Converter and `CALL` builder shared by sync and async, with `ParameterRow` and `ParameterBatch`
-- [ ] `bytes` serializes as one binary value
+- [x] `bytes` serializes as one binary value
 **Dependencies**: #260, #261
 **Files**: `crates/hdbconnect-py/src/types/params.rs`, `cursor/wrapper.rs`, `utils/`
 **Complexity**: medium

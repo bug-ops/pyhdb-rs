@@ -18,6 +18,7 @@ related:
 > [!info] Metadata
 > **Baseline**: version 0.5.0, commit bc9eea8
 > **Scope**: `Connection`, `ConnectionBuilder`, `Cursor`, Arrow export, TLS, configuration, exceptions, type stubs.
+> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA.
 
 ## 1. Overview
 
@@ -77,7 +78,7 @@ WHEN `executemany` receives a sequence of parameter rows THE SYSTEM SHALL execut
 
 ### FR-005
 
-WHEN parameters are bound THE SYSTEM SHALL preserve `None`, `bool`, `int`, `float`, `str`, `bytes`, `Decimal`, `date`, `time` and `datetime` values exactly, and raise `DataError` for unsupported types or values it cannot represent.
+WHEN parameters are bound THE SYSTEM SHALL preserve `None`, `bool`, `int`, `float`, `str`, `bytes`, `Decimal`, `date`, `time` and `datetime` values exactly, and raise `DataError` for unsupported types or values it cannot represent. `bytearray` is accepted and bound like `bytes`. A timezone-aware `datetime` is converted to UTC. A `time` with microseconds or a time zone raises `DataError`.
 
 **Priority**: must
 
@@ -101,7 +102,7 @@ WHEN any execute call fails THE SYSTEM SHALL clear the previous result, `descrip
 
 ### FR-009
 
-WHEN `Connection.execute_arrow`, `Cursor.execute_arrow` or `Cursor.fetch_arrow` is called THE SYSTEM SHALL return a one-shot reader that streams batches of `ArrowConfig.batch_size` rows and raises on any fetch or conversion failure.
+WHEN `Connection.execute_arrow`, `Cursor.execute_arrow` or `Cursor.fetch_arrow` is called THE SYSTEM SHALL return a one-shot reader that streams batches of `ArrowConfig.batch_size` rows and raises on any fetch or conversion failure. A statement without a result set (DML, DDL) yields an empty reader with no columns; several result sets raise `ProgrammingError`. A reader stays usable after `close()`, and the session ends once the reader is released.
 
 **Priority**: must
 
@@ -168,21 +169,20 @@ See [[nfr]]; in particular NFR-REL-001, NFR-PERF-002 and NFR-SEC-001.
 
 | Gap | Requirement | Evidence | Reference |
 |-----|-------------|----------|-----------|
-| Process aborts on parameterized execute, executemany, callproc | FR-003 to FR-006 | observed with mock | #260 |
-| Process aborts on release outside the runtime | FR-012 | observed with mock | #261 |
-| Arrow fetch returns truncated or empty results on errors | FR-009 | observed with mock | #262 |
-| `execute` raises for DML and DDL after applying them | FR-003 | observed with mock | #264 |
-| Previous rows remain after a failed execute | FR-008 | observed with mock | #294 |
-| `bytes` bound one parameter per byte | FR-005 | code reading | #265 |
-| Time zone and `time` microseconds dropped | FR-005 | code reading | #266 |
-| Fetch before execute returns None; negative size raises OverflowError | FR-007 | observed with mock | #298 |
-| Sync Arrow fetch materializes the whole result | FR-009 | observed with mock | #295 |
+| Negative `fetchmany` size raises `OverflowError` | FR-007 | code reading | #298 |
+| `int` outside the 64-bit range raises `OverflowError`, not `DataError` | FR-005 | code reading | #337 |
+| PEM trust anchors are rejected | FR-002 | observed with TLS stand-in | #325 |
+| URL query options are silently ignored | FR-001 | observed with TLS stand-in | #326 |
+| Sync cursor keeps fetching after its connection is closed | FR-012, section 6 | observed with stand-in | #331 |
+| `NUMBER` does not match the FIXED8/12/16 type codes | FR-014 | observed | #328 |
+| `ArrowConfig` cannot limit LOB size | [[004-arrow-conversion/spec\|004]] FR-006 | code reading | #329 |
+| Server authentication uses classical signatures | NFR-SEC-002 | dependency and server support | #335 |
+| Rust unit tests of the crate do not run in CI | maintainability | observed | #332 |
 | Statement cache never used | FR-013 | code reading | #274 |
 | Documented imports fail | FR-014 | observed | #296 |
 | Exception class re-parsed from text; wrong module names, unpicklable | FR-010 | code reading | #302, #306 |
 | GIL held during network I/O | NFR-PERF-002 | code reading | #304 |
 | Pool builder `repr` exposes the password | NFR-SEC-001 | code reading | #252 |
-| Classical-only TLS provider | NFR-SEC-002 | dependency graph | #247 |
 | Duplicated connection setup and helpers | maintainability | code reading | #303, #307, #308 |
 
 ## 8. Success Criteria
@@ -206,7 +206,6 @@ See [[nfr]]; in particular NFR-REL-001, NFR-PERF-002 and NFR-SEC-001.
 
 ## 10. Open Questions
 
-- [NEEDS CLARIFICATION: Python value for aware `datetime` parameters: convert to UTC or reject]
 - [NEEDS CLARIFICATION: should `rowcount` report row totals for queries after full fetch]
 
 ## 11. See Also

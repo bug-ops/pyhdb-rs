@@ -45,11 +45,13 @@
 // const for simple functions that would be const in pure Rust but are bound to Python.
 #![allow(clippy::missing_const_for_fn)]
 
+mod bridge;
 pub mod common;
 pub mod connection;
 pub mod cursor;
 pub mod pool;
 
+pub(crate) use bridge::{future_into_py, register_exit_hook};
 pub use common::ConnectionState;
 pub use connection::{AsyncConnectionInner, AsyncPyConnection, SharedAsyncConnection};
 pub use cursor::AsyncPyCursor;

@@ -1,37 +1,228 @@
 //! Helper utilities for MCP server
 
+use std::fmt::{self, Write as _};
 #[cfg(feature = "cache")]
 use std::future::Future;
+use std::time::Duration;
 
-use hdbconnect_async::HdbValue;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use hdbconnect_async::{HdbError, HdbValue};
 use rmcp::ErrorData;
 #[cfg(feature = "cache")]
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::time::Instant;
 
 use crate::Error;
-use crate::pool::{Pool, PooledConnection};
+use crate::constants::{MAX_RESPONSE_BYTES, MAX_VALUE_BYTES};
+use crate::pool::{Pool, SessionLease};
+use crate::types::QueryResult;
 
 /// Get a connection from the pool, returning `ErrorData` on failure
-pub async fn get_connection(pool: &Pool) -> Result<PooledConnection, ErrorData> {
+pub async fn get_connection(pool: &Pool) -> Result<SessionLease, ErrorData> {
     Box::pin(pool.get())
         .await
+        .map(SessionLease::new)
         .map_err(|_| Error::PoolExhausted.into())
 }
 
-/// Convert `HdbValue` to `serde_json::Value`
-pub fn hdb_value_to_json(value: &HdbValue) -> serde_json::Value {
-    match value {
-        HdbValue::NULL => serde_json::Value::Null,
-        HdbValue::TINYINT(v) => serde_json::json!(v),
-        HdbValue::SMALLINT(v) => serde_json::json!(v),
-        HdbValue::INT(v) => serde_json::json!(v),
-        HdbValue::BIGINT(v) => serde_json::json!(v),
-        HdbValue::DECIMAL(v) => serde_json::json!(v.to_string()),
-        HdbValue::REAL(v) => serde_json::json!(v),
-        HdbValue::DOUBLE(v) => serde_json::json!(v),
-        HdbValue::STRING(v) => serde_json::json!(v),
-        HdbValue::BOOLEAN(v) => serde_json::json!(v),
-        _ => serde_json::json!(format!("{value:?}")),
+/// Convert `HdbValue` to `serde_json::Value`, reading LOB content from the server.
+///
+/// Temporal values become ISO 8601 strings, character LOBs their text and binary
+/// data base64. Content above [`MAX_VALUE_BYTES`] is returned as an object that
+/// reports the truncation.
+pub async fn hdb_value_to_json(value: HdbValue<'_>) -> Result<Value, HdbError> {
+    Ok(match value {
+        // Streams exist only as input parameters, the server never returns one.
+        HdbValue::NULL | HdbValue::ASYNC_LOBSTREAM(_) => Value::Null,
+        HdbValue::TINYINT(v) => json!(v),
+        HdbValue::SMALLINT(v) => json!(v),
+        HdbValue::INT(v) => json!(v),
+        HdbValue::BIGINT(v) => json!(v),
+        HdbValue::DECIMAL(v) => json!(v.to_string()),
+        HdbValue::REAL(v) => json!(v),
+        HdbValue::DOUBLE(v) => json!(v),
+        HdbValue::STRING(v) => json!(v),
+        HdbValue::STR(v) => json!(v),
+        HdbValue::BOOLEAN(v) => json!(v),
+        HdbValue::LONGDATE(v) => json!(v.to_string()),
+        HdbValue::SECONDDATE(v) => json!(v.to_string()),
+        HdbValue::DAYDATE(v) => json!(v.to_string()),
+        HdbValue::SECONDTIME(v) => json!(v.to_string()),
+        HdbValue::BINARY(v)
+        | HdbValue::DBSTRING(v)
+        | HdbValue::GEOMETRY(v)
+        | HdbValue::POINT(v) => binary_to_json(&v, v.len() as u64),
+        HdbValue::ASYNC_BLOB(mut lob) => {
+            let total = lob.total_byte_length();
+            let data = match LobSlice::plan(total, total) {
+                Some(slice) => lob.read_slice(0, slice.length).await?,
+                None => lob.into_bytes().await?,
+            };
+            binary_to_json(&data, total)
+        }
+        HdbValue::ASYNC_CLOB(mut lob) => {
+            let total = lob.total_byte_length();
+            let (text, partial) = match LobSlice::plan(total, total) {
+                Some(slice) => (lob.read_slice(0, slice.length).await?.data, slice.partial),
+                None => (lob.into_string().await?, false),
+            };
+            text_to_json(text, partial, total)
+        }
+        HdbValue::ASYNC_NCLOB(mut lob) => {
+            let total = lob.total_byte_length();
+            // NCLOB slices are addressed in characters, not bytes.
+            let (text, partial) = match LobSlice::plan(total, lob.total_char_length()) {
+                Some(slice) => (lob.read_slice(0, slice.length).await?.data, slice.partial),
+                None => (lob.into_string().await?, false),
+            };
+            text_to_json(text, partial, total)
+        }
+        HdbValue::ARRAY(items) => {
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                values.push(Box::pin(hdb_value_to_json(item)).await?);
+            }
+            Value::Array(values)
+        }
+    })
+}
+
+/// Prefix to read of a LOB that is too large to be returned whole.
+#[derive(Debug, PartialEq, Eq)]
+struct LobSlice {
+    /// In the units that address the LOB: bytes, or characters for NCLOB.
+    length: u32,
+    partial: bool,
+}
+
+impl LobSlice {
+    fn plan(total_bytes: u64, total_units: u64) -> Option<Self> {
+        let cap = MAX_VALUE_BYTES as u64;
+        (total_bytes > cap).then(|| Self {
+            length: total_units.min(cap) as u32,
+            partial: total_units > cap,
+        })
+    }
+}
+
+fn binary_to_json(data: &[u8], total_bytes: u64) -> Value {
+    let kept = &data[..data.len().min(MAX_VALUE_BYTES)];
+    let truncated = (kept.len() as u64) < total_bytes;
+    capped_json(BASE64.encode(kept), truncated, total_bytes)
+}
+
+fn text_to_json(mut text: String, partial: bool, total_bytes: u64) -> Value {
+    let end = text.floor_char_boundary(MAX_VALUE_BYTES);
+    let truncated = partial || end < text.len();
+    text.truncate(end);
+    capped_json(text, truncated, total_bytes)
+}
+
+fn capped_json(data: String, truncated: bool, total_bytes: u64) -> Value {
+    if truncated {
+        json!({ "truncated": true, "total_bytes": total_bytes, "data": data })
+    } else {
+        Value::String(data)
+    }
+}
+
+/// Serialized length of `value`, without building the string.
+fn json_len(value: &Value) -> usize {
+    struct Counter(usize);
+
+    impl fmt::Write for Counter {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            self.0 += s.len();
+            Ok(())
+        }
+    }
+
+    let mut counter = Counter(0);
+    // A failure would leave the size unknown, so treat it as over any budget.
+    match write!(counter, "{value}") {
+        Ok(()) => counter.0,
+        Err(fmt::Error) => usize::MAX,
+    }
+}
+
+/// Size and time limits shared by all rows of one tool call.
+#[derive(Debug)]
+pub struct ResponseBudget {
+    remaining_bytes: usize,
+    timeout: Duration,
+    time_left: Duration,
+}
+
+impl ResponseBudget {
+    /// A full byte budget and `timeout` of conversion time.
+    pub const fn new(timeout: Duration) -> Self {
+        Self {
+            remaining_bytes: MAX_RESPONSE_BYTES,
+            timeout,
+            time_left: timeout,
+        }
+    }
+
+    /// Build the result of a query, marked as truncated if any row was left out.
+    pub async fn query_result<'a, R>(
+        mut self,
+        columns: Vec<String>,
+        rows: impl IntoIterator<Item = R>,
+        max_rows: usize,
+    ) -> crate::Result<QueryResult>
+    where
+        R: IntoIterator<Item = HdbValue<'a>>,
+    {
+        let (rows, truncated) = self.convert_rows(rows, max_rows).await?;
+        Ok(QueryResult {
+            columns,
+            row_count: rows.len(),
+            rows,
+            truncated,
+        })
+    }
+
+    /// Convert at most `max_rows` rows, reporting whether any row was left out.
+    ///
+    /// The first row that exceeds the byte budget and all rows after it are omitted.
+    pub async fn convert_rows<'a, R>(
+        &mut self,
+        rows: impl IntoIterator<Item = R>,
+        max_rows: usize,
+    ) -> crate::Result<(Vec<Vec<Value>>, bool)>
+    where
+        R: IntoIterator<Item = HdbValue<'a>>,
+    {
+        let (time_left, timeout) = (self.time_left, self.timeout);
+        let started = Instant::now();
+        let conversion = async {
+            let mut converted = Vec::new();
+            for row in rows {
+                if converted.len() >= max_rows {
+                    return Ok((converted, true));
+                }
+                let mut values = Vec::new();
+                for value in row {
+                    let value = hdb_value_to_json(value).await?;
+                    let size = json_len(&value);
+                    let Some(remaining) = self.remaining_bytes.checked_sub(size) else {
+                        self.remaining_bytes = 0;
+                        return Ok((converted, true));
+                    };
+                    self.remaining_bytes = remaining;
+                    values.push(value);
+                }
+                converted.push(values);
+            }
+            Ok::<_, HdbError>((converted, false))
+        };
+        let result = tokio::time::timeout(time_left, conversion).await;
+        self.time_left = time_left.saturating_sub(started.elapsed());
+        result
+            .map_err(|_| Error::QueryTimeout(timeout))?
+            .map_err(Error::from)
     }
 }
 
@@ -41,7 +232,7 @@ pub fn hdb_value_to_json(value: &HdbValue) -> serde_json::Value {
 pub async fn cached_or_fetch<T, F, Fut>(
     cache: &dyn crate::cache::CacheProvider,
     key: &crate::cache::CacheKey,
-    ttl: std::time::Duration,
+    ttl: Duration,
     fetch: F,
 ) -> crate::Result<T>
 where
@@ -114,71 +305,169 @@ where
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_hdb_value_to_json_null() {
-        let result = hdb_value_to_json(&HdbValue::NULL);
+    #[tokio::test]
+    async fn test_hdb_value_to_json_null() {
+        let result = hdb_value_to_json(HdbValue::NULL).await.unwrap();
         assert!(result.is_null());
     }
 
-    #[test]
-    fn test_hdb_value_to_json_tinyint() {
-        let result = hdb_value_to_json(&HdbValue::TINYINT(42));
+    #[tokio::test]
+    async fn test_hdb_value_to_json_tinyint() {
+        let result = hdb_value_to_json(HdbValue::TINYINT(42)).await.unwrap();
         assert_eq!(result.as_u64(), Some(42));
     }
 
-    #[test]
-    fn test_hdb_value_to_json_smallint() {
-        let result = hdb_value_to_json(&HdbValue::SMALLINT(1234));
+    #[tokio::test]
+    async fn test_hdb_value_to_json_smallint() {
+        let result = hdb_value_to_json(HdbValue::SMALLINT(1234)).await.unwrap();
         assert_eq!(result.as_i64(), Some(1234));
     }
 
-    #[test]
-    fn test_hdb_value_to_json_int() {
-        let result = hdb_value_to_json(&HdbValue::INT(123456));
+    #[tokio::test]
+    async fn test_hdb_value_to_json_int() {
+        let result = hdb_value_to_json(HdbValue::INT(123456)).await.unwrap();
         assert_eq!(result.as_i64(), Some(123456));
     }
 
-    #[test]
-    fn test_hdb_value_to_json_bigint() {
-        let result = hdb_value_to_json(&HdbValue::BIGINT(9_876_543_210));
+    #[tokio::test]
+    async fn test_hdb_value_to_json_bigint() {
+        let result = hdb_value_to_json(HdbValue::BIGINT(9_876_543_210))
+            .await
+            .unwrap();
         assert_eq!(result.as_i64(), Some(9_876_543_210));
     }
 
-    #[test]
-    fn test_hdb_value_to_json_real() {
-        let result = hdb_value_to_json(&HdbValue::REAL(3.14));
+    #[tokio::test]
+    async fn test_hdb_value_to_json_real() {
+        let result = hdb_value_to_json(HdbValue::REAL(3.14)).await.unwrap();
         assert!(result.is_number());
     }
 
-    #[test]
-    fn test_hdb_value_to_json_double() {
-        let result = hdb_value_to_json(&HdbValue::DOUBLE(2.71828));
+    #[tokio::test]
+    async fn test_hdb_value_to_json_double() {
+        let result = hdb_value_to_json(HdbValue::DOUBLE(2.71828)).await.unwrap();
         assert_eq!(result.as_f64(), Some(2.71828));
     }
 
-    #[test]
-    fn test_hdb_value_to_json_string() {
-        let result = hdb_value_to_json(&HdbValue::STRING("hello world".to_string()));
+    #[tokio::test]
+    async fn test_hdb_value_to_json_string() {
+        let result = hdb_value_to_json(HdbValue::STRING("hello world".to_string()))
+            .await
+            .unwrap();
         assert_eq!(result.as_str(), Some("hello world"));
     }
 
-    #[test]
-    fn test_hdb_value_to_json_boolean_true() {
-        let result = hdb_value_to_json(&HdbValue::BOOLEAN(true));
+    #[tokio::test]
+    async fn test_hdb_value_to_json_boolean_true() {
+        let result = hdb_value_to_json(HdbValue::BOOLEAN(true)).await.unwrap();
         assert_eq!(result.as_bool(), Some(true));
     }
 
-    #[test]
-    fn test_hdb_value_to_json_boolean_false() {
-        let result = hdb_value_to_json(&HdbValue::BOOLEAN(false));
+    #[tokio::test]
+    async fn test_hdb_value_to_json_boolean_false() {
+        let result = hdb_value_to_json(HdbValue::BOOLEAN(false)).await.unwrap();
         assert_eq!(result.as_bool(), Some(false));
     }
 
+    #[tokio::test]
+    async fn test_hdb_value_to_json_binary_is_base64() {
+        let result = hdb_value_to_json(HdbValue::BINARY(vec![1, 2, 255]))
+            .await
+            .unwrap();
+        assert_eq!(result, json!("AQL/"));
+    }
+
+    #[tokio::test]
+    async fn test_hdb_value_to_json_oversized_binary_reports_truncation() {
+        let size = MAX_VALUE_BYTES + 1;
+        let result = hdb_value_to_json(HdbValue::BINARY(vec![0; size]))
+            .await
+            .unwrap();
+        assert_eq!(result["truncated"], json!(true));
+        assert_eq!(result["total_bytes"], json!(size));
+    }
+
+    #[tokio::test]
+    async fn test_response_budget_omits_rows_that_do_not_fit() {
+        let row = || vec![HdbValue::BINARY(vec![0; MAX_VALUE_BYTES])];
+        let mut budget = ResponseBudget::new(Duration::from_secs(5));
+
+        let (rows, truncated) = budget
+            .convert_rows((0..10).map(|_| row()), usize::MAX)
+            .await
+            .unwrap();
+        assert!(truncated);
+        assert_eq!(
+            rows.len(),
+            MAX_RESPONSE_BYTES / (MAX_VALUE_BYTES * 4 / 3 + 6)
+        );
+
+        let (rows, truncated) = budget.convert_rows([row()], usize::MAX).await.unwrap();
+        assert!(truncated && rows.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_query_result_is_truncated_only_when_rows_are_dropped() {
+        for (max_rows, expected) in [(1, true), (2, false)] {
+            let rows = [vec![HdbValue::INT(1)], vec![HdbValue::INT(2)]];
+            let result = ResponseBudget::new(Duration::from_secs(5))
+                .query_result(vec!["N".to_string()], rows, max_rows)
+                .await
+                .unwrap();
+            assert_eq!(result.truncated, expected);
+            assert_eq!(result.row_count, max_rows);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_response_budget_applies_row_limit() {
+        let mut budget = ResponseBudget::new(Duration::from_secs(5));
+        let rows = [vec![HdbValue::INT(1)], vec![HdbValue::INT(2)]];
+
+        let (rows, truncated) = budget.convert_rows(rows, 1).await.unwrap();
+        assert!(truncated);
+        assert_eq!(rows, vec![vec![json!(1)]]);
+    }
+
     #[test]
-    fn test_hdb_value_to_json_binary_fallback() {
-        let result = hdb_value_to_json(&HdbValue::BINARY(vec![1, 2, 3]));
-        assert!(result.is_string());
-        assert!(result.as_str().unwrap().contains("BINARY"));
+    fn test_oversized_lob_slice_is_marked_partial() {
+        let cap = MAX_VALUE_BYTES as u64;
+        assert_eq!(LobSlice::plan(cap, cap), None);
+
+        // CLOB and BLOB: units are bytes
+        let slice = LobSlice::plan(cap + 1, cap + 1).unwrap();
+        let text = "a".repeat(slice.length as usize);
+        let result = text_to_json(text, slice.partial, cap + 1);
+        assert_eq!(result["truncated"], json!(true));
+        assert_eq!(result["total_bytes"], json!(cap + 1));
+
+        // NCLOB with fewer characters than the cap is read whole
+        assert!(!LobSlice::plan(cap + 1, cap / 2).unwrap().partial);
+    }
+
+    #[tokio::test]
+    async fn test_time_between_conversions_is_not_charged() {
+        let timeout = Duration::from_millis(200);
+        let mut budget = ResponseBudget::new(timeout);
+        tokio::time::sleep(timeout).await;
+        budget
+            .convert_rows([vec![HdbValue::INT(1)]], 1)
+            .await
+            .unwrap();
+        assert!(budget.time_left > timeout / 2);
+    }
+
+    #[test]
+    fn test_json_len_matches_serialization() {
+        let value = json!({ "a": ["é\n\"", 1.5, null] });
+        assert_eq!(json_len(&value), value.to_string().len());
+    }
+
+    #[test]
+    fn test_text_truncation_keeps_char_boundary() {
+        let text = "é".repeat(MAX_VALUE_BYTES);
+        let result = text_to_json(format!("a{text}"), false, 0);
+        assert_eq!(result["data"].as_str().unwrap().len(), MAX_VALUE_BYTES - 1);
     }
 }
 

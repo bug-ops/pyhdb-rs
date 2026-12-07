@@ -120,7 +120,7 @@ THE SYSTEM SHALL convert Python values with one converter shared by sync and asy
 
 ### FR-006
 
-WHEN a `bytes` value is bound THE SYSTEM SHALL send it as one binary value. By code reading, the current sync converter serializes it as a sequence of integers, which the driver treats as one parameter per byte; parity must not copy this (#265).
+WHEN a `bytes` value is bound THE SYSTEM SHALL send it as one binary value. The sync converter already does this, for `bytes` and `bytearray`.
 
 **Priority**: must
 
@@ -128,7 +128,7 @@ WHEN a `bytes` value is bound THE SYSTEM SHALL send it as one binary value. By c
 
 WHEN an async `execute` returns affected rows or plain success instead of a result set THE SYSTEM SHALL succeed, set `description` to `None` and set `rowcount` to the affected count (or -1). This applies with and without parameters.
 
-**Priority**: should. This differs from sync `execute`, which raises for such statements. [NEEDS CLARIFICATION: confirm the divergence, or require strict sync parity]
+**Priority**: should. This matches sync `execute`. Calls without parameters already behave this way (#336).
 
 ### FR-008
 
@@ -173,10 +173,10 @@ Existing positional calls such as `execute_arrow(sql, config)` SHALL keep workin
 | Empty `seq_of_parameters` | Same as sync. [NEEDS CLARIFICATION: sync errors for statements with input parameters; is a no-op preferred for both?] |
 | `str` passed as `parameters` | Same as sync (treated as a character sequence). [NEEDS CLARIFICATION: reject in both APIs?] |
 | `int` outside 64-bit range | Conversion error, as sync |
-| `time` with microseconds, aware `datetime` | Same as sync: fraction of `time` and timezone are dropped (known defect #266; sync and async change together) |
+| `time` with microseconds, aware `datetime` | Same as sync: aware `datetime` is converted to UTC; `time` with microseconds or a time zone raises `DataError` |
 | Closed or returned connection | `OperationalError`, as today |
 | Failed call | Cursor does not report the previous call's `description` or `rowcount` |
-| `execute_arrow` on a non-query | Error from the driver. The statement may already have run |
+| `execute_arrow` on a non-query | Empty reader with no columns, as sync |
 
 ## 7. Success Criteria
 
@@ -203,7 +203,7 @@ Existing positional calls such as `execute_arrow(sql, config)` SHALL keep workin
 
 ## 9. Open Questions
 
-- The FR-007 and section 6 markers above.
+- The section 6 markers above.
 - [NEEDS CLARIFICATION: is a live HANA instance available to verify SC-002 and FR-006? Integration tests skip without `HANA_HOST`.]
 
 ## 10. See Also

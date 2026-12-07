@@ -111,3 +111,9 @@ pub const PROCEDURE_STATUS_SUCCESS: &str = "success";
 /// Used when authentication is disabled but cache is enabled.
 #[cfg(feature = "cache")]
 pub const CACHE_SYSTEM_USER: &str = "_system";
+
+// ASSUMPTION: 1 MiB per value keeps a tool response usable for an assistant.
+pub const MAX_VALUE_BYTES: usize = 1 << 20;
+// ASSUMPTION: 8 MiB of row data per response. It does not bound server memory:
+// the driver still loads the whole result set (#253).
+pub const MAX_RESPONSE_BYTES: usize = 8 << 20;

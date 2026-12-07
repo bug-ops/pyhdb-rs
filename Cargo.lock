@@ -1602,15 +1602,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hdbconnect"
-version = "0.33.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "56cd0d1f60cbdbb19bc1616fe9d625193119144bd40a8c6db22e007aa47de8ee"
-dependencies = [
- "hdbconnect_impl",
-]
-
-[[package]]
 name = "hdbconnect-arrow"
 version = "0.5.0"
 dependencies = [
@@ -1636,11 +1627,11 @@ dependencies = [
  "arc-swap",
  "async-trait",
  "axum",
+ "base64 0.23.1",
  "clap",
  "codspeed-criterion-compat",
  "deadpool",
  "futures",
- "hdbconnect",
  "hdbconnect_async",
  "jsonwebtoken",
  "metrics",
@@ -1652,6 +1643,7 @@ dependencies = [
  "parking_lot 0.13.0",
  "reqwest 0.13.5",
  "rmcp",
+ "rustls",
  "schemars 1.2.3",
  "serde",
  "serde_json",

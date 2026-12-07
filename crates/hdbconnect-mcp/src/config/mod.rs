@@ -1,6 +1,6 @@
 //! Configuration management
 //!
-//! Supports configuration loading with precedence: env > file > CLI > defaults
+//! Supports configuration loading with precedence: CLI > env > file > defaults
 
 mod builder;
 mod dml;
@@ -9,6 +9,8 @@ mod file;
 mod procedure;
 mod runtime;
 
+use std::path::Path;
+
 pub use builder::{Config, ConfigBuilder, TelemetryConfig, TransportConfig, TransportMode};
 pub use dml::{AllowedOperations, DmlConfig, DmlOperation};
 pub use procedure::ProcedureConfig;
@@ -16,33 +18,20 @@ pub use runtime::{ReloadResult, ReloadTrigger, RuntimeConfig, RuntimeConfigHolde
 
 use crate::Result;
 
-/// Load configuration with precedence: env > file > defaults
-pub fn load_config() -> Result<ConfigBuilder> {
-    let mut builder = ConfigBuilder::new();
+/// Load the configuration file and apply the environment on top of it.
+///
+/// Command line arguments rank above both: apply them to the returned builder.
+/// Without an explicit `path` the standard locations are searched.
+pub fn load_config(path: Option<&Path>) -> Result<ConfigBuilder> {
+    let found = path.map_or_else(file::find_config_file, |p| Some(p.to_path_buf()));
 
-    // Load from config file if exists
-    if let Some(path) = file::find_config_file() {
+    let mut builder = ConfigBuilder::new();
+    if let Some(path) = found {
         tracing::info!("Loading configuration from {}", path.display());
         builder = file::load_from_file(&path, builder)?;
     }
 
-    // Override with environment variables
-    builder = env::load_from_env(builder)?;
-
-    Ok(builder)
-}
-
-/// Load configuration from a specific file path
-pub fn load_config_from_path(path: &std::path::Path) -> Result<ConfigBuilder> {
-    let mut builder = ConfigBuilder::new();
-
-    // Load from specified file
-    builder = file::load_from_file(path, builder)?;
-
-    // Override with environment variables
-    builder = env::load_from_env(builder)?;
-
-    Ok(builder)
+    env::load_from_env(builder)
 }
 
 #[cfg(test)]
@@ -53,7 +42,7 @@ mod tests {
 
     #[test]
     fn test_load_config_no_file() {
-        let result = load_config();
+        let result = load_config(None);
         assert!(result.is_ok());
     }
 
@@ -66,14 +55,14 @@ mod tests {
         writeln!(file, r#"url = "hdbsql://user:pass@localhost:30015""#).unwrap();
         writeln!(file, r#"pool_size = 5"#).unwrap();
 
-        let result = load_config_from_path(&config_path);
+        let result = load_config(Some(&config_path));
         assert!(result.is_ok());
     }
 
     #[test]
     fn test_load_config_from_path_not_found() {
-        let path = std::path::Path::new("/nonexistent/config.toml");
-        let result = load_config_from_path(path);
+        let path = Path::new("/nonexistent/config.toml");
+        let result = load_config(Some(path));
         assert!(result.is_err());
     }
 
@@ -85,7 +74,7 @@ mod tests {
         let mut file = std::fs::File::create(&config_path).unwrap();
         writeln!(file, "not valid toml [[[").unwrap();
 
-        let result = load_config_from_path(&config_path);
+        let result = load_config(Some(&config_path));
         assert!(result.is_err());
     }
 }

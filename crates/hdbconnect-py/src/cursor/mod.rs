@@ -2,6 +2,7 @@
 //!
 //! Provides typestate-based cursor management.
 
+mod params;
 pub mod state;
 pub mod wrapper;
 

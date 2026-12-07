@@ -34,7 +34,7 @@ related:
 
 ## 3. Testing Strategy
 
-pytest-asyncio with a HANA stand-in (#314): concurrency limits, timeouts, restart, cancellation, release order.
+pytest with the HANA stand-in (`tests/e2e`): concurrency limits, timeouts, restart, cancellation, release order.
 
 ## 4. Contracts
 

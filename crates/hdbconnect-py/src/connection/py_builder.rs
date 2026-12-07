@@ -39,7 +39,7 @@ use crate::config::PyConnectionConfig;
 use crate::connection::wrapper::{ConnectionInner, PyConnection};
 use crate::cursor_holdability::PyCursorHoldability;
 use crate::error::PyHdbError;
-use crate::runtime::block_on;
+use crate::runtime::{InRuntime, block_on};
 use crate::tls::{PyTlsConfig, TlsConfigInner};
 use crate::types::prepared_cache::{DEFAULT_CACHE_CAPACITY, PreparedStatementCache};
 use crate::utils::ParsedConnectionUrl;
@@ -450,7 +450,7 @@ impl PyConnectionBuilder {
         }
 
         Ok(PyConnection::from_parts(
-            Arc::new(Mutex::new(ConnectionInner::Connected(conn))),
+            Arc::new(Mutex::new(ConnectionInner::Connected(InRuntime::new(conn)))),
             true,
             Mutex::new(PreparedStatementCache::new(cache_size)),
         ))
@@ -731,7 +731,7 @@ impl PyAsyncConnectionBuilder {
         let application_version = self.application_version.clone();
         let application_source = self.application_source.clone();
 
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::async_support::future_into_py(py, async move {
             let mut builder = hdbconnect_async::ConnectParams::builder();
             builder.hostname(&host);
             builder.port(port);
@@ -795,7 +795,7 @@ impl PyAsyncConnectionBuilder {
             }
 
             let inner = Arc::new(TokioMutex::new(AsyncConnectionInner::Connected {
-                connection,
+                connection: InRuntime::new(connection),
             }));
 
             let statement_cache =

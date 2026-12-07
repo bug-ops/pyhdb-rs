@@ -7,8 +7,8 @@
 //! Both sync and async readers provide `O(batch_size)` memory usage through
 //! true row-by-row streaming:
 //!
-//! - **Sync API**: Uses `ResultSet::next()` iterator for streaming
-//! - **Async API**: Uses `ResultSet::next_row().await` for streaming
+//! - **Sync API**: Fetches on demand, when the consumer asks for the next batch
+//! - **Async API**: A producer task fetches ahead into a bounded channel
 //!
 //! ```python
 //! # Both APIs stream efficiently
@@ -19,68 +19,8 @@
 //! reader = await async_conn.execute_arrow("SELECT * FROM large_table", batch_size=10000)
 //! ```
 //!
-//! # Safety Model
-//!
-//! This module contains `unsafe impl Send` for `StreamingReader` and
-//! `AsyncStreamingReader`. This section documents the safety guarantees
-//! and usage patterns.
-//!
-//! ## Why `unsafe impl Send` is Required
-//!
-//! `pyo3_arrow::PyRecordBatchReader::new()` requires its iterator to be `Send`.
-//! This allows the reader to be moved across thread boundaries, which is
-//! necessary for Python's threading model and async runtimes.
-//!
-//! `hdbconnect::ResultSet` is `!Send` because it may contain non-thread-safe
-//! internals (TCP stream state, buffers). However, we can safely implement
-//! `Send` because we maintain strict invariants.
-//!
-//! ## Safety Invariants
-//!
-//! 1. **Single-Owner Semantics**: Only one `StreamingReader` owns the `ResultSet` at a time.
-//!    Ownership is transferred via `std::mem::replace` in `fetch_arrow()`.
-//!
-//! 2. **GIL Synchronization**: All Python object access requires holding the GIL. `PyO3`'s type
-//!    system enforces this at compile time.
-//!
-//! 3. **Sequential Iteration**: The Arrow C Stream protocol is inherently sequential. `get_next()`
-//!    is called one batch at a time.
-//!
-//! 4. **Lifetime Bound**: The reader's lifetime is tied to the Python object, preventing
-//!    use-after-free.
-//!
-//! ## Correct Usage
-//!
-//! ```python
-//! # Safe: Reader moved to consumer
-//! reader = conn.execute_arrow("SELECT * FROM table")
-//! df = polars.from_arrow(reader)  # Reader consumed
-//! ```
-//!
-//! ## Anti-Patterns (DO NOT DO)
-//!
-//! ```python
-//! # UNSAFE: Concurrent access
-//! reader = conn.execute_arrow("SELECT * FROM table")
-//! # DO NOT access reader from multiple threads simultaneously
-//! ```
-//!
-//! ## Anti-Pattern: Attempting to Clone Reader (Rust)
-//!
-//! `StreamingReader` does NOT implement `Clone`. The following will not compile:
-//!
-//! ```compile_fail
-//! // ERROR: Clone is intentionally not implemented for StreamingReader
-//! // because it would violate single-owner semantics.
-//! fn attempt_clone(reader: hdbconnect_py::reader::StreamingReader) {
-//!     let _cloned = reader.clone();  // no method named `clone` found
-//! }
-//! ```
-//!
-//! ## Review Policy
-//!
-//! `unsafe impl Send` implementations are reviewed every 6 months.
-//! See `SAFETY REVIEW` comments above each impl.
+//! Both readers surface fetch and conversion errors to the consumer: a failed
+//! stream never looks like a shorter result.
 
 use std::sync::Arc;
 
@@ -90,53 +30,7 @@ use hdbconnect_arrow::{BatchConfig, FieldMetadataExt, HanaBatchProcessor};
 use pyo3::prelude::*;
 
 use crate::error::PyHdbError;
-
-#[cfg(debug_assertions)]
-mod safety_validator {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    pub struct IterationGuard {
-        is_iterating: AtomicBool,
-    }
-
-    impl IterationGuard {
-        pub const fn new() -> Self {
-            Self {
-                is_iterating: AtomicBool::new(false),
-            }
-        }
-
-        pub fn begin_iteration(&self) {
-            let was_iterating = self.is_iterating.swap(true, Ordering::SeqCst);
-            assert!(
-                !was_iterating,
-                "SAFETY VIOLATION: Concurrent iteration detected on StreamingReader. \
-                 The Arrow C Stream protocol requires sequential access."
-            );
-        }
-
-        pub fn end_iteration(&self) {
-            self.is_iterating.store(false, Ordering::SeqCst);
-        }
-    }
-}
-
-#[cfg(not(debug_assertions))]
-mod safety_validator {
-    pub struct IterationGuard;
-
-    impl IterationGuard {
-        pub const fn new() -> Self {
-            Self
-        }
-        #[inline(always)]
-        #[allow(clippy::unused_self, clippy::missing_const_for_fn)]
-        pub fn begin_iteration(&self) {}
-        #[inline(always)]
-        #[allow(clippy::unused_self, clippy::missing_const_for_fn)]
-        pub fn end_iteration(&self) {}
-    }
-}
+use crate::runtime::{InRuntime, block_on};
 
 /// Streams Arrow `RecordBatches` from HANA result set.
 /// Implements `__arrow_c_stream__` for zero-copy transfer.
@@ -153,84 +47,104 @@ impl std::fmt::Debug for PyRecordBatchReader {
     }
 }
 
-struct SyncFromAsyncResultSet {
-    batches: std::collections::VecDeque<RecordBatch>,
-    schema: SchemaRef,
+/// Rows of one result set, converted to batches on demand.
+struct BatchStream {
+    /// `None` once the stream ended or failed.
+    result_set: Option<InRuntime<hdbconnect_async::ResultSet>>,
+    processor: HanaBatchProcessor,
 }
 
-impl SyncFromAsyncResultSet {
-    fn new(result_set: hdbconnect_async::ResultSet, batch_size: usize) -> Self {
-        let schema = Self::build_schema(&result_set);
-        let config = BatchConfig::with_batch_size(batch_size);
-        let batches =
-            crate::runtime::block_on(Self::collect(result_set, Arc::clone(&schema), config));
-        Self { batches, schema }
-    }
-
-    fn build_schema(result_set: &hdbconnect_async::ResultSet) -> SchemaRef {
+impl BatchStream {
+    fn new(
+        result_set: InRuntime<hdbconnect_async::ResultSet>,
+        batch_size: usize,
+    ) -> (Self, SchemaRef) {
         let fields: Vec<_> = result_set
             .metadata()
             .iter()
             .map(FieldMetadataExt::to_arrow_field)
             .collect();
-        Arc::new(arrow_schema::Schema::new(fields))
+        let schema = Arc::new(arrow_schema::Schema::new(fields));
+        let config = BatchConfig::with_batch_size(batch_size);
+        let stream = Self {
+            result_set: Some(result_set),
+            processor: HanaBatchProcessor::new(Arc::clone(&schema), config),
+        };
+        (stream, schema)
     }
 
-    async fn collect(
-        mut result_set: hdbconnect_async::ResultSet,
-        schema: SchemaRef,
-        config: BatchConfig,
-    ) -> std::collections::VecDeque<RecordBatch> {
-        let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config);
-        let mut batches = std::collections::VecDeque::new();
+    async fn next_batch(&mut self) -> Option<Result<RecordBatch, arrow_schema::ArrowError>> {
+        let result_set = self.result_set.as_mut()?;
         loop {
-            match result_set.next_row().await {
-                Ok(Some(row)) => match processor.process_row(&row) {
-                    Ok(Some(batch)) => batches.push_back(batch),
-                    Ok(None) => {}
-                    Err(_) => break,
-                },
+            let converted = match result_set.next_row().await {
+                Ok(Some(row)) => self.processor.process_row_async(row).await,
                 Ok(None) => {
-                    if let Ok(Some(batch)) = processor.flush() {
-                        batches.push_back(batch);
-                    }
-                    break;
+                    self.result_set = None;
+                    return self.processor.flush().map_err(to_arrow_error).transpose();
                 }
-                Err(_) => break,
+                Err(e) => {
+                    self.result_set = None;
+                    return Some(Err(to_arrow_error(e)));
+                }
+            };
+            match converted {
+                Ok(Some(batch)) => return Some(Ok(batch)),
+                Ok(None) => {}
+                Err(e) => {
+                    self.result_set = None;
+                    return Some(Err(to_arrow_error(e)));
+                }
             }
         }
-        // result_set drops here — inside block_on, so tokio context is active
-        batches
-    }
-
-    fn next_inner(&mut self) -> Option<Result<RecordBatch, arrow_schema::ArrowError>> {
-        self.batches.pop_front().map(Ok)
     }
 }
 
-impl Iterator for SyncFromAsyncResultSet {
+/// Converts a fetch or conversion error to an Arrow stream error.
+fn to_arrow_error(e: impl std::fmt::Display) -> arrow_schema::ArrowError {
+    arrow_schema::ArrowError::ExternalError(Box::new(std::io::Error::other(e.to_string())))
+}
+
+/// Reader of the sync API: fetches only when the consumer asks for a batch.
+struct SyncStreamingReader {
+    stream: BatchStream,
+    schema: SchemaRef,
+}
+
+impl Iterator for SyncStreamingReader {
     type Item = Result<RecordBatch, arrow_schema::ArrowError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.next_inner()
+        block_on(self.stream.next_batch())
     }
 }
 
-impl arrow_array::RecordBatchReader for SyncFromAsyncResultSet {
+impl arrow_array::RecordBatchReader for SyncStreamingReader {
     fn schema(&self) -> SchemaRef {
         Arc::clone(&self.schema)
     }
 }
 
 impl PyRecordBatchReader {
-    pub fn from_resultset(
-        result_set: hdbconnect_async::ResultSet,
+    fn from_reader(reader: Box<dyn arrow_array::RecordBatchReader + Send>) -> Self {
+        Self {
+            inner: Some(pyo3_arrow::PyRecordBatchReader::new(reader)),
+        }
+    }
+
+    /// Reader without columns or rows, for statements that return no result set.
+    fn empty() -> Self {
+        let schema = Arc::new(arrow_schema::Schema::empty());
+        Self::from_reader(Box::new(arrow_array::RecordBatchIterator::new([], schema)))
+    }
+
+    /// Creates a lazy reader for the sync API.
+    pub(crate) fn from_resultset(
+        result_set: Option<InRuntime<hdbconnect_async::ResultSet>>,
         batch_size: usize,
-    ) -> PyResult<Self> {
-        let reader = SyncFromAsyncResultSet::new(result_set, batch_size);
-        let pyo3_reader = pyo3_arrow::PyRecordBatchReader::new(Box::new(reader));
-        Ok(Self {
-            inner: Some(pyo3_reader),
+    ) -> Self {
+        result_set.map_or_else(Self::empty, |rs| {
+            let (stream, schema) = BatchStream::new(rs, batch_size);
+            Self::from_reader(Box::new(SyncStreamingReader { stream, schema }))
         })
     }
 
@@ -241,22 +155,14 @@ impl PyRecordBatchReader {
     /// Memory usage is `O(batch_size)` - constant regardless of total row count.
     /// Rows are fetched one-by-one via `next_row().await` and batched incrementally.
     #[cfg(feature = "async")]
-    pub fn from_resultset_async(
-        result_set: hdbconnect_async::ResultSet,
+    pub(crate) fn from_resultset_async(
+        result_set: Option<InRuntime<hdbconnect_async::ResultSet>>,
         batch_size: usize,
-    ) -> PyResult<Self> {
-        let reader = AsyncStreamingReader::new(result_set, batch_size);
-        let pyo3_reader = pyo3_arrow::PyRecordBatchReader::new(Box::new(reader));
-        Ok(Self {
-            inner: Some(pyo3_reader),
+    ) -> Self {
+        result_set.map_or_else(Self::empty, |rs| {
+            Self::from_reader(Box::new(AsyncStreamingReader::new(rs, batch_size)))
         })
     }
-}
-
-/// Converts conversion error to Arrow error for channel transmission.
-#[cfg(feature = "async")]
-fn to_arrow_error(e: impl std::fmt::Display) -> arrow_schema::ArrowError {
-    arrow_schema::ArrowError::ExternalError(Box::new(std::io::Error::other(e.to_string())))
 }
 
 /// Async streaming reader with true row-by-row streaming and async backpressure.
@@ -280,101 +186,27 @@ fn to_arrow_error(e: impl std::fmt::Display) -> arrow_schema::ArrowError {
 struct AsyncStreamingReader {
     receiver: tokio::sync::mpsc::Receiver<Result<RecordBatch, arrow_schema::ArrowError>>,
     schema: SchemaRef,
-    guard: safety_validator::IterationGuard,
 }
-
-// Safety justification:
-// - AsyncStreamingReader contains only Send types:
-//   - tokio::sync::mpsc::Receiver<T> is Send if T: Send (RecordBatch is Send)
-//   - SchemaRef (Arc<Schema>) is Send + Sync
-//   - IterationGuard contains AtomicBool which is Send + Sync
-// - No shared mutable state, no thread-unsafe types, no raw pointers
-//
-// The tokio channel receiver is moved into this struct and never shared.
-// All access is sequential via the Iterator trait.
-#[cfg(feature = "async")]
-unsafe impl Send for AsyncStreamingReader {}
 
 #[cfg(feature = "async")]
 impl AsyncStreamingReader {
     /// Channel buffer size (number of batches to buffer before backpressure).
     const CHANNEL_BUFFER_SIZE: usize = 4;
 
-    /// Creates async reader with true streaming semantics.
-    ///
-    /// # Memory Guarantees
-    ///
-    /// Memory usage is `O(batch_size)` - constant regardless of total row count.
-    /// Uses `next_row().await` to fetch rows incrementally, never materializing
-    /// the entire result set.
-    fn new(mut result_set: hdbconnect_async::ResultSet, batch_size: usize) -> Self {
-        let schema = Self::build_schema(&result_set);
-        let config = BatchConfig::with_batch_size(batch_size);
-
-        // tokio::sync::mpsc for async producer with backpressure
+    /// Spawns the producer task; must be called inside a tokio runtime.
+    fn new(result_set: InRuntime<hdbconnect_async::ResultSet>, batch_size: usize) -> Self {
+        let (mut stream, schema) = BatchStream::new(result_set, batch_size);
         let (sender, receiver) = tokio::sync::mpsc::channel(Self::CHANNEL_BUFFER_SIZE);
 
-        let schema_clone = Arc::clone(&schema);
-
-        // Spawn streaming producer task
         tokio::task::spawn(async move {
-            let mut processor = HanaBatchProcessor::new(schema_clone, config);
-
-            // True streaming: fetch rows one-by-one via next_row().await
-            loop {
-                match result_set.next_row().await {
-                    Ok(Some(row)) => {
-                        match processor.process_row(&row) {
-                            Ok(Some(batch)) => {
-                                // Async send with backpressure - pauses if channel full
-                                if sender.send(Ok(batch)).await.is_err() {
-                                    return; // Consumer dropped, stop producing
-                                }
-                            }
-                            Ok(None) => {}
-                            Err(e) => {
-                                let _ = sender.send(Err(to_arrow_error(e))).await;
-                                return;
-                            }
-                        }
-                    }
-                    Ok(None) => {
-                        // End of result set - flush remaining buffered rows
-                        match processor.flush() {
-                            Ok(Some(final_batch)) => {
-                                let _ = sender.send(Ok(final_batch)).await;
-                            }
-                            Err(e) => {
-                                let _ = sender.send(Err(to_arrow_error(e))).await;
-                            }
-                            Ok(None) => {}
-                        }
-                        return;
-                    }
-                    Err(e) => {
-                        let _ = sender.send(Err(to_arrow_error(e))).await;
-                        return;
-                    }
+            while let Some(item) = stream.next_batch().await {
+                if sender.send(item).await.is_err() {
+                    return; // Consumer dropped, stop producing
                 }
             }
-            // Sender drops on function return (consumer dropped or error occurred)
         });
 
-        Self {
-            receiver,
-            schema,
-            guard: safety_validator::IterationGuard::new(),
-        }
-    }
-
-    fn build_schema(result_set: &hdbconnect_async::ResultSet) -> SchemaRef {
-        let fields: Vec<_> = result_set
-            .metadata()
-            .iter()
-            .map(FieldMetadataExt::to_arrow_field)
-            .collect();
-
-        Arc::new(arrow_schema::Schema::new(fields))
+        Self { receiver, schema }
     }
 }
 
@@ -383,14 +215,11 @@ impl Iterator for AsyncStreamingReader {
     type Item = Result<RecordBatch, arrow_schema::ArrowError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.guard.begin_iteration();
         // blocking_recv() is safe here because:
         // 1. Consumer runs in Python GIL thread (not tokio worker)
         // 2. Producer is on tokio runtime with async send
         // 3. This pattern is the recommended way to bridge async/sync in tokio
-        let result = self.receiver.blocking_recv();
-        self.guard.end_iteration();
-        result
+        self.receiver.blocking_recv()
     }
 }
 
@@ -489,7 +318,7 @@ mod tests {
     #[test]
     fn test_streaming_reader_is_send() {
         // Compile-time verification that Send is implemented
-        assert_send::<SyncFromAsyncResultSet>();
+        assert_send::<SyncStreamingReader>();
     }
 
     #[cfg(feature = "async")]

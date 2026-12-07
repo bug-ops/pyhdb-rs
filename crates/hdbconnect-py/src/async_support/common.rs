@@ -10,6 +10,7 @@ use pyo3::prelude::*;
 use crate::config::{DEFAULT_ARROW_BATCH_SIZE, PyArrowConfig};
 use crate::error::PyHdbError;
 use crate::reader::PyRecordBatchReader;
+use crate::statement::StatementOutcome;
 // Re-export from centralized utils module
 pub use crate::utils::{VALIDATION_QUERY, validate_non_negative_f64, validate_positive_u32};
 
@@ -69,34 +70,20 @@ pub async fn execute_arrow_impl(
     sql: &str,
     batch_size: usize,
 ) -> PyResult<PyRecordBatchReader> {
-    let rs = connection.query(sql).await.map_err(PyHdbError::from)?;
-    PyRecordBatchReader::from_resultset_async(rs, batch_size)
+    let outcome = execute_statement_impl(connection, sql).await?;
+    Ok(PyRecordBatchReader::from_resultset_async(
+        outcome.into_result_set()?,
+        batch_size,
+    ))
 }
 
-/// Executes a query and returns column descriptions (rows are discarded).
-pub async fn execute_query_impl(
-    connection: &mut hdbconnect_async::Connection,
+/// Executes a statement of any kind.
+pub(crate) async fn execute_statement_impl(
+    connection: &hdbconnect_async::Connection,
     sql: &str,
-) -> PyResult<Vec<crate::cursor::state::ColumnDescription>> {
-    let rs = connection.query(sql).await.map_err(PyHdbError::from)?;
-    let desc: Vec<crate::cursor::state::ColumnDescription> = rs
-        .metadata()
-        .iter()
-        .map(|f| {
-            let precision = f.precision();
-            let scale = f.scale();
-            crate::cursor::state::ColumnDescription {
-                name: f.columnname().to_string(),
-                type_code: f.type_id() as i16,
-                display_size: None,
-                internal_size: None,
-                precision: if precision > 0 { Some(precision) } else { None },
-                scale: if scale > 0 { Some(scale) } else { None },
-                nullable: f.is_nullable(),
-            }
-        })
-        .collect();
-    Ok(desc)
+) -> PyResult<StatementOutcome> {
+    let response = connection.statement(sql).await.map_err(PyHdbError::from)?;
+    Ok(response.into())
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════

@@ -36,7 +36,7 @@ use crate::constants::{
 };
 #[cfg(feature = "cache")]
 use crate::helpers::cached_or_fetch;
-use crate::helpers::{get_connection, hdb_value_to_json};
+use crate::helpers::{ResponseBudget, get_connection};
 use crate::pool::Pool;
 use crate::security::QueryGuard;
 use crate::types::{
@@ -135,9 +135,13 @@ impl ServerHandler {
             "Fetching tables from database"
         );
 
-        let result_set = self.query_guard.execute(conn.query(&query)).await?;
+        let result_set = conn
+            .run(self.query_guard.execute(conn.query(&query)))
+            .await?;
 
-        let rows = self.query_guard.execute(result_set.into_rows()).await?;
+        let rows = conn
+            .run(self.query_guard.execute(result_set.into_rows()))
+            .await?;
 
         let tables: Vec<TableInfo> = rows
             .into_iter()
@@ -173,9 +177,13 @@ impl ServerHandler {
             },
         );
 
-        let result_set = self.query_guard.execute(conn.query(&query)).await?;
+        let result_set = conn
+            .run(self.query_guard.execute(conn.query(&query)))
+            .await?;
 
-        let rows = self.query_guard.execute(result_set.into_rows()).await?;
+        let rows = conn
+            .run(self.query_guard.execute(result_set.into_rows()))
+            .await?;
 
         let columns: Vec<ColumnInfo> = rows
             .into_iter()
@@ -220,9 +228,13 @@ impl ServerHandler {
             (None, _) => LIST_PROCEDURES_CURRENT_SCHEMA.to_string(),
         };
 
-        let result_set = self.query_guard.execute(conn.query(&query)).await?;
+        let result_set = conn
+            .run(self.query_guard.execute(conn.query(&query)))
+            .await?;
 
-        let rows = self.query_guard.execute(result_set.into_rows()).await?;
+        let rows = conn
+            .run(self.query_guard.execute(result_set.into_rows()))
+            .await?;
 
         let procedures: Vec<ProcedureInfo> = rows
             .into_iter()
@@ -271,9 +283,13 @@ impl ServerHandler {
             },
         );
 
-        let result_set = self.query_guard.execute(conn.query(&query)).await?;
+        let result_set = conn
+            .run(self.query_guard.execute(conn.query(&query)))
+            .await?;
 
-        let rows = self.query_guard.execute(result_set.into_rows()).await?;
+        let rows = conn
+            .run(self.query_guard.execute(result_set.into_rows()))
+            .await?;
 
         let parameters: Vec<ProcedureParameter> = rows
             .into_iter()
@@ -347,38 +363,22 @@ impl ServerHandler {
             .await
             .map_err(|e| Error::Query(e.message.to_string()))?;
 
-        let result_set = self.query_guard.execute(conn.query(sql)).await?;
+        let result_set = conn.run(self.query_guard.execute(conn.query(sql))).await?;
 
         let metadata = result_set.metadata().clone();
-        let all_rows = self.query_guard.execute(result_set.into_rows()).await?;
+        let all_rows = conn
+            .run(self.query_guard.execute(result_set.into_rows()))
+            .await?;
 
         let columns: Vec<String> = metadata
             .iter()
             .map(|col| col.columnname().to_string())
             .collect();
 
-        let mut rows = Vec::new();
-        let mut count: usize = 0;
-
-        for row in all_rows {
-            if let Some(limit_val) = row_limit
-                && count >= limit_val as usize
-            {
-                break;
-            }
-
-            let row_data: Vec<serde_json::Value> =
-                row.into_iter().map(|v| hdb_value_to_json(&v)).collect();
-
-            rows.push(row_data);
-            count += 1;
-        }
-
-        Ok(QueryResult {
-            columns,
-            rows,
-            row_count: count,
-        })
+        let max_rows = row_limit.map_or(usize::MAX, |limit| limit as usize);
+        let budget = ResponseBudget::new(self.query_guard.timeout());
+        conn.run(budget.query_result(columns, all_rows, max_rows))
+            .await
     }
 }
 
@@ -389,9 +389,8 @@ impl ServerHandler {
         let start = std::time::Instant::now();
         let conn = get_connection(&self.pool).await?;
 
-        let query_result = self
-            .query_guard
-            .execute(conn.query(HEALTH_CHECK_QUERY))
+        let query_result = conn
+            .run(self.query_guard.execute(conn.query(HEALTH_CHECK_QUERY)))
             .await;
 
         match query_result {
@@ -670,35 +669,42 @@ impl ServerHandler {
         }
 
         // 7. Execute DML statement with transaction control
-        let conn = get_connection(&self.pool).await?;
+        let mut conn = get_connection(&self.pool).await?;
 
-        // Build the SQL with optional schema prefix
-        let sql_to_execute = if let Some(ref schema) = params.schema {
-            format!("SET SCHEMA \"{}\"; {}", schema.name, params.sql)
-        } else {
-            params.sql.clone()
-        };
+        if let Some(ref schema) = params.schema {
+            conn.discard_on_return();
+            let set_schema = format!("SET SCHEMA \"{}\"", schema.name);
+            conn.run(self.query_guard.execute(conn.exec(&set_schema)))
+                .await
+                .map_err(ErrorData::from)?;
+        }
+        let sql_to_execute = &params.sql;
 
         // 8. If row limit is set, use explicit transaction control
         if let Some(limit) = dml_config.max_affected_rows {
             // Disable auto-commit to control transaction manually
-            conn.set_auto_commit(false).await;
+            conn.begin_transaction().await;
 
-            let dml_result = self.query_guard.execute(conn.dml(&sql_to_execute)).await;
+            let dml_result = conn
+                .run(self.query_guard.execute(conn.dml(sql_to_execute)))
+                .await;
 
             let affected_rows = match dml_result {
                 Ok(rows) => rows,
+                // A rollback would wait for the abandoned statement; dropping the lease
+                // closes the session, which ends the transaction.
+                Err(e @ Error::QueryTimeout(_)) => return Err(ErrorData::from(e)),
                 Err(e) => {
                     // Rollback on error and re-enable auto-commit
-                    if let Err(rollback_err) = conn.rollback().await {
-                        tracing::warn!(
+                    match conn.rollback().await {
+                        Ok(()) => conn.end_transaction().await,
+                        Err(rollback_err) => tracing::warn!(
                             tool = "execute_dml",
                             operation = %operation,
                             error = %rollback_err,
                             "Failed to rollback after DML error (in error recovery path)"
-                        );
+                        ),
                     }
-                    conn.set_auto_commit(true).await;
                     return Err(ErrorData::from(e));
                 }
             };
@@ -708,18 +714,16 @@ impl ServerHandler {
             // Check row limit BEFORE commit
             if affected_rows_u64 > u64::from(limit.get()) {
                 // ROLLBACK: limit exceeded
-                let rollback_result = conn.rollback().await;
-                conn.set_auto_commit(true).await;
-
-                if let Err(e) = rollback_result {
-                    tracing::error!(
+                match conn.rollback().await {
+                    Ok(()) => conn.end_transaction().await,
+                    Err(e) => tracing::error!(
                         tool = "execute_dml",
                         operation = %operation,
                         affected_rows = affected_rows,
                         limit = limit.get(),
                         error = %e,
                         "Failed to rollback after row limit exceeded"
-                    );
+                    ),
                 }
 
                 tracing::warn!(
@@ -737,10 +741,7 @@ impl ServerHandler {
             }
 
             // COMMIT: within limit
-            let commit_result = conn.commit().await;
-            conn.set_auto_commit(true).await;
-
-            if let Err(e) = commit_result {
+            if let Err(e) = conn.commit().await {
                 tracing::error!(
                     tool = "execute_dml",
                     operation = %operation,
@@ -750,6 +751,7 @@ impl ServerHandler {
                 );
                 return Err(ErrorData::from(Error::Connection(e)));
             }
+            conn.end_transaction().await;
 
             tracing::info!(
                 tool = "execute_dml",
@@ -766,9 +768,8 @@ impl ServerHandler {
             }))
         } else {
             // No row limit: execute with auto-commit (default behavior)
-            let affected_rows = self
-                .query_guard
-                .execute(conn.dml(&sql_to_execute))
+            let affected_rows = conn
+                .run(self.query_guard.execute(conn.dml(sql_to_execute)))
                 .await
                 .map_err(ErrorData::from)?;
 
@@ -1038,16 +1039,15 @@ impl ServerHandler {
         );
 
         // 7. Execute with transaction control
-        let conn = get_connection(&self.pool).await?;
+        let mut conn = get_connection(&self.pool).await?;
 
         if params.explicit_transaction {
-            conn.set_auto_commit(false).await;
+            conn.begin_transaction().await;
         }
 
         // 8. Execute procedure
-        let response = self
-            .query_guard
-            .execute(conn.statement(&call_sql))
+        let response = conn
+            .run(self.query_guard.execute(conn.statement(&call_sql)))
             .await
             .map_err(ErrorData::from)?;
 
@@ -1064,20 +1064,22 @@ impl ServerHandler {
         let mut affected_rows: Option<u64> = None;
         let mut result_set_index = 0;
 
+        let mut budget = ResponseBudget::new(self.query_guard.timeout());
+
         for return_value in response {
             match return_value {
                 hdbconnect_async::HdbReturnValue::ResultSet(rs) => {
                     if result_set_index >= max_sets {
                         if params.explicit_transaction {
-                            if let Err(e) = conn.rollback().await {
-                                tracing::warn!(
+                            match conn.rollback().await {
+                                Ok(()) => conn.end_transaction().await,
+                                Err(e) => tracing::warn!(
                                     tool = "call_procedure",
                                     procedure = %params.procedure,
                                     error = %e,
                                     "Failed to rollback after result set limit exceeded (in error path)"
-                                );
+                                ),
                             }
-                            conn.set_auto_commit(true).await;
                         }
                         return Err(ErrorData::from(Error::ProcedureResultSetLimitExceeded {
                             actual: result_set_index + 1,
@@ -1091,24 +1093,15 @@ impl ServerHandler {
                         .map(|col| col.columnname().to_string())
                         .collect();
 
-                    let all_rows = self
-                        .query_guard
-                        .execute(rs.into_rows())
+                    let all_rows = conn
+                        .run(self.query_guard.execute(rs.into_rows()))
                         .await
                         .map_err(ErrorData::from)?;
 
-                    let mut rows = Vec::new();
-                    let mut truncated = false;
-
-                    for (idx, row) in all_rows.into_iter().enumerate() {
-                        if idx >= max_rows {
-                            truncated = true;
-                            break;
-                        }
-                        let row_data: Vec<serde_json::Value> =
-                            row.into_iter().map(|v| hdb_value_to_json(&v)).collect();
-                        rows.push(row_data);
-                    }
+                    let (rows, truncated) = conn
+                        .run(budget.convert_rows(all_rows, max_rows))
+                        .await
+                        .map_err(ErrorData::from)?;
 
                     let row_count = rows.len();
                     result_sets.push(ProcedureResultSet {
@@ -1155,7 +1148,7 @@ impl ServerHandler {
                 );
                 ErrorData::from(Error::Connection(e))
             })?;
-            conn.set_auto_commit(true).await;
+            conn.end_transaction().await;
         }
 
         tracing::info!(

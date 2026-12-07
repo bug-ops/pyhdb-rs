@@ -8,7 +8,7 @@ use crate::config::DmlOperation;
 #[derive(Error, Debug)]
 pub enum Error {
     #[error("Connection error: {0}")]
-    Connection(#[from] hdbconnect::HdbError),
+    Connection(#[from] hdbconnect_async::HdbError),
 
     #[error("Query error: {0}")]
     Query(String),

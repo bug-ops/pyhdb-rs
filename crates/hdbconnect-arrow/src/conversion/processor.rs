@@ -10,6 +10,7 @@ use arrow_schema::{DataType, Schema, SchemaRef, TimeUnit};
 use crate::Result;
 use crate::builders::dispatch::{BuilderEnum, BuilderKind};
 use crate::builders::factory::BuilderFactory;
+use crate::conversion::lob::{has_lob_locator, load_lobs};
 use crate::traits::builder::HanaCompatibleBuilder;
 use crate::traits::row::RowLike;
 use crate::traits::streaming::BatchConfig;
@@ -227,7 +228,10 @@ impl HanaBatchProcessor {
         Self::new(schema, BatchConfig::default())
     }
 
-    /// Process a single row.
+    /// Process a single row without LOB locators.
+    ///
+    /// Rows with CLOB, NCLOB or BLOB values need
+    /// [`process_row_async`](Self::process_row_async).
     ///
     /// Returns `Ok(Some(batch))` when a batch is ready, `Ok(None)` when more
     /// rows are needed to fill a batch.
@@ -237,6 +241,44 @@ impl HanaBatchProcessor {
     /// Returns error if value conversion fails or schema mismatches.
     pub fn process_row(&mut self, row: &hdbconnect_async::Row) -> Result<Option<RecordBatch>> {
         self.process_row_generic(row)
+    }
+
+    /// Process a single row, first loading its LOB content from the server.
+    ///
+    /// This is the entry point for result sets that may contain CLOB, NCLOB or
+    /// BLOB columns. LOBs larger than [`BatchConfig::max_lob_bytes`] are rejected
+    /// before they are downloaded. Batching behaves as in
+    /// [`process_row`](Self::process_row). Must be awaited inside the Tokio
+    /// runtime that drives the connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns error if a LOB exceeds the size limit or cannot be read, or if
+    /// value conversion fails.
+    ///
+    /// # Examples
+    ///
+    /// ```rust,no_run
+    /// # use hdbconnect_arrow::{HanaBatchProcessor, Result};
+    /// # async fn convert(
+    /// #     processor: &mut HanaBatchProcessor,
+    /// #     row: hdbconnect_async::Row,
+    /// # ) -> Result<()> {
+    /// if let Some(batch) = processor.process_row_async(row).await? {
+    ///     println!("{} rows", batch.num_rows());
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn process_row_async(
+        &mut self,
+        row: hdbconnect_async::Row,
+    ) -> Result<Option<RecordBatch>> {
+        if !has_lob_locator(&row) {
+            return self.process_row_generic(&row);
+        }
+        let values = load_lobs(row, self.config.max_lob_bytes).await?;
+        self.process_row_generic(&values)
     }
 
     /// Process a single row using the generic `RowLike` trait.
@@ -1326,5 +1368,33 @@ mod tests {
         let batch = result.expect("batch should be ready");
         assert_eq!(batch.num_rows(), 1);
         assert_eq!(batch.num_columns(), 20);
+    }
+
+    #[test]
+    fn test_fixed_transported_decimals_convert_to_decimal128() {
+        use arrow_array::{Array, Decimal128Array};
+        use hdbconnect_async::TypeId;
+
+        use crate::traits::row::MockRowBuilder;
+        use crate::types::arrow::hana_field_to_arrow;
+
+        for type_id in [TypeId::FIXED8, TypeId::FIXED12, TypeId::FIXED16] {
+            let field = hana_field_to_arrow("amount", type_id, true, Some(15), Some(2));
+            let schema = Arc::new(Schema::new(vec![field]));
+            let mut processor = HanaBatchProcessor::with_defaults(schema);
+            for value in ["1.00", "2.50", "-9.99"] {
+                let row = MockRowBuilder::new().decimal_str(value).build();
+                processor.process_row_generic(&row).unwrap();
+            }
+
+            let batch = processor.flush().unwrap().unwrap();
+            assert_eq!(batch.column(0).data_type(), &DataType::Decimal128(15, 2));
+            let column = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Decimal128Array>()
+                .unwrap();
+            assert_eq!(column.values(), &[100, 250, -999]);
+        }
     }
 }

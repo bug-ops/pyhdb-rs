@@ -23,14 +23,15 @@ use super::cursor::AsyncPyCursor;
 use crate::config::PyArrowConfig;
 use crate::connection::PyCacheStats;
 use crate::error::PyHdbError;
-use crate::types::prepared_cache::{CacheStatistics, PreparedStatementCache};
+use crate::runtime::InRuntime;
+use crate::types::prepared_cache::{CacheStatistics, StatementCache};
 
 pub type SharedAsyncConnection = Arc<TokioMutex<AsyncConnectionInner>>;
 
 #[derive(Debug)]
 pub enum AsyncConnectionInner {
     Connected {
-        connection: hdbconnect_async::Connection,
+        connection: InRuntime<hdbconnect_async::Connection>,
     },
     Disconnected,
 }
@@ -60,7 +61,7 @@ impl AsyncConnectionInner {
 pub struct AsyncPyConnection {
     inner: SharedAsyncConnection,
     autocommit: bool,
-    statement_cache: Arc<TokioMutex<PreparedStatementCache<hdbconnect_async::PreparedStatement>>>,
+    statement_cache: Arc<TokioMutex<StatementCache>>,
 }
 
 impl AsyncPyConnection {
@@ -71,9 +72,7 @@ impl AsyncPyConnection {
     pub fn from_parts(
         inner: SharedAsyncConnection,
         autocommit: bool,
-        statement_cache: Arc<
-            TokioMutex<PreparedStatementCache<hdbconnect_async::PreparedStatement>>,
-        >,
+        statement_cache: Arc<TokioMutex<StatementCache>>,
     ) -> Self {
         Self {
             inner,
@@ -86,9 +85,7 @@ impl AsyncPyConnection {
         Arc::clone(&self.inner)
     }
 
-    pub fn statement_cache(
-        &self,
-    ) -> Arc<TokioMutex<PreparedStatementCache<hdbconnect_async::PreparedStatement>>> {
+    pub fn statement_cache(&self) -> Arc<TokioMutex<StatementCache>> {
         Arc::clone(&self.statement_cache)
     }
 }
@@ -102,7 +99,7 @@ impl AsyncPyConnection {
     fn close<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = Arc::clone(&self.inner);
         let cache = Arc::clone(&self.statement_cache);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::async_support::future_into_py(py, async move {
             let mut cache_guard = cache.lock().await;
             let evicted = cache_guard.clear();
             drop(evicted);
@@ -116,7 +113,7 @@ impl AsyncPyConnection {
 
     fn commit<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = Arc::clone(&self.inner);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::async_support::future_into_py(py, async move {
             let mut guard = inner.lock().await;
             match &mut *guard {
                 AsyncConnectionInner::Connected { connection, .. } => commit_impl(connection).await,
@@ -127,7 +124,7 @@ impl AsyncPyConnection {
 
     fn rollback<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = Arc::clone(&self.inner);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::async_support::future_into_py(py, async move {
             let mut guard = inner.lock().await;
             match &mut *guard {
                 AsyncConnectionInner::Connected { connection, .. } => {
@@ -141,7 +138,7 @@ impl AsyncPyConnection {
     #[getter]
     fn is_connected<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = Arc::clone(&self.inner);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::async_support::future_into_py(py, async move {
             let guard = inner.lock().await;
             Ok(guard.is_connected())
         })
@@ -173,7 +170,7 @@ impl AsyncPyConnection {
         check_connection: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = Arc::clone(&self.inner);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::async_support::future_into_py(py, async move {
             let mut guard = inner.lock().await;
             match &mut *guard {
                 AsyncConnectionInner::Connected { connection } => {
@@ -203,7 +200,7 @@ impl AsyncPyConnection {
     #[getter]
     fn fetch_size<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = Arc::clone(&self.inner);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::async_support::future_into_py(py, async move {
             let guard = inner.lock().await;
             match &*guard {
                 AsyncConnectionInner::Connected { connection } => {
@@ -226,7 +223,7 @@ impl AsyncPyConnection {
     fn set_fetch_size<'py>(&self, py: Python<'py>, value: u32) -> PyResult<Bound<'py, PyAny>> {
         validate_positive_u32(value, "fetch_size")?;
         let inner = Arc::clone(&self.inner);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::async_support::future_into_py(py, async move {
             let mut guard = inner.lock().await;
             match &mut *guard {
                 AsyncConnectionInner::Connected { connection } => {
@@ -242,7 +239,7 @@ impl AsyncPyConnection {
     #[getter]
     fn read_timeout<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = Arc::clone(&self.inner);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::async_support::future_into_py(py, async move {
             let guard = inner.lock().await;
             match &*guard {
                 AsyncConnectionInner::Connected { connection } => {
@@ -270,7 +267,7 @@ impl AsyncPyConnection {
     ) -> PyResult<Bound<'py, PyAny>> {
         validate_non_negative_f64(value, "read_timeout")?;
         let inner = Arc::clone(&self.inner);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::async_support::future_into_py(py, async move {
             let mut guard = inner.lock().await;
             match &mut *guard {
                 AsyncConnectionInner::Connected { connection } => {
@@ -290,7 +287,7 @@ impl AsyncPyConnection {
     #[getter]
     fn lob_read_length<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = Arc::clone(&self.inner);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::async_support::future_into_py(py, async move {
             let guard = inner.lock().await;
             match &*guard {
                 AsyncConnectionInner::Connected { connection } => {
@@ -313,7 +310,7 @@ impl AsyncPyConnection {
     fn set_lob_read_length<'py>(&self, py: Python<'py>, value: u32) -> PyResult<Bound<'py, PyAny>> {
         validate_positive_u32(value, "lob_read_length")?;
         let inner = Arc::clone(&self.inner);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::async_support::future_into_py(py, async move {
             let mut guard = inner.lock().await;
             match &mut *guard {
                 AsyncConnectionInner::Connected { connection } => {
@@ -329,7 +326,7 @@ impl AsyncPyConnection {
     #[getter]
     fn lob_write_length<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = Arc::clone(&self.inner);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::async_support::future_into_py(py, async move {
             let guard = inner.lock().await;
             match &*guard {
                 AsyncConnectionInner::Connected { connection } => {
@@ -356,7 +353,7 @@ impl AsyncPyConnection {
     ) -> PyResult<Bound<'py, PyAny>> {
         validate_positive_u32(value, "lob_write_length")?;
         let inner = Arc::clone(&self.inner);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::async_support::future_into_py(py, async move {
             let mut guard = inner.lock().await;
             match &mut *guard {
                 AsyncConnectionInner::Connected { connection } => {
@@ -388,7 +385,7 @@ impl AsyncPyConnection {
     ///     ```
     fn set_application<'py>(&self, py: Python<'py>, name: String) -> PyResult<Bound<'py, PyAny>> {
         let inner = Arc::clone(&self.inner);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::async_support::future_into_py(py, async move {
             let guard = inner.lock().await;
             match &*guard {
                 AsyncConnectionInner::Connected { connection } => {
@@ -421,7 +418,7 @@ impl AsyncPyConnection {
         user: String,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = Arc::clone(&self.inner);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::async_support::future_into_py(py, async move {
             let guard = inner.lock().await;
             match &*guard {
                 AsyncConnectionInner::Connected { connection } => {
@@ -451,7 +448,7 @@ impl AsyncPyConnection {
         version: String,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = Arc::clone(&self.inner);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::async_support::future_into_py(py, async move {
             let guard = inner.lock().await;
             match &*guard {
                 AsyncConnectionInner::Connected { connection } => {
@@ -481,7 +478,7 @@ impl AsyncPyConnection {
         source: String,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = Arc::clone(&self.inner);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::async_support::future_into_py(py, async move {
             let guard = inner.lock().await;
             match &*guard {
                 AsyncConnectionInner::Connected { connection } => {
@@ -511,7 +508,7 @@ impl AsyncPyConnection {
     ///     ```
     fn client_info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = Arc::clone(&self.inner);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::async_support::future_into_py(py, async move {
             let guard = inner.lock().await;
             match &*guard {
                 AsyncConnectionInner::Connected { connection } => {
@@ -541,7 +538,7 @@ impl AsyncPyConnection {
     ///     ```
     fn connection_id<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = Arc::clone(&self.inner);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::async_support::future_into_py(py, async move {
             let guard = inner.lock().await;
             match &*guard {
                 AsyncConnectionInner::Connected { connection } => {
@@ -567,7 +564,7 @@ impl AsyncPyConnection {
     ///     ```
     fn server_memory_usage<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = Arc::clone(&self.inner);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::async_support::future_into_py(py, async move {
             let guard = inner.lock().await;
             match &*guard {
                 AsyncConnectionInner::Connected { connection } => {
@@ -596,7 +593,7 @@ impl AsyncPyConnection {
     ///     ```
     fn server_processing_time<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = Arc::clone(&self.inner);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::async_support::future_into_py(py, async move {
             let guard = inner.lock().await;
             match &*guard {
                 AsyncConnectionInner::Connected { connection } => {
@@ -628,7 +625,7 @@ impl AsyncPyConnection {
     ///     ```
     fn statistics<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = Arc::clone(&self.inner);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::async_support::future_into_py(py, async move {
             let guard = inner.lock().await;
             match &*guard {
                 AsyncConnectionInner::Connected { connection } => {
@@ -655,7 +652,7 @@ impl AsyncPyConnection {
     ///     ```
     fn reset_statistics<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = Arc::clone(&self.inner);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::async_support::future_into_py(py, async move {
             let mut guard = inner.lock().await;
             match &mut *guard {
                 AsyncConnectionInner::Connected { connection } => {
@@ -702,7 +699,7 @@ impl AsyncPyConnection {
     ) -> PyResult<Bound<'py, PyAny>> {
         let batch_size = get_batch_size(config);
         let inner = Arc::clone(&self.inner);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::async_support::future_into_py(py, async move {
             let mut guard = inner.lock().await;
             match &mut *guard {
                 AsyncConnectionInner::Connected { connection } => {
@@ -726,7 +723,7 @@ impl AsyncPyConnection {
     ///     ```
     fn cache_stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let cache = Arc::clone(&self.statement_cache);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::async_support::future_into_py(py, async move {
             let cache_guard = cache.lock().await;
             let stats: CacheStatistics = cache_guard.stats();
             Ok(PyCacheStats::from(stats))
@@ -738,7 +735,7 @@ impl AsyncPyConnection {
     /// Returns an awaitable that completes when the cache is cleared.
     fn clear_cache<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let cache = Arc::clone(&self.statement_cache);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::async_support::future_into_py(py, async move {
             let mut cache_guard = cache.lock().await;
             let evicted = cache_guard.clear();
             drop(evicted);
@@ -747,7 +744,7 @@ impl AsyncPyConnection {
     }
 
     fn __aenter__(slf: Py<Self>, py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
-        pyo3_async_runtimes::tokio::future_into_py(py, async move { Ok(slf) })
+        crate::async_support::future_into_py(py, async move { Ok(slf) })
     }
 
     fn __aexit__<'py>(
@@ -759,7 +756,7 @@ impl AsyncPyConnection {
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = Arc::clone(&self.inner);
         let cache = Arc::clone(&self.statement_cache);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::async_support::future_into_py(py, async move {
             let mut cache_guard = cache.lock().await;
             let evicted = cache_guard.clear();
             drop(evicted);

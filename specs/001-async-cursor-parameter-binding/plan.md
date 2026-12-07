@@ -16,6 +16,9 @@ related:
 > [!info] References
 > **Spec**: [[spec]]. All changes are in `crates/hdbconnect-py` and `python/pyhdb_rs`.
 
+> [!note]
+> After #336 the converter is in `cursor/params.rs`, response handling in `statement.rs`, and async `execute` without parameters already tracks `description` and `rowcount`. Read the file layout and data model below against that code.
+
 ## 1. Architecture
 
 ### Approach
@@ -146,7 +149,6 @@ Checked against [[constitution]]. Rules applied: strict typing (newtypes, enum),
 
 ### Open Questions
 
-- [NEEDS CLARIFICATION: should async `execute` accept non-query statements (spec FR-007), unlike sync?]
 - [NEEDS CLARIFICATION: empty `seq_of_parameters`: sync-like error or no-op?]
 - [NEEDS CLARIFICATION: reject `str` as `parameters` in both APIs?]
 - [NEEDS CLARIFICATION: is a live HANA instance available for verification?]

@@ -41,6 +41,7 @@ pub mod error;
 mod private;
 pub mod reader;
 pub mod runtime;
+mod statement;
 pub mod tls;
 pub mod types;
 pub mod utils;
@@ -155,6 +156,7 @@ fn pyhdb_rs_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_class::<PyAsyncConnectionBuilder>()?;
         m.add_class::<PyConnectionPoolBuilder>()?;
         m.add("ASYNC_AVAILABLE", true)?;
+        async_support::register_exit_hook(m.py())?;
     }
 
     #[cfg(not(feature = "async"))]

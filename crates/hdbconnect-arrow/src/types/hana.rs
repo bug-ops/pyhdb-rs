@@ -72,7 +72,7 @@ impl HanaTypeCategory for StringType {
 
 /// Marker for binary types (BINARY, VARBINARY).
 ///
-/// Maps to Arrow Binary or `FixedSizeBinary`.
+/// Maps to Arrow Binary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Binary(Infallible);
 

@@ -317,11 +317,18 @@ impl TimestampNanosecondBuilderWrapper {
 
         // Calculate total nanoseconds since epoch
         let days = days_from_ymd(year, month, day);
-        let day_nanos = i64::from(days) * 86_400 * 1_000_000_000;
-        let time_nanos =
-            (i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second)) * 1_000_000_000;
+        let seconds = i128::from(days) * 86_400
+            + i128::from(hour) * 3600
+            + i128::from(minute) * 60
+            + i128::from(second);
 
-        Ok(day_nanos + time_nanos + frac_nanos)
+        // ASSUMPTION: reject rather than change the Arrow time unit (#317 allows either)
+        i64::try_from(seconds * 1_000_000_000 + i128::from(frac_nanos)).map_err(|_| {
+            crate::ArrowConversionError::value_conversion(
+                "timestamp",
+                format!("{s} is out of range for a nanosecond timestamp"),
+            )
+        })
     }
 
     /// Convert HANA timestamp to nanoseconds since epoch.
@@ -664,6 +671,32 @@ mod tests {
     // ═══════════════════════════════════════════════════════════════════════════
     // parse_datetime_string Tests
     // ═══════════════════════════════════════════════════════════════════════════
+
+    #[test]
+    fn test_parse_datetime_string_outside_nanosecond_range() {
+        for value in [
+            "9999-12-31T00:00:00",
+            "2262-04-11T23:47:16.8547759",
+            "0001-01-01T00:00:00.0000000",
+            "1677-09-21T00:12:43.1452241",
+        ] {
+            let err = TimestampNanosecondBuilderWrapper::parse_datetime_string(value).unwrap_err();
+            assert!(err.to_string().contains("out of range"), "{value}: {err}");
+        }
+    }
+
+    #[test]
+    fn test_parse_datetime_string_nanosecond_range_limits() {
+        let parse = TimestampNanosecondBuilderWrapper::parse_datetime_string;
+        assert_eq!(
+            parse("2262-04-11T23:47:16.8547758").unwrap(),
+            9_223_372_036_854_775_800
+        );
+        assert_eq!(
+            parse("1677-09-21T00:12:43.1452242").unwrap(),
+            -9_223_372_036_854_775_800
+        );
+    }
 
     #[test]
     fn test_parse_datetime_string_epoch() {

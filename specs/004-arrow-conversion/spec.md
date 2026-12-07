@@ -17,6 +17,7 @@ related:
 > [!info] Metadata
 > **Baseline**: version 0.5.0, commit bc9eea8
 > **Evidence**: current behavior below comes from code reading unless an issue states otherwise; no live HANA was available.
+> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA.
 
 ## 1. Overview
 
@@ -80,7 +81,7 @@ WHEN a caller supplies any valid Arrow schema THE SYSTEM SHALL either convert or
 
 ### FR-006
 
-WHEN a LOB column is converted THE SYSTEM SHALL materialize its full content, and SHALL fail if a configured `max_lob_bytes` is exceeded.
+WHEN a LOB column is converted THE SYSTEM SHALL materialize its full content, and SHALL fail if a configured `max_lob_bytes` is exceeded. LOB locators are loaded by `HanaBatchProcessor::process_row_async`; the synchronous `process_row` rejects them with an error.
 
 **Priority**: must
 
@@ -116,7 +117,7 @@ Conversion is testable offline through `RowLike` and `MockRow` (feature `test-ut
 | DAYDATE | Date32 |
 | SECONDTIME | Time64(Nanosecond) |
 | SECONDDATE, LONGDATE | Timestamp(Nanosecond, no zone) |
-| FIXED8 / FIXED12 / FIXED16 | intended: Decimal128; current: FixedSizeBinary (#263) |
+| FIXED8 / FIXED12 / FIXED16 (wire formats of DECIMAL) | Decimal128(p, s) |
 
 `BatchConfig`: `batch_size` (default 65536, presets 1024 and 131072), string and binary capacity hints, `coerce_types`, `max_lob_bytes`.
 
@@ -126,7 +127,7 @@ Conversion is testable offline through `RowLike` and `MockRow` (feature `test-ut
 |----------|-------------------|
 | Empty result | Schema with no batches |
 | NULL in any type | Arrow null |
-| Dates outside the nanosecond timestamp range (about 1677 to 2262), such as `9999-12-31` | Exact value or error. [NEEDS CLARIFICATION: error, or a coarser time unit] |
+| Dates outside the nanosecond timestamp range (about 1677 to 2262), such as `9999-12-31` | Conversion error; the time unit stays nanoseconds |
 | DECIMAL without a fixed scale (floating decimal, SMALLDECIMAL) | Fraction preserved. [NEEDS CLARIFICATION: what precision and scale the driver reports, and the target type] |
 | Value with more fraction digits than the column scale | Error, not truncation |
 | BSTRING, BINTEXT | Binary-compatible mapping (#313) |
@@ -135,13 +136,11 @@ Conversion is testable offline through `RowLike` and `MockRow` (feature `test-ut
 
 | Gap | Requirement | Evidence | Reference |
 |-----|-------------|----------|-----------|
-| FIXED8/12/16 decimals cannot be converted | FR-001 | observed with mock | #263 |
 | Panics on some valid schemas | FR-005 | code reading | #299 |
 | Unknown types fall back to Utf8 | FR-007 | code reading | #313 |
-| Async CLOB, NCLOB, BLOB materialization returns "not yet supported"; `max_lob_bytes` has no effect on it | FR-006 | code reading | #316 |
-| Timestamp nanoseconds are computed with unchecked arithmetic | FR-003 | code reading | #317 |
 | Non-string values in a Utf8 column are appended as debug text | FR-003 | code reading | #318 |
 | Decimal scale-down divides without reporting lost digits | FR-003 | code reading | #319 |
+| The Python `ArrowConfig` cannot set `max_lob_bytes` | FR-006 | code reading | #329 |
 | Duplicated type dispatch; unused parallel models | maintainability | code reading | #300, #308, #310 |
 
 ## 8. Success Criteria

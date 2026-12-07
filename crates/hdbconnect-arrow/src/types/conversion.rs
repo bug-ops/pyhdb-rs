@@ -14,13 +14,13 @@ use hdbconnect_async::TypeId;
 pub enum TypeCategory {
     /// Integer and floating-point types (TINYINT, SMALLINT, INT, BIGINT, REAL, DOUBLE)
     Numeric,
-    /// Fixed-precision decimal types (DECIMAL)
+    /// Fixed-precision decimal types (DECIMAL, FIXED8, FIXED12, FIXED16)
     Decimal,
     /// Boolean type
     Boolean,
     /// Character string types (CHAR, VARCHAR, NCHAR, NVARCHAR, etc.)
     String,
-    /// Binary types (BINARY, VARBINARY, FIXED8, FIXED12, FIXED16)
+    /// Binary types (BINARY, VARBINARY)
     Binary,
     /// Large object types (CLOB, NCLOB, BLOB, TEXT)
     Lob,
@@ -44,7 +44,7 @@ impl TypeCategory {
             | TypeId::REAL
             | TypeId::DOUBLE => Self::Numeric,
 
-            TypeId::DECIMAL => Self::Decimal,
+            TypeId::DECIMAL | TypeId::FIXED8 | TypeId::FIXED12 | TypeId::FIXED16 => Self::Decimal,
 
             TypeId::BOOLEAN => Self::Boolean,
 
@@ -56,11 +56,7 @@ impl TypeCategory {
             | TypeId::ALPHANUM
             | TypeId::STRING => Self::String,
 
-            TypeId::BINARY
-            | TypeId::VARBINARY
-            | TypeId::FIXED8
-            | TypeId::FIXED12
-            | TypeId::FIXED16 => Self::Binary,
+            TypeId::BINARY | TypeId::VARBINARY => Self::Binary,
 
             TypeId::CLOB | TypeId::NCLOB | TypeId::BLOB | TypeId::TEXT => Self::Lob,
 
@@ -183,6 +179,13 @@ mod tests {
     // ═══════════════════════════════════════════════════════════════════════════
 
     #[test]
+    fn test_type_category_fixed_decimal() {
+        for type_id in [TypeId::FIXED8, TypeId::FIXED12, TypeId::FIXED16] {
+            assert_eq!(TypeCategory::from_type_id(type_id), TypeCategory::Decimal);
+        }
+    }
+
+    #[test]
     fn test_type_category_numeric() {
         assert_eq!(
             TypeCategory::from_type_id(TypeId::TINYINT),
@@ -266,18 +269,6 @@ mod tests {
         );
         assert_eq!(
             TypeCategory::from_type_id(TypeId::VARBINARY),
-            TypeCategory::Binary
-        );
-        assert_eq!(
-            TypeCategory::from_type_id(TypeId::FIXED8),
-            TypeCategory::Binary
-        );
-        assert_eq!(
-            TypeCategory::from_type_id(TypeId::FIXED12),
-            TypeCategory::Binary
-        );
-        assert_eq!(
-            TypeCategory::from_type_id(TypeId::FIXED16),
             TypeCategory::Binary
         );
     }
