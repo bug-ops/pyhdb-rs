@@ -74,7 +74,10 @@ impl PyConnectionStatistics {
     ///
     /// Returns 1.0 (no compression) if no compressed requests.
     #[getter]
-    #[allow(clippy::cast_precision_loss)]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a ratio of byte counts may round"
+    )]
     fn request_compression_ratio(&self) -> f64 {
         if self.compressed_requests_uncompressed_size > 0 {
             self.compressed_requests_compressed_size as f64
@@ -88,7 +91,10 @@ impl PyConnectionStatistics {
     ///
     /// Returns 1.0 (no compression) if no compressed replies.
     #[getter]
-    #[allow(clippy::cast_precision_loss)]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a ratio of byte counts may round"
+    )]
     fn reply_compression_ratio(&self) -> f64 {
         if self.compressed_replies_uncompressed_size > 0 {
             self.compressed_replies_compressed_size as f64

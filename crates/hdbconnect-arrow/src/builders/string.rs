@@ -38,7 +38,7 @@ pub(crate) const fn is_lob_locator(value: &hdbconnect_async::HdbValue) -> bool {
     )
 }
 
-fn unsupported_lob_value(
+fn unsupported_value(
     column: &str,
     value: &hdbconnect_async::HdbValue,
     target: &str,
@@ -59,6 +59,8 @@ fn unsupported_lob_value(
 // ═══════════════════════════════════════════════════════════════════════════
 
 /// Builder for Arrow Utf8 arrays (VARCHAR, NVARCHAR).
+///
+/// Accepts `STRING` values only; any other value is a conversion error.
 #[derive(Debug)]
 pub struct StringBuilderWrapper {
     builder: StringBuilder,
@@ -103,10 +105,7 @@ impl HanaCompatibleBuilder for StringBuilderWrapper {
             HdbValue::STRING(s) => {
                 self.builder.append_value(s);
             }
-            // Fallback: convert other types to string representation
-            other => {
-                self.builder.append_value(format!("{other:?}"));
-            }
+            other => return Err(unsupported_value("string", other, "Utf8")),
         }
         self.len += 1;
         Ok(())
@@ -188,7 +187,7 @@ impl HanaCompatibleBuilder for LargeStringBuilderWrapper {
                 check_lob_size(s.len() as u64, self.max_lob_bytes)?;
                 self.builder.append_value(s);
             }
-            other => return Err(unsupported_lob_value("large_string", other, "LargeUtf8")),
+            other => return Err(unsupported_value("large_string", other, "LargeUtf8")),
         }
         self.len += 1;
         Ok(())
@@ -332,7 +331,7 @@ impl HanaCompatibleBuilder for LargeBinaryBuilderWrapper {
                 check_lob_size(bytes.len() as u64, self.max_lob_bytes)?;
                 self.builder.append_value(bytes);
             }
-            other => return Err(unsupported_lob_value("large_binary", other, "LargeBinary")),
+            other => return Err(unsupported_value("large_binary", other, "LargeBinary")),
         }
         self.len += 1;
         Ok(())
@@ -392,8 +391,7 @@ impl HanaCompatibleBuilder for FixedSizeBinaryBuilderWrapper {
 
         match value {
             HdbValue::BINARY(bytes) => {
-                #[allow(clippy::cast_sign_loss)]
-                if bytes.len() != self.byte_width as usize {
+                if usize::try_from(self.byte_width) != Ok(bytes.len()) {
                     return Err(crate::ArrowConversionError::value_conversion(
                         "fixed_size_binary",
                         format!("expected {} bytes, got {}", self.byte_width, bytes.len()),
@@ -487,17 +485,6 @@ mod tests {
         let array = builder.finish();
         let string_array = array.as_any().downcast_ref::<StringArray>().unwrap();
         assert!(string_array.is_null(0));
-    }
-
-    #[test]
-    fn test_string_builder_append_non_string_type() {
-        let mut builder = StringBuilderWrapper::new(10, 100);
-        builder.append_hana_value(&HdbValue::INT(42)).unwrap();
-        assert_eq!(builder.len(), 1);
-
-        let array = builder.finish();
-        let string_array = array.as_any().downcast_ref::<StringArray>().unwrap();
-        assert!(string_array.value(0).contains("INT"));
     }
 
     #[test]
@@ -623,7 +610,7 @@ mod tests {
     #[test]
     fn test_large_string_builder_reject_non_string_type() {
         let mut builder = LargeStringBuilderWrapper::new(10, 1000);
-        let result = builder.append_hana_value(&HdbValue::BIGINT(123456789));
+        let result = builder.append_hana_value(&HdbValue::BIGINT(123_456_789));
 
         assert!(result.is_err());
         let err = result.unwrap_err();
@@ -707,7 +694,7 @@ mod tests {
 
         let array = builder.finish();
         let binary_array = array.as_any().downcast_ref::<BinaryArray>().unwrap();
-        assert!(binary_array.value(0).is_empty());
+        assert_eq!(binary_array.value(0), [0_u8; 0]);
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
@@ -842,5 +829,28 @@ mod tests {
             .append_hana_value(&HdbValue::BINARY(vec![0; 16]))
             .unwrap();
         assert_eq!(builder16.len(), 1);
+    }
+
+    #[test]
+    fn test_utf8_builders_reject_non_strings_without_leaking_values() {
+        use hdbconnect_async::HdbValue;
+
+        let mut utf8 = StringBuilderWrapper::new(1, 16);
+        let mut large = LargeStringBuilderWrapper::new(1, 16);
+        for value in [
+            HdbValue::INT(4711),
+            HdbValue::DBSTRING(vec![0xff]),
+            HdbValue::BINARY(vec![0xff]),
+        ] {
+            for error in [
+                utf8.append_hana_value(&value).unwrap_err(),
+                large.append_hana_value(&value).unwrap_err(),
+            ] {
+                assert!(error.is_value_conversion());
+                assert!(!error.to_string().contains("4711"));
+            }
+        }
+        assert_eq!(utf8.len(), 0);
+        assert_eq!(large.len(), 0);
     }
 }

@@ -1,5 +1,11 @@
 //! Regression tests that run the server binary with an isolated environment.
 
+#![expect(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "integration test helpers fail by panicking"
+)]
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
@@ -219,4 +225,166 @@ fn partial_schema_filter_stops_startup() {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("without a mode"), "{stderr}");
+}
+
+const URL: &str = "hdbsql://u:p@127.0.0.1:1";
+
+fn startup_failure(command: &mut Command) -> String {
+    let output = command.stdin(Stdio::null()).output().unwrap();
+    assert!(!output.status.success());
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[test]
+fn invalid_arguments_stop_startup() {
+    let home = tempfile::tempdir().unwrap();
+    for arguments in [
+        ["--transport", "htp"],
+        ["--pool-size", "0"],
+        ["--row-limit", "0"],
+        ["--dml-ops", "insrt"],
+        ["--dml-ops", "noinsert"],
+    ] {
+        let stderr = startup_failure(server(home.path()).env("HANA_URL", URL).args(arguments));
+        assert!(stderr.contains(arguments[0]), "{stderr}");
+    }
+}
+
+#[test]
+fn invalid_environment_values_stop_startup() {
+    let home = tempfile::tempdir().unwrap();
+    for (name, value) in [
+        ("MCP_ROW_LIMIT", "abc"),
+        ("MCP_HTTP_PORT", "x"),
+        ("MCP_TRANSPORT", "htp"),
+    ] {
+        let stderr = startup_failure(server(home.path()).env("HANA_URL", URL).env(name, value));
+        assert!(stderr.contains(name), "{stderr}");
+    }
+}
+
+#[test]
+fn verbose_wins_over_rust_log() {
+    let home = tempfile::tempdir().unwrap();
+    let log = startup_log(
+        server(home.path())
+            .env("HANA_URL", URL)
+            .env("RUST_LOG", "warn")
+            .arg("--verbose"),
+    );
+    assert_logged(&log, &["DEBUG", "Log filter: debug"]);
+}
+
+#[test]
+fn server_info_and_tools_describe_this_server() {
+    let home = tempfile::tempdir().unwrap();
+    let mut child = server(home.path()).env("HANA_URL", URL).spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let session = PING_SESSION.replace(
+        r#""method":"tools/call","params":{"name":"ping","arguments":{}}"#,
+        r#""method":"tools/list""#,
+    );
+    stdin.write_all(session.as_bytes()).unwrap();
+
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut reply =
+        || -> serde_json::Value { serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap() };
+    let info = reply()["result"]["serverInfo"].clone();
+    let tools = reply()["result"]["tools"].clone();
+    child.kill().ok();
+    child.wait().unwrap();
+
+    assert_eq!(info["name"], "hdbconnect-mcp");
+    assert_eq!(info["version"], env!("CARGO_PKG_VERSION"));
+    let tools = tools.as_array().unwrap();
+    assert_eq!(tools.len(), 9);
+    let read_only = [
+        "ping",
+        "list_schemas",
+        "list_tables",
+        "describe_table",
+        "list_procedures",
+        "describe_procedure",
+    ];
+    for tool in tools {
+        let name = tool["name"].as_str().unwrap();
+        let annotations = &tool["annotations"];
+        if read_only.contains(&name) {
+            assert_eq!(annotations["readOnlyHint"], true, "{name}");
+        } else {
+            assert_eq!(annotations["destructiveHint"], true, "{name}");
+        }
+        assert_eq!(tool["outputSchema"]["type"], "object", "{name}");
+    }
+}
+
+#[cfg(unix)]
+fn assert_exits_cleanly_on(signal: &str, command: &mut Command) {
+    let mut child = command.spawn().unwrap();
+    // Kept open so that only the signal can end a stdio server.
+    let stdin = child.stdin.take();
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    lines
+        .by_ref()
+        .map_while(Result::ok)
+        .find(|line| line.contains("Procedures enabled:"))
+        .expect("server did not start");
+    let drain = std::thread::spawn(move || lines.map_while(Result::ok).count());
+    std::thread::sleep(Duration::from_millis(500));
+
+    let sent = Command::new("kill")
+        .args([signal, &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed() > Duration::from_secs(15) {
+            child.kill().ok();
+            panic!("still running after {signal}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(status.success(), "{signal}: {status}");
+    drop(stdin);
+    drain.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn stdio_server_exits_cleanly_on_signals() {
+    let home = tempfile::tempdir().unwrap();
+    for signal in ["-INT", "-TERM"] {
+        assert_exits_cleanly_on(signal, server(home.path()).env("HANA_URL", URL));
+    }
+}
+
+#[cfg(all(unix, feature = "http"))]
+#[test]
+fn http_server_exits_cleanly_on_signals() {
+    let home = tempfile::tempdir().unwrap();
+    for signal in ["-INT", "-TERM"] {
+        assert_exits_cleanly_on(
+            signal,
+            server(home.path())
+                .env("HANA_URL", URL)
+                .env("MCP_HTTP_PORT", "0")
+                .args(["--transport", "http"]),
+        );
+    }
+}
+
+#[cfg(feature = "telemetry")]
+#[test]
+fn https_otlp_endpoint_is_accepted() {
+    let home = tempfile::tempdir().unwrap();
+    let log = startup_log(
+        server(home.path())
+            .env("HANA_URL", URL)
+            .env("OTEL_EXPORTER_OTLP_ENDPOINT", "https://localhost:4317"),
+    );
+    assert_logged(&log, &["Procedures enabled:"]);
 }

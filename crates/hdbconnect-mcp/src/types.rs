@@ -5,6 +5,9 @@ use rmcp::{ErrorData, elicit_safe};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::config::DmlOperation;
+use crate::identifier::{CatalogName, QualifiedName};
+
 /// Result type for MCP tool handlers returning structured JSON data
 pub type ToolResult<T> = Result<Json<T>, ErrorData>;
 
@@ -19,15 +22,61 @@ pub struct PingResult {
     pub latency_ms: u64,
 }
 
-/// HANA table information
+/// Whether a relation is a table or a view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum RelationKind {
+    /// A table.
+    Table,
+    /// A view.
+    View,
+}
+
+/// A table or view of a schema.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct TableInfo {
-    /// Table name
-    #[schemars(description = "Table name")]
+    /// Relation name.
+    #[schemars(description = "Table or view name")]
     pub name: String,
-    /// Table type (TABLE, VIEW, etc.)
-    #[schemars(description = "Table type: TABLE, VIEW, SYNONYM, etc.")]
+    /// Whether it is a table or a view.
+    #[schemars(description = "TABLE or VIEW")]
+    pub kind: RelationKind,
+    /// HANA table or view type.
+    #[schemars(description = "HANA table or view type: ROW, COLUMN, CALC, etc.")]
     pub table_type: String,
+}
+
+/// Tables and views of one schema.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct TableList {
+    /// Tables and views found.
+    #[schemars(description = "Tables and views")]
+    pub tables: Vec<TableInfo>,
+    /// Whether entries were left out.
+    #[schemars(description = "True if entries were omitted due to the row limit")]
+    pub truncated: bool,
+}
+
+/// Schemas the server is allowed to access.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SchemaList {
+    /// Schema names found.
+    #[schemars(description = "Schema names")]
+    pub schemas: Vec<String>,
+    /// Whether entries were left out.
+    #[schemars(description = "True if entries were omitted due to the row limit")]
+    pub truncated: bool,
+}
+
+/// Stored procedures of one schema.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ProcedureList {
+    /// Procedures found.
+    #[schemars(description = "Stored procedures")]
+    pub procedures: Vec<ProcedureInfo>,
+    /// Whether entries were left out.
+    #[schemars(description = "True if entries were omitted due to the row limit")]
+    pub truncated: bool,
 }
 
 /// Table column information
@@ -98,8 +147,10 @@ pub struct ListTablesParams {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct DescribeTableParams {
     /// Table name to describe. Ask the user which table they want to inspect.
-    #[schemars(description = "Name of the table to describe. Example: 'EMPLOYEES', 'ORDERS'")]
-    pub table: String,
+    #[schemars(
+        description = "Name of the table or view to describe. Example: 'EMPLOYEES', 'ORDERS'"
+    )]
+    pub table: CatalogName,
     /// Optional schema name. If not provided, uses `CURRENT_SCHEMA`.
     #[serde(default)]
     #[schemars(
@@ -113,12 +164,12 @@ pub struct DescribeTableParams {
 pub struct ExecuteSqlParams {
     /// SQL query to execute (SELECT only in read-only mode)
     #[schemars(
-        description = "SQL query to execute. In read-only mode, only SELECT, WITH, EXPLAIN, and CALL are allowed"
+        description = "SQL query to execute. In read-only mode, only SELECT, WITH and EXPLAIN are allowed"
     )]
     pub sql: String,
     /// Optional row limit (overrides server default)
     #[serde(default)]
-    #[schemars(description = "Optional row limit. Server may enforce maximum limit")]
+    #[schemars(description = "Optional row limit. The server limit is the maximum")]
     pub limit: Option<u32>,
 }
 
@@ -140,20 +191,28 @@ pub struct ExecuteDmlParams {
     pub force: bool,
 }
 
+/// Outcome of an executed DML statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum DmlStatus {
+    /// The statement was executed and committed.
+    Success,
+}
+
 /// DML execution result
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct DmlResult {
     /// Operation performed
     #[schemars(description = "Operation type: INSERT, UPDATE, or DELETE")]
-    pub operation: String,
+    pub operation: DmlOperation,
 
     /// Number of rows affected
     #[schemars(description = "Number of rows inserted, updated, or deleted")]
     pub affected_rows: u64,
 
     /// Execution status
-    #[schemars(description = "Status: success or error")]
-    pub status: String,
+    #[schemars(description = "Execution status; failures are reported as errors")]
+    pub status: DmlStatus,
 
     /// Optional message (e.g., warning about row limit)
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -165,20 +224,12 @@ pub struct DmlResult {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[schemars(description = "Confirm DML operation execution")]
 pub struct DmlConfirmation {
-    /// User's confirmation response
-    #[schemars(description = "Type 'yes' or 'confirm' to proceed")]
-    pub confirm: String,
+    /// Whether the user approves the statement
+    #[schemars(description = "Execute the statement")]
+    pub confirm: bool,
 }
 
 elicit_safe!(DmlConfirmation);
-
-impl DmlConfirmation {
-    #[must_use]
-    pub fn is_confirmed(&self) -> bool {
-        let normalized = self.confirm.trim().to_lowercase();
-        matches!(normalized.as_str(), "yes" | "y" | "confirm" | "ok" | "true")
-    }
-}
 
 // Procedure-related types
 
@@ -186,12 +237,16 @@ impl DmlConfirmation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum ParameterDirection {
+    /// Input parameter.
     In,
+    /// Output parameter.
     Out,
+    /// Input and output parameter.
     InOut,
 }
 
 impl ParameterDirection {
+    /// Parse the direction as the HANA catalog spells it.
     #[must_use]
     pub fn from_hana_str(s: &str) -> Option<Self> {
         match s.to_uppercase().as_str() {
@@ -280,7 +335,7 @@ pub struct ListProceduresParams {
     /// Filter by procedure name pattern (SQL LIKE syntax)
     #[serde(default)]
     #[schemars(description = "Filter by procedure name pattern (SQL LIKE syntax, e.g., 'GET_%')")]
-    pub name_pattern: Option<String>,
+    pub name_pattern: Option<CatalogName>,
 }
 
 /// Parameters for describing a procedure
@@ -288,7 +343,7 @@ pub struct ListProceduresParams {
 pub struct DescribeProcedureParams {
     /// Procedure name
     #[schemars(description = "Procedure name to describe")]
-    pub procedure: String,
+    pub procedure: QualifiedName,
     /// Optional schema name
     #[serde(default)]
     #[schemars(description = "Schema name. Leave empty for CURRENT_SCHEMA")]
@@ -300,10 +355,12 @@ pub struct DescribeProcedureParams {
 pub struct CallProcedureParams {
     /// Procedure name (can be schema.procedure or just procedure)
     #[schemars(description = "Procedure name. Format: SCHEMA.PROCEDURE or PROCEDURE")]
-    pub procedure: String,
+    pub procedure: QualifiedName,
     /// Input parameters as key-value pairs
     #[serde(default)]
-    #[schemars(description = "Input parameters as JSON object")]
+    #[schemars(
+        description = "Input parameter values by parameter name, as JSON object. Every INOUT parameter needs a value; null is allowed"
+    )]
     pub parameters: Option<serde_json::Map<String, serde_json::Value>>,
     /// Schema context (optional, used if procedure name doesn't include schema)
     #[serde(default)]
@@ -391,6 +448,7 @@ pub struct ProcedureConfirmation {
 elicit_safe!(ProcedureConfirmation);
 
 impl ProcedureConfirmation {
+    /// Whether the free-text answer approves the call.
     #[must_use]
     pub fn is_confirmed(&self) -> bool {
         let normalized = self.confirm.trim().to_lowercase();
@@ -403,122 +461,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_dml_confirmation_is_confirmed() {
-        assert!(
-            DmlConfirmation {
-                confirm: "yes".to_string()
-            }
-            .is_confirmed()
-        );
-        assert!(
-            DmlConfirmation {
-                confirm: "YES".to_string()
-            }
-            .is_confirmed()
-        );
-        assert!(
-            DmlConfirmation {
-                confirm: "y".to_string()
-            }
-            .is_confirmed()
-        );
-        assert!(
-            DmlConfirmation {
-                confirm: "Y".to_string()
-            }
-            .is_confirmed()
-        );
-        assert!(
-            DmlConfirmation {
-                confirm: "confirm".to_string()
-            }
-            .is_confirmed()
-        );
-        assert!(
-            DmlConfirmation {
-                confirm: "CONFIRM".to_string()
-            }
-            .is_confirmed()
-        );
-        assert!(
-            DmlConfirmation {
-                confirm: "ok".to_string()
-            }
-            .is_confirmed()
-        );
-        assert!(
-            DmlConfirmation {
-                confirm: "OK".to_string()
-            }
-            .is_confirmed()
-        );
-        assert!(
-            DmlConfirmation {
-                confirm: "true".to_string()
-            }
-            .is_confirmed()
-        );
-        assert!(
-            DmlConfirmation {
-                confirm: "  yes  ".to_string()
-            }
-            .is_confirmed()
-        );
-    }
-
-    #[test]
-    fn test_dml_confirmation_not_confirmed() {
-        assert!(
-            !DmlConfirmation {
-                confirm: "no".to_string()
-            }
-            .is_confirmed()
-        );
-        assert!(
-            !DmlConfirmation {
-                confirm: "false".to_string()
-            }
-            .is_confirmed()
-        );
-        assert!(
-            !DmlConfirmation {
-                confirm: "cancel".to_string()
-            }
-            .is_confirmed()
-        );
-        assert!(
-            !DmlConfirmation {
-                confirm: "".to_string()
-            }
-            .is_confirmed()
-        );
-        assert!(
-            !DmlConfirmation {
-                confirm: "n".to_string()
-            }
-            .is_confirmed()
-        );
+    fn dml_confirmation_is_a_boolean() {
+        let schema = serde_json::to_value(schemars::schema_for!(DmlConfirmation)).unwrap();
+        assert_eq!(schema["properties"]["confirm"]["type"], "boolean");
     }
 
     #[test]
     fn test_dml_result_serialization() {
         let result = DmlResult {
-            operation: "INSERT".to_string(),
+            operation: DmlOperation::Insert,
             affected_rows: 5,
-            status: "success".to_string(),
+            status: DmlStatus::Success,
             message: None,
         };
 
         let json = serde_json::to_string(&result).unwrap();
         assert!(json.contains("INSERT"));
-        assert!(json.contains("5"));
+        assert!(json.contains('5'));
         assert!(json.contains("success"));
         assert!(!json.contains("message"));
 
         let result_with_message = DmlResult {
-            operation: "DELETE".to_string(),
+            operation: DmlOperation::Delete,
             affected_rows: 100,
-            status: "success".to_string(),
+            status: DmlStatus::Success,
             message: Some("Deleted old records".to_string()),
         };
 
@@ -641,7 +607,7 @@ mod tests {
         );
         assert!(
             !ProcedureConfirmation {
-                confirm: "".to_string()
+                confirm: String::new()
             }
             .is_confirmed()
         );
@@ -656,7 +622,7 @@ mod tests {
         }"#;
 
         let params: CallProcedureParams = serde_json::from_str(json).unwrap();
-        assert_eq!(params.procedure, "GET_USER");
+        assert_eq!(params.procedure.to_string(), "GET_USER");
         assert!(params.parameters.is_some());
         let params_map = params.parameters.unwrap();
         assert_eq!(params_map.get("USER_ID").unwrap(), &serde_json::json!(123));

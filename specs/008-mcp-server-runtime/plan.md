@@ -33,7 +33,7 @@ graph TD
 
 | Module | Role |
 |--------|------|
-| `main.rs`, `config/` | Flags, environment, file, runtime holder |
+| `main.rs`, `config/` | Flags, environment, file |
 | `transport/` | stdio, HTTP |
 | `auth/` | Identity, claims, tenant, roles |
 | `cache/` | Provider trait, memory and no-op |
@@ -44,10 +44,10 @@ graph TD
 
 | Decision | Choice | Rationale |
 |----------|--------|-----------|
-| Precedence | Optional flag values; merge layers once into a validated type | FR-001, #286, #330 |
-| Shutdown | One cancellation token for serving and signal handling | #283 |
-| Cache | Always present behind the provider trait, no-op when disabled | #305 |
-| Instrumentation | One wrapper around tool dispatch | #287 |
+| Precedence | Optional flag values; merge layers once into a validated type | FR-001, FR-002 |
+| Shutdown | A signal token stops accepting; in-flight calls drain before the protocol sessions are cancelled | FR-005 |
+| Cache | Always present behind the provider trait, no-op when disabled | additive features |
+| Instrumentation | One wrapper around tool dispatch | FR-008 |
 | TLS | Install the `aws-lc-rs` provider at start and on pool creation | FR-013 |
 
 ## 3. Testing Strategy
@@ -62,7 +62,6 @@ Configuration matrix tests, HTTP integration tests, per-feature CI builds, conta
 | `GET /health` | `http` | Status and version | none |
 | `GET /metrics` | `http`, `metrics` | Prometheus text | none |
 | `/mcp` | `http`; request satisfies policy | MCP streamable HTTP | none |
-| `POST /admin/reload` | `http`; caller authorized | Changes applied and listed, or error | Concurrent reloads' ordering |
 
 ## See Also
 

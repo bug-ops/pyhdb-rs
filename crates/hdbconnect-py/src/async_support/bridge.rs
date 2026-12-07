@@ -6,9 +6,8 @@
 //! frames and aborts the process on Linux. The bridge counts the deliveries in flight, and an
 //! `atexit` hook waits for them before finalization starts.
 //!
-//! Not covered: a delivery that starts after the hook has run, such as one for a cancelled
-//! future or for an event loop driven by a later `atexit` hook (#338), and one that outlasts
-//! the bounded wait.
+//! After that wait the gate is closed: a later result is discarded without entering Python,
+//! and a new submission fails. Not covered: a delivery that outlasts the bounded wait.
 //!
 //! The task locals live in this module, so `into_future` and `get_current_locals` of
 //! `pyo3_async_runtimes::tokio` do not see them inside these futures.
@@ -24,6 +23,8 @@ use pyo3_async_runtimes::generic::{self, ContextExt, Runtime};
 use pyo3_async_runtimes::tokio::get_runtime;
 use tokio::task::{JoinError, JoinHandle};
 
+use crate::error::PyHdbError;
+
 /// Bound of the wait at exit, so that a stuck delivery cannot hang the interpreter.
 const EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -36,32 +37,57 @@ tokio::task_local! {
     static TASK_LOCALS: TaskLocals;
 }
 
+#[derive(Default)]
+struct Gate {
+    in_flight: usize,
+    closed: bool,
+}
+
 struct Deliveries {
-    count: Mutex<usize>,
+    gate: Mutex<Gate>,
     idle: Condvar,
 }
 
 impl Deliveries {
     const fn new() -> Self {
         Self {
-            count: Mutex::new(0),
+            gate: Mutex::new(Gate {
+                in_flight: 0,
+                closed: false,
+            }),
             idle: Condvar::new(),
         }
     }
 
-    fn begin(&self) -> Delivery<'_> {
-        *self.count.lock().unwrap_or_else(PoisonError::into_inner) += 1;
-        Delivery(self)
+    fn gate(&self) -> std::sync::MutexGuard<'_, Gate> {
+        self.gate.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn is_closed(&self) -> bool {
+        self.gate().closed
+    }
+
+    /// `None` once the gate is closed.
+    fn begin(&self) -> Option<Delivery<'_>> {
+        let mut gate = self.gate();
+        if gate.closed {
+            return None;
+        }
+        gate.in_flight += 1;
+        drop(gate);
+        Some(Delivery(self))
+    }
+
+    /// Wait for the deliveries in flight, then close the gate.
+    ///
     /// Returns `false` if deliveries are still in flight after `timeout`.
-    fn wait_idle(&self, timeout: Duration) -> bool {
-        let count = self.count.lock().unwrap_or_else(PoisonError::into_inner);
-        let (count, _) = self
+    fn close(&self, timeout: Duration) -> bool {
+        let (mut gate, _) = self
             .idle
-            .wait_timeout_while(count, timeout, |count| *count > 0)
+            .wait_timeout_while(self.gate(), timeout, |gate| gate.in_flight > 0)
             .unwrap_or_else(PoisonError::into_inner);
-        *count == 0
+        gate.closed = true;
+        gate.in_flight == 0
     }
 }
 
@@ -69,9 +95,9 @@ struct Delivery<'a>(&'a Deliveries);
 
 impl Drop for Delivery<'_> {
     fn drop(&mut self) {
-        let mut count = self.0.count.lock().unwrap_or_else(PoisonError::into_inner);
-        *count -= 1;
-        if *count == 0 {
+        let mut gate = self.0.gate();
+        gate.in_flight -= 1;
+        if gate.in_flight == 0 {
             self.0.idle.notify_all();
         }
     }
@@ -96,7 +122,11 @@ impl Runtime for Bridge {
     where
         F: FnOnce() + Send + 'static,
     {
-        let delivery = IN_FLIGHT.begin();
+        let Some(delivery) = IN_FLIGHT.begin() else {
+            // Dropping the closure would release Python objects during finalization.
+            std::mem::forget(f);
+            return get_runtime().spawn(async {});
+        };
         get_runtime().spawn_blocking(move || {
             let _delivery = delivery;
             f();
@@ -126,6 +156,9 @@ where
     F: Future<Output = PyResult<T>> + Send + 'static,
     T: for<'py> IntoPyObject<'py> + Send + 'static,
 {
+    if IN_FLIGHT.is_closed() {
+        return Err(PyHdbError::operational("interpreter is shutting down").into());
+    }
     generic::future_into_py::<Bridge, F, T>(py, fut)
 }
 
@@ -136,7 +169,7 @@ fn wait_for_deliveries(py: Python<'_>) {
         return;
     }
     // Detached, because a delivery needs the GIL to finish.
-    if !py.detach(|| IN_FLIGHT.wait_idle(EXIT_TIMEOUT)) {
+    if !py.detach(|| IN_FLIGHT.close(EXIT_TIMEOUT)) {
         eprintln!(
             "pyhdb_rs: an async result is still being delivered after {EXIT_TIMEOUT:?}; \
              exiting anyway, which may abort the interpreter"
@@ -150,4 +183,29 @@ pub fn register_exit_hook(py: Python<'_>) -> PyResult<()> {
     let hook = wrap_pyfunction!(wait_for_deliveries, py)?;
     py.import("atexit")?.call_method1("register", (hook,))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closing_waits_for_deliveries_and_rejects_later_ones() {
+        let deliveries = Deliveries::new();
+        let delivery = deliveries.begin();
+        assert!(delivery.is_some());
+        drop(delivery);
+        assert!(deliveries.close(Duration::ZERO));
+        assert!(deliveries.is_closed());
+        assert!(deliveries.begin().is_none());
+    }
+
+    #[test]
+    fn closing_times_out_but_still_closes() {
+        let deliveries = Deliveries::new();
+        let delivery = deliveries.begin();
+        assert!(!deliveries.close(Duration::ZERO));
+        assert!(deliveries.begin().is_none());
+        drop(delivery);
+    }
 }

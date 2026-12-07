@@ -19,8 +19,8 @@ related:
 
 | Module | Role |
 |--------|------|
-| `common.rs` | Operations shared by direct and pooled connections |
-| `connection.rs` | `AsyncConnection` behind a Tokio mutex |
+| `session_source.rs` | Direct or pooled session behind one interface (leases) |
+| `connection.rs` | `AsyncConnection` over the shared `Session` |
 | `cursor.rs` | `AsyncCursor` |
 | `pool.rs` | Manager, `AcquireGuard`, `ConnectionPool`, `PooledConnection` |
 

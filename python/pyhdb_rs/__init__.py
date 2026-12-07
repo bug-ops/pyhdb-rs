@@ -12,7 +12,7 @@ Basic usage::
 
     conn = ConnectionBuilder.from_url("hdbsql://user:pass@host:39017").build()
     reader = conn.execute_arrow("SELECT * FROM SALES_ITEMS")
-    df = pl.from_arrow(reader)
+    df = pl.DataFrame(reader)
     conn.close()
 
 Builder-based connection with TLS::
@@ -30,7 +30,7 @@ Polars integration::
 
     import polars as pl
     reader = conn.execute_arrow("SELECT * FROM SALES_ITEMS")
-    df = pl.from_arrow(reader)  # Zero-copy via Arrow PyCapsule
+    df = pl.DataFrame(reader)  # Zero-copy via Arrow PyCapsule
 
 pandas integration::
 
@@ -46,10 +46,13 @@ from __future__ import annotations
 from pyhdb_rs._core import (
     # Classes
     ArrowConfig,
+    CacheStats,
     Connection,
     ConnectionBuilder,
     ConnectionConfig,
+    ConnectionStatistics,
     Cursor,
+    CursorHoldability,
     DatabaseError,
     DataError,
     # Exceptions
@@ -99,10 +102,13 @@ __all__ = [
     # Connection
     "connect",
     "ArrowConfig",
+    "CacheStats",
     "Connection",
     "ConnectionBuilder",
     "ConnectionConfig",
+    "ConnectionStatistics",
     "Cursor",
+    "CursorHoldability",
     "RecordBatchReader",
     "TlsConfig",
     # Module attributes

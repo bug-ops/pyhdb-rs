@@ -7,14 +7,15 @@ mod dml;
 mod env;
 mod file;
 mod procedure;
-mod runtime;
 
 use std::path::Path;
 
-pub use builder::{Config, ConfigBuilder, TelemetryConfig, TransportConfig, TransportMode};
+pub(crate) use builder::Redacted;
+pub use builder::{
+    Config, ConfigBuilder, LogFilter, TelemetryConfig, TransportConfig, TransportMode,
+};
 pub use dml::{AllowedOperations, DmlConfig, DmlOperation};
 pub use procedure::ProcedureConfig;
-pub use runtime::{ReloadResult, ReloadTrigger, RuntimeConfig, RuntimeConfigHolder};
 
 use crate::Result;
 
@@ -53,7 +54,7 @@ mod tests {
 
         let mut file = std::fs::File::create(&config_path).unwrap();
         writeln!(file, r#"url = "hdbsql://user:pass@localhost:30015""#).unwrap();
-        writeln!(file, r#"pool_size = 5"#).unwrap();
+        writeln!(file, r"pool_size = 5").unwrap();
 
         let result = load_config(Some(&config_path));
         assert!(result.is_ok());

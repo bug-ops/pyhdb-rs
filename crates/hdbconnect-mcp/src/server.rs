@@ -1,621 +1,458 @@
-//! MCP server implementation
-//!
-//! # Feature Gating Design
-//!
-//! Tool methods contain duplicate code paths between `#[cfg(feature = "cache")]` and
-//! `#[cfg(not(feature = "cache"))]` blocks. This duplication is intentional:
-//! - Ensures zero runtime overhead when cache is disabled
-//! - Keeps each code path self-contained and easy to verify
-//! - Avoids macro complexity that would reduce readability
-//! - Compile-time elimination of unused paths
+//! MCP server implementation: the tools offered to clients.
 
 use std::fmt;
 use std::num::NonZeroU32;
 use std::sync::Arc;
+use std::time::Instant;
 
-use hdbconnect_async::HdbValue;
+use hdbconnect_async::{HdbError, HdbResponse, HdbReturnValue, ResultSet};
+use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::{Json, Parameters};
-use rmcp::model::ServerCapabilities;
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, Implementation, ServerCapabilities, ServerConfig,
+};
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{ErrorData, ServerHandler as RmcpServerHandler, tool, tool_handler, tool_router};
 
-#[cfg(all(feature = "cache", feature = "auth"))]
+#[cfg(feature = "auth")]
 use crate::auth::extract_user_id;
-#[cfg(feature = "cache")]
-use crate::cache::{CacheKey, CacheProvider};
-#[cfg(all(feature = "cache", not(feature = "auth")))]
+use crate::cache::{CacheKey, CacheProvider, NoopCache};
+use crate::call::{bind, plan_call};
+use crate::catalog::Catalog;
+#[cfg(not(feature = "auth"))]
 use crate::constants::CACHE_SYSTEM_USER;
 use crate::constants::{
-    DESCRIBE_PROCEDURE_CURRENT_SCHEMA, DESCRIBE_PROCEDURE_TEMPLATE, DESCRIBE_TABLE_CURRENT_SCHEMA,
-    DESCRIBE_TABLE_TEMPLATE, DML_SQL_PLACEHOLDER, DML_STATUS_SUCCESS, ELICIT_DML_CONFIRMATION,
-    ELICIT_PROCEDURE_CONFIRMATION, ELICIT_SCHEMA_DESCRIBE_TABLE, ELICIT_SCHEMA_LIST_PROCEDURES,
-    ELICIT_SCHEMA_LIST_TABLES, HEALTH_CHECK_QUERY, LIST_PROCEDURES_CURRENT_SCHEMA,
-    LIST_PROCEDURES_PATTERN_TEMPLATE, LIST_PROCEDURES_TEMPLATE, LIST_TABLES_CURRENT_SCHEMA,
-    LIST_TABLES_TEMPLATE, PROCEDURE_NAME_PLACEHOLDER, PROCEDURE_PARAMS_PLACEHOLDER,
-    PROCEDURE_STATUS_SUCCESS, SQL_TRUE, STATUS_OK,
+    DML_SQL_PLACEHOLDER, ELICIT_DML_CONFIRMATION, ELICIT_PROCEDURE_CONFIRMATION,
+    ELICIT_SCHEMA_DESCRIBE_TABLE, ELICIT_SCHEMA_LIST_PROCEDURES, ELICIT_SCHEMA_LIST_TABLES,
+    HEALTH_CHECK_QUERY, OUTPUT_PARAMETERS_OMITTED, PROCEDURE_NAME_PLACEHOLDER,
+    PROCEDURE_PARAMS_PLACEHOLDER, PROCEDURE_STATUS_SUCCESS, STATUS_OK,
 };
-#[cfg(feature = "cache")]
-use crate::helpers::cached_or_fetch;
-use crate::helpers::{ResponseBudget, get_connection};
-use crate::pool::Pool;
+use crate::drain::Drain;
+use crate::helpers::{ResponseBudget, cached_or_fetch, get_connection, take_rows};
+use crate::identifier::{CatalogName, Identifier};
+use crate::pool::{Pool, SessionLease};
 use crate::security::QueryGuard;
+use crate::sql::Script;
 use crate::types::{
-    CallProcedureParams, ColumnInfo, DescribeProcedureParams, DescribeTableParams, DmlConfirmation,
-    DmlResult, ExecuteDmlParams, ExecuteSqlParams, ListProceduresParams, ListTablesParams,
-    OutputParameter, ParameterDirection, PingResult, ProcedureConfirmation, ProcedureInfo,
-    ProcedureParameter, ProcedureResult, ProcedureResultSet, ProcedureSchema, QueryResult,
-    SchemaName, TableInfo, TableSchema, ToolResult,
-};
-use crate::validation::{
-    is_valid_identifier, parse_qualified_name, validate_dml_sql, validate_identifier,
-    validate_like_pattern, validate_procedure_name, validate_read_only_sql, validate_where_clause,
+    CallProcedureParams, DescribeProcedureParams, DescribeTableParams, DmlConfirmation, DmlResult,
+    DmlStatus, ExecuteDmlParams, ExecuteSqlParams, ListProceduresParams, ListTablesParams,
+    OutputParameter, PingResult, ProcedureConfirmation, ProcedureList, ProcedureResult,
+    ProcedureResultSet, ProcedureSchema, QueryResult, SchemaList, SchemaName, TableList,
+    TableSchema,
 };
 use crate::{Config, Error};
 
+/// The MCP server: tools over a pool of HANA sessions.
+#[derive(Clone)]
 pub struct ServerHandler {
     pool: Arc<Pool>,
     config: Arc<Config>,
     query_guard: QueryGuard,
-    #[cfg(feature = "cache")]
     cache: Arc<dyn CacheProvider>,
-}
-
-impl Clone for ServerHandler {
-    fn clone(&self) -> Self {
-        Self {
-            pool: Arc::clone(&self.pool),
-            config: Arc::clone(&self.config),
-            query_guard: self.query_guard.clone(),
-            #[cfg(feature = "cache")]
-            cache: Arc::clone(&self.cache),
-        }
-    }
+    pub(crate) drain: Drain,
 }
 
 impl fmt::Debug for ServerHandler {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut s = f.debug_struct("ServerHandler");
-        s.field("pool", &"<Pool>")
+        f.debug_struct("ServerHandler")
             .field("config", &self.config)
-            .field("query_guard", &self.query_guard);
-        #[cfg(feature = "cache")]
-        s.field("cache", &"<CacheProvider>");
-        s.finish()
+            .field("query_guard", &self.query_guard)
+            .finish_non_exhaustive()
     }
 }
 
 impl ServerHandler {
-    #[cfg(feature = "cache")]
-    pub fn new(pool: Pool, config: Config, cache: Arc<dyn CacheProvider>) -> Self {
+    /// A server that does not cache.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hdbconnect_mcp::{ConfigBuilder, ServerHandler, create_pool};
+    ///
+    /// let url = "hdbsql://user:password@localhost:30015";
+    /// let config = ConfigBuilder::new().connection_url(url.parse()?).build()?;
+    /// let pool = create_pool(url, config.pool_size)?;
+    /// let handler = ServerHandler::new(pool, config);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn new(pool: Pool, config: Config) -> Self {
+        Self::with_cache(pool, config, Arc::new(NoopCache::new()))
+    }
+
+    /// A server that caches catalog data, and query results in read-only mode.
+    #[must_use]
+    pub fn with_cache(pool: Pool, config: Config, cache: Arc<dyn CacheProvider>) -> Self {
         let query_guard = QueryGuard::new(
             config.query_timeout,
             config.schema_filter.clone(),
             config.row_limit,
         );
-
         Self {
             pool: Arc::new(pool),
             config: Arc::new(config),
             query_guard,
             cache,
+            drain: Drain::default(),
         }
     }
 
-    #[cfg(not(feature = "cache"))]
-    pub fn new(pool: Pool, config: Config) -> Self {
-        let query_guard = QueryGuard::new(
-            config.query_timeout,
-            config.schema_filter.clone(),
-            config.row_limit,
-        );
-
-        Self {
-            pool: Arc::new(pool),
-            config: Arc::new(config),
-            query_guard,
+    const fn catalog<'a>(&'a self, conn: &'a SessionLease) -> Catalog<'a> {
+        Catalog {
+            conn,
+            guard: &self.query_guard,
         }
     }
 
-    async fn fetch_tables_from_db(
-        &self,
-        schema: Option<&SchemaName>,
-    ) -> crate::Result<Vec<TableInfo>> {
-        let conn = get_connection(&self.pool)
-            .await
-            .map_err(|e| Error::Query(e.message.to_string()))?;
-
-        let query = schema.map_or_else(
-            || LIST_TABLES_CURRENT_SCHEMA.to_string(),
-            |schema_name| LIST_TABLES_TEMPLATE.replace("{SCHEMA}", &schema_name.name),
-        );
-
-        tracing::debug!(
-            schema = ?schema.map(|s| &s.name),
-            query = %query,
-            "Fetching tables from database"
-        );
-
-        let result_set = conn
-            .run(self.query_guard.execute(conn.query(&query)))
-            .await?;
-
-        let rows = conn
-            .run(self.query_guard.execute(result_set.into_rows()))
-            .await?;
-
-        let tables: Vec<TableInfo> = rows
+    /// Rows a single result may hold: the smallest of the given limits.
+    fn effective_limit(&self, requested: Option<u32>) -> usize {
+        [requested, self.query_guard.row_limit().map(NonZeroU32::get)]
             .into_iter()
-            .filter_map(|mut row| {
-                if let (Some(HdbValue::STRING(name)), Some(HdbValue::STRING(table_type))) =
-                    (row.next_value(), row.next_value())
-                {
-                    Some(TableInfo { name, table_type })
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        Ok(tables)
+            .flatten()
+            .min()
+            .map_or(usize::MAX, |limit| limit as usize)
     }
 
-    async fn fetch_table_schema_from_db(
-        &self,
-        table: &str,
-        schema: Option<&SchemaName>,
-    ) -> crate::Result<TableSchema> {
-        let conn = get_connection(&self.pool)
-            .await
-            .map_err(|e| Error::Query(e.message.to_string()))?;
-
-        let query = schema.map_or_else(
-            || DESCRIBE_TABLE_CURRENT_SCHEMA.replace("{TABLE}", table),
-            |schema_name| {
-                DESCRIBE_TABLE_TEMPLATE
-                    .replace("{SCHEMA}", &schema_name.name)
-                    .replace("{TABLE}", table)
-            },
-        );
-
-        let result_set = conn
-            .run(self.query_guard.execute(conn.query(&query)))
-            .await?;
-
-        let rows = conn
-            .run(self.query_guard.execute(result_set.into_rows()))
-            .await?;
-
-        let columns: Vec<ColumnInfo> = rows
-            .into_iter()
-            .filter_map(|mut row| {
-                if let (
-                    Some(HdbValue::STRING(name)),
-                    Some(HdbValue::STRING(data_type)),
-                    Some(HdbValue::STRING(nullable)),
-                ) = (row.next_value(), row.next_value(), row.next_value())
-                {
-                    Some(ColumnInfo {
-                        name,
-                        data_type,
-                        nullable: nullable == SQL_TRUE,
-                    })
-                } else {
-                    None
-                }
+    /// Check a requested schema before any database work is done for it.
+    fn requested_schema(&self, schema: Option<&SchemaName>) -> crate::Result<Option<CatalogName>> {
+        schema
+            .map(|schema| {
+                let name = CatalogName::try_from(schema.name.clone())?;
+                self.query_guard.validate_schema(&name.spellings()[0])?;
+                Ok(name)
             })
-            .collect();
+            .transpose()
+    }
 
-        Ok(TableSchema {
-            table_name: table.to_string(),
-            columns,
+    async fn fetch_tables(&self, schema: Option<&CatalogName>) -> crate::Result<TableList> {
+        let conn = get_connection(&self.pool).await?;
+        let catalog = self.catalog(&conn);
+        let schema = catalog.schema(schema).await?;
+        let max = self.effective_limit(None);
+        let mut tables = catalog.relations(&schema, max.saturating_add(1)).await?;
+        let truncated = tables.len() > max;
+        tables.truncate(max);
+        Ok(TableList { tables, truncated })
+    }
+
+    async fn fetch_procedures(
+        &self,
+        schema: Option<&CatalogName>,
+        pattern: Option<&CatalogName>,
+    ) -> crate::Result<ProcedureList> {
+        let conn = get_connection(&self.pool).await?;
+        let catalog = self.catalog(&conn);
+        let schema = catalog.schema(schema).await?;
+        let max = self.effective_limit(None);
+        let mut procedures = catalog
+            .procedures(&schema, pattern, max.saturating_add(1))
+            .await?;
+        let truncated = procedures.len() > max;
+        procedures.truncate(max);
+        Ok(ProcedureList {
+            procedures,
+            truncated,
         })
     }
 
-    async fn fetch_procedures_from_db(
+    async fn fetch_procedure_schema(
         &self,
-        schema: Option<&SchemaName>,
-        name_pattern: Option<&str>,
-    ) -> crate::Result<Vec<ProcedureInfo>> {
-        let conn = get_connection(&self.pool)
-            .await
-            .map_err(|e| Error::Query(e.message.to_string()))?;
-
-        let query = match (schema, name_pattern) {
-            (Some(s), Some(pattern)) => LIST_PROCEDURES_PATTERN_TEMPLATE
-                .replace("{SCHEMA}", &s.name)
-                .replace("{PATTERN}", pattern),
-            (Some(s), None) => LIST_PROCEDURES_TEMPLATE.replace("{SCHEMA}", &s.name),
-            (None, _) => LIST_PROCEDURES_CURRENT_SCHEMA.to_string(),
-        };
-
-        let result_set = conn
-            .run(self.query_guard.execute(conn.query(&query)))
-            .await?;
-
-        let rows = conn
-            .run(self.query_guard.execute(result_set.into_rows()))
-            .await?;
-
-        let procedures: Vec<ProcedureInfo> = rows
-            .into_iter()
-            .filter_map(|mut row| {
-                if let (
-                    Some(HdbValue::STRING(name)),
-                    Some(HdbValue::STRING(schema)),
-                    Some(HdbValue::STRING(proc_type)),
-                    Some(HdbValue::STRING(read_only)),
-                ) = (
-                    row.next_value(),
-                    row.next_value(),
-                    row.next_value(),
-                    row.next_value(),
-                ) {
-                    Some(ProcedureInfo {
-                        name,
-                        schema,
-                        procedure_type: proc_type,
-                        is_read_only: read_only == SQL_TRUE,
-                    })
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        Ok(procedures)
-    }
-
-    async fn fetch_procedure_schema_from_db(
-        &self,
-        proc_name: &str,
-        schema: Option<&SchemaName>,
+        procedure: &CatalogName,
+        schema: Option<&CatalogName>,
     ) -> crate::Result<ProcedureSchema> {
-        let conn = get_connection(&self.pool)
-            .await
-            .map_err(|e| Error::Query(e.message.to_string()))?;
-
-        let query = schema.map_or_else(
-            || DESCRIBE_PROCEDURE_CURRENT_SCHEMA.replace("{PROCEDURE}", proc_name),
-            |s| {
-                DESCRIBE_PROCEDURE_TEMPLATE
-                    .replace("{SCHEMA}", &s.name)
-                    .replace("{PROCEDURE}", proc_name)
-            },
-        );
-
-        let result_set = conn
-            .run(self.query_guard.execute(conn.query(&query)))
-            .await?;
-
-        let rows = conn
-            .run(self.query_guard.execute(result_set.into_rows()))
-            .await?;
-
-        let parameters: Vec<ProcedureParameter> = rows
-            .into_iter()
-            .filter_map(|mut row| {
-                let Some(HdbValue::STRING(name)) = row.next_value() else {
-                    return None;
-                };
-                let position = match row.next_value() {
-                    Some(HdbValue::INT(i)) => i as u32,
-                    Some(HdbValue::BIGINT(i)) => i as u32,
-                    _ => return None,
-                };
-                let Some(HdbValue::STRING(data_type)) = row.next_value() else {
-                    return None;
-                };
-                let Some(HdbValue::STRING(direction_str)) = row.next_value() else {
-                    return None;
-                };
-                let length = match row.next_value() {
-                    Some(HdbValue::INT(i)) if i > 0 => Some(i as u32),
-                    Some(HdbValue::BIGINT(i)) if i > 0 => Some(i as u32),
-                    _ => None,
-                };
-                let precision = match row.next_value() {
-                    Some(HdbValue::INT(i)) if i > 0 => Some(i as u32),
-                    Some(HdbValue::BIGINT(i)) if i > 0 => Some(i as u32),
-                    _ => None,
-                };
-                let scale = match row.next_value() {
-                    Some(HdbValue::INT(i)) if i > 0 => Some(i as u32),
-                    Some(HdbValue::BIGINT(i)) if i > 0 => Some(i as u32),
-                    _ => None,
-                };
-                let has_default = match row.next_value() {
-                    Some(HdbValue::STRING(s)) => s == SQL_TRUE,
-                    Some(HdbValue::BOOLEAN(b)) => b,
-                    _ => false,
-                };
-
-                let direction = ParameterDirection::from_hana_str(&direction_str)?;
-
-                Some(ProcedureParameter {
-                    name,
-                    position,
-                    data_type,
-                    direction,
-                    length,
-                    precision,
-                    scale,
-                    has_default,
-                })
-            })
-            .collect();
-
-        let schema_name = schema.map_or_else(String::new, |s| s.name.clone());
-
+        let conn = get_connection(&self.pool).await?;
+        let catalog = self.catalog(&conn);
+        let (schema, name) = catalog.procedure(schema, procedure).await?;
+        let parameters = catalog.procedure_parameters(&schema, &name).await?;
         Ok(ProcedureSchema {
-            name: proc_name.to_string(),
-            schema: schema_name,
+            name,
+            schema,
             parameters,
             result_set_count: None,
         })
     }
 
-    async fn fetch_query_from_db(
-        &self,
-        sql: &str,
-        row_limit: Option<u32>,
-    ) -> crate::Result<QueryResult> {
-        let conn = get_connection(&self.pool)
-            .await
-            .map_err(|e| Error::Query(e.message.to_string()))?;
-
-        let result_set = conn.run(self.query_guard.execute(conn.query(sql))).await?;
-
-        let metadata = result_set.metadata().clone();
-        let all_rows = conn
-            .run(self.query_guard.execute(result_set.into_rows()))
-            .await?;
-
-        let columns: Vec<String> = metadata
-            .iter()
-            .map(|col| col.columnname().to_string())
-            .collect();
-
-        let max_rows = row_limit.map_or(usize::MAX, |limit| limit as usize);
+    async fn fetch_query(&self, sql: &str, max_rows: usize) -> crate::Result<QueryResult> {
+        let conn = get_connection(&self.pool).await?;
+        let request = async {
+            let result_set = conn.query(sql).await?;
+            let columns = column_names(&result_set);
+            let rows = take_rows(result_set, max_rows.saturating_add(1)).await?;
+            Ok::<_, HdbError>((columns, rows))
+        };
+        let (columns, rows) = conn.run(self.query_guard.execute(request)).await?;
         let budget = ResponseBudget::new(self.query_guard.timeout());
-        conn.run(budget.query_result(columns, all_rows, max_rows))
+        conn.run(budget.query_result(columns, rows, max_rows)).await
+    }
+
+    async fn run_call(
+        &self,
+        conn: &SessionLease,
+        schema: Option<&CatalogName>,
+        params: &CallProcedureParams,
+    ) -> crate::Result<ProcedureResult> {
+        let catalog = self.catalog(conn);
+        let requested = CatalogName::from(params.procedure.name().clone());
+        let (schema, procedure) = catalog.procedure(schema, &requested).await?;
+        let parameters = catalog.procedure_parameters(&schema, &procedure).await?;
+        let plan = plan_call(
+            &schema,
+            &procedure,
+            &parameters,
+            params.parameters.clone().unwrap_or_default(),
+        )?;
+
+        let mut statement = conn
+            .run(self.query_guard.execute(conn.prepare(&plan.sql)))
+            .await?;
+        let descriptors = statement.parameter_descriptors();
+        let values = descriptors
+            .iter_in()
+            .zip(&plan.inputs)
+            .map(|(descriptor, (name, value))| bind(name, value, descriptor))
+            .collect::<crate::Result<Vec<_>>>()?;
+        let response = conn
+            .run(self.query_guard.execute(statement.execute_row(values)))
+            .await?;
+        self.collect_response(conn, params.procedure.to_string(), response)
             .await
+    }
+
+    async fn collect_response(
+        &self,
+        conn: &SessionLease,
+        procedure: String,
+        response: HdbResponse,
+    ) -> crate::Result<ProcedureResult> {
+        let limits = self.config.procedure();
+        let max_sets = limits.max_result_sets.map_or(u32::MAX, NonZeroU32::get);
+        let max_rows = self.effective_limit(limits.max_rows_per_result_set.map(NonZeroU32::get));
+
+        let mut result_sets = Vec::new();
+        let mut output_parameters = Vec::new();
+        let mut affected_rows = None;
+        let mut message = None;
+        let mut budget = ResponseBudget::new(self.query_guard.timeout());
+
+        for return_value in response {
+            match return_value {
+                HdbReturnValue::ResultSet(result_set) => {
+                    if result_sets.len() >= max_sets as usize {
+                        return Err(Error::ProcedureResultSetLimitExceeded {
+                            actual: result_sets.len() + 1,
+                            limit: max_sets,
+                        });
+                    }
+                    let columns = column_names(&result_set);
+                    let fetch = take_rows(result_set, max_rows.saturating_add(1));
+                    let rows = conn.run(self.query_guard.execute(fetch)).await?;
+                    let (rows, truncated) = conn.run(budget.convert_rows(rows, max_rows)).await?;
+                    result_sets.push(ProcedureResultSet {
+                        index: result_sets.len(),
+                        columns,
+                        row_count: rows.len(),
+                        rows,
+                        truncated,
+                    });
+                }
+                HdbReturnValue::OutputParameters(outputs) => {
+                    let (descriptors, values) = outputs.into_descriptors_and_values();
+                    for (index, (descriptor, value)) in descriptors.iter().zip(values).enumerate() {
+                        // ASSUMPTION: the procedure has run, so a value that does not fit
+                        // is left out and reported instead of failing the call.
+                        let Some(value) = conn.run(budget.convert_value(value)).await? else {
+                            message = Some(OUTPUT_PARAMETERS_OMITTED.to_string());
+                            continue;
+                        };
+                        output_parameters.push(OutputParameter {
+                            name: descriptor
+                                .name()
+                                .map_or_else(|| format!("OUT_{index}"), ToString::to_string),
+                            value,
+                            data_type: descriptor.type_id().to_string(),
+                        });
+                    }
+                }
+                HdbReturnValue::AffectedRows(counts) => {
+                    affected_rows = Some(counts.iter().sum::<usize>() as u64);
+                }
+                HdbReturnValue::Success => {}
+            }
+        }
+
+        Ok(ProcedureResult {
+            procedure,
+            status: PROCEDURE_STATUS_SUCCESS.to_string(),
+            result_sets,
+            output_parameters,
+            affected_rows,
+            message,
+        })
     }
 }
 
+fn column_names(result_set: &ResultSet) -> Vec<String> {
+    result_set
+        .metadata()
+        .iter()
+        .map(|column| column.columnname().to_string())
+        .collect()
+}
+
+/// Ask the user for a schema if none was given and the client can ask.
+async fn elicit_schema(
+    context: &RequestContext<RoleServer>,
+    schema: Option<SchemaName>,
+    question: &str,
+) -> Option<SchemaName> {
+    if schema.is_some() || context.peer.supported_elicitation_modes().is_empty() {
+        return schema;
+    }
+    context
+        .peer
+        .elicit::<SchemaName>(question.to_string())
+        .await
+        .ok()
+        .flatten()
+        .filter(|selection| !selection.name.is_empty())
+}
+
+#[cfg(feature = "metrics")]
+fn record_query(tool: &str, started: Instant, rows: usize, cached: bool) {
+    crate::observability::record_query(tool, started.elapsed(), rows as u64, cached);
+}
+
+#[cfg(not(feature = "metrics"))]
+const fn record_query(_: &str, _: Instant, _: usize, _: bool) {}
+
 #[tool_router]
 impl ServerHandler {
-    #[tool(description = "Check database connection health")]
-    async fn ping(&self) -> ToolResult<PingResult> {
-        let start = std::time::Instant::now();
+    #[tool(
+        description = "Check database connection health",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn ping(&self) -> Result<Json<PingResult>, ErrorData> {
+        let start = Instant::now();
         let conn = get_connection(&self.pool).await?;
-
-        let query_result = conn
-            .run(self.query_guard.execute(conn.query(HEALTH_CHECK_QUERY)))
-            .await;
-
-        match query_result {
-            Ok(_) => Ok(Json(PingResult {
-                status: STATUS_OK.to_string(),
-                latency_ms: start.elapsed().as_millis() as u64,
-            })),
-            Err(e) => Err(ErrorData::from(e)),
-        }
+        conn.run(self.query_guard.execute(conn.query(HEALTH_CHECK_QUERY)))
+            .await?;
+        Ok(Json(PingResult {
+            status: STATUS_OK.to_string(),
+            latency_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+        }))
     }
 
-    #[tool(description = "List all tables in the specified schema")]
+    #[tool(
+        description = "List the schemas that can be explored",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn list_schemas(&self) -> Result<Json<SchemaList>, ErrorData> {
+        let conn = get_connection(&self.pool).await?;
+        let mut schemas = self.catalog(&conn).schemas().await?;
+        schemas.retain(|schema| self.query_guard.validate_schema(schema).is_ok());
+        let max = self.effective_limit(None);
+        let truncated = schemas.len() > max;
+        schemas.truncate(max);
+        Ok(Json(SchemaList { schemas, truncated }))
+    }
+
+    #[tool(
+        description = "List the tables and views of a schema (see list_schemas)",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
     async fn list_tables(
         &self,
         context: RequestContext<RoleServer>,
-        Parameters(mut params): Parameters<ListTablesParams>,
-    ) -> ToolResult<Vec<TableInfo>> {
-        tracing::debug!(
-            schema = ?params.schema.as_ref().map(|s| &s.name),
-            "list_tables called"
-        );
-
-        // If schema not provided and client supports elicitation, ask user
-        if params.schema.is_none()
-            && !context.peer.supported_elicitation_modes().is_empty()
-            && let Ok(Some(selection)) = context
-                .peer
-                .elicit::<SchemaName>(ELICIT_SCHEMA_LIST_TABLES.to_string())
-                .await
-        {
-            // Only set schema if user provided a non-empty name
-            if !selection.name.is_empty() {
-                params.schema = Some(selection);
-            }
-        }
-
-        // Validate schema access and identifier
-        if let Some(ref schema) = params.schema {
-            validate_identifier(&schema.name, "schema name").map_err(ErrorData::from)?;
-            self.query_guard
-                .validate_schema(&schema.name)
-                .map_err(ErrorData::from)?;
-        }
-
-        #[cfg(feature = "cache")]
-        {
-            let cache_key = CacheKey::table_list(params.schema.as_ref().map(|s| s.name.as_str()));
-            let ttl = self.config.cache().ttl.schema;
-            let schema_ref = params.schema.as_ref();
-
-            let tables = cached_or_fetch(self.cache.as_ref(), &cache_key, ttl, || async {
-                self.fetch_tables_from_db(schema_ref).await
-            })
-            .await
-            .map_err(ErrorData::from)?;
-
-            tracing::debug!(
-                tool = "list_tables",
-                count = tables.len(),
-                "Query completed"
-            );
-
-            return Ok(Json(tables));
-        }
-
-        #[cfg(not(feature = "cache"))]
-        {
-            let tables = self
-                .fetch_tables_from_db(params.schema.as_ref())
-                .await
-                .map_err(ErrorData::from)?;
-
-            tracing::debug!(
-                tool = "list_tables",
-                count = tables.len(),
-                "Query completed"
-            );
-
-            Ok(Json(tables))
-        }
+        Parameters(params): Parameters<ListTablesParams>,
+    ) -> Result<Json<TableList>, ErrorData> {
+        let schema = elicit_schema(&context, params.schema, ELICIT_SCHEMA_LIST_TABLES).await;
+        let schema = self.requested_schema(schema.as_ref())?;
+        let key = CacheKey::table_list(schema.as_ref().map(CatalogName::as_str));
+        let ttl = self.config.cache().ttl.schema;
+        let tables = cached_or_fetch(self.cache.as_ref(), &key, ttl, || {
+            self.fetch_tables(schema.as_ref())
+        })
+        .await?;
+        Ok(Json(tables))
     }
 
-    #[tool(description = "Get column definitions for a table")]
+    #[tool(
+        description = "Get the column definitions of a table or view",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
     async fn describe_table(
         &self,
         context: RequestContext<RoleServer>,
-        Parameters(mut params): Parameters<DescribeTableParams>,
-    ) -> ToolResult<TableSchema> {
-        // Validate table name identifier
-        validate_identifier(&params.table, "table name").map_err(ErrorData::from)?;
-
-        // If schema not provided and client supports elicitation, ask user
-        if params.schema.is_none()
-            && !context.peer.supported_elicitation_modes().is_empty()
-            && let Ok(Some(selection)) = context
-                .peer
-                .elicit::<SchemaName>(ELICIT_SCHEMA_DESCRIBE_TABLE.to_string())
+        Parameters(params): Parameters<DescribeTableParams>,
+    ) -> Result<Json<TableSchema>, ErrorData> {
+        let schema = elicit_schema(&context, params.schema, ELICIT_SCHEMA_DESCRIBE_TABLE).await;
+        let schema = self.requested_schema(schema.as_ref())?;
+        let key = CacheKey::table_schema(
+            schema.as_ref().map(CatalogName::as_str),
+            params.table.as_str(),
+        );
+        let ttl = self.config.cache().ttl.schema;
+        let table = cached_or_fetch(self.cache.as_ref(), &key, ttl, || async {
+            let conn = get_connection(&self.pool).await?;
+            self.catalog(&conn)
+                .relation(schema.as_ref(), &params.table)
                 .await
-        {
-            // Only set schema if user provided a non-empty name
-            if !selection.name.is_empty() {
-                params.schema = Some(selection);
-            }
-        }
-
-        // Validate schema access and identifier
-        if let Some(ref schema) = params.schema {
-            validate_identifier(&schema.name, "schema name").map_err(ErrorData::from)?;
-            self.query_guard
-                .validate_schema(&schema.name)
-                .map_err(ErrorData::from)?;
-        }
-
-        #[cfg(feature = "cache")]
-        {
-            let cache_key = CacheKey::table_schema(
-                params.schema.as_ref().map(|s| s.name.as_str()),
-                &params.table,
-            );
-            let ttl = self.config.cache().ttl.schema;
-            let table = params.table.clone();
-            let schema_ref = params.schema.as_ref();
-
-            let schema_result = cached_or_fetch(self.cache.as_ref(), &cache_key, ttl, || async {
-                self.fetch_table_schema_from_db(&table, schema_ref).await
-            })
-            .await
-            .map_err(ErrorData::from)?;
-
-            tracing::debug!(
-                tool = "describe_table",
-                table = %params.table,
-                columns = schema_result.columns.len(),
-                "Query completed"
-            );
-
-            return Ok(Json(schema_result));
-        }
-
-        #[cfg(not(feature = "cache"))]
-        {
-            let schema_result = self
-                .fetch_table_schema_from_db(&params.table, params.schema.as_ref())
-                .await
-                .map_err(ErrorData::from)?;
-
-            tracing::debug!(
-                tool = "describe_table",
-                table = %params.table,
-                columns = schema_result.columns.len(),
-                "Query completed"
-            );
-
-            Ok(Json(schema_result))
-        }
+        })
+        .await?;
+        Ok(Json(table))
     }
 
-    #[tool(description = "Execute a SQL SELECT query")]
+    // ASSUMPTION: not marked read-only, because with --no-read-only it can write.
+    #[tool(
+        description = "Execute a SQL SELECT query",
+        annotations(destructive_hint = true, open_world_hint = false)
+    )]
     async fn execute_sql(
         &self,
         context: RequestContext<RoleServer>,
         Parameters(params): Parameters<ExecuteSqlParams>,
-    ) -> ToolResult<QueryResult> {
+    ) -> Result<Json<QueryResult>, ErrorData> {
         if self.config.read_only() {
-            validate_read_only_sql(&params.sql).map_err(ErrorData::from)?;
+            Script::parse(&params.sql)?.require_read_only()?;
         }
+        let max_rows = self.effective_limit(params.limit);
+        let started = Instant::now();
+        let mut cached = false;
 
-        let row_limit = params
-            .limit
-            .or_else(|| self.query_guard.row_limit().map(NonZeroU32::get));
-
-        // Cache query results when read_only mode is enabled with per-user isolation.
-        #[cfg(feature = "cache")]
-        if self.config.read_only() && self.config.cache().enabled {
+        let result = if self.config.read_only() && self.config.cache().enabled {
             #[cfg(feature = "auth")]
             let user_id = extract_user_id(&context);
             #[cfg(not(feature = "auth"))]
-            let user_id = CACHE_SYSTEM_USER;
-
-            let cache_key = CacheKey::query_result(&params.sql, row_limit, user_id);
+            let user_id = {
+                let _ = &context;
+                CACHE_SYSTEM_USER
+            };
+            let limit = u32::try_from(max_rows).ok();
+            let key = CacheKey::query_result(&params.sql, limit, user_id);
             let ttl = self.config.cache().ttl.query;
-            let sql = params.sql.clone();
-
-            let result = cached_or_fetch(self.cache.as_ref(), &cache_key, ttl, || async {
-                self.fetch_query_from_db(&sql, row_limit).await
+            cached = true;
+            cached_or_fetch(self.cache.as_ref(), &key, ttl, || {
+                cached = false;
+                self.fetch_query(&params.sql, max_rows)
             })
-            .await
-            .map_err(ErrorData::from)?;
+            .await?
+        } else {
+            self.fetch_query(&params.sql, max_rows).await?
+        };
 
-            tracing::debug!(
-                tool = "execute_sql",
-                row_count = result.row_count,
-                columns = result.columns.len(),
-                "Query completed"
-            );
-
-            return Ok(Json(result));
-        }
-
-        // Suppress unused variable warning when context is not used for user extraction
-        #[cfg(not(all(feature = "cache", feature = "auth")))]
-        let _ = &context;
-
-        // Non-cached path (DML enabled or cache disabled)
-        let result = self
-            .fetch_query_from_db(&params.sql, row_limit)
-            .await
-            .map_err(ErrorData::from)?;
-
-        tracing::debug!(
-            tool = "execute_sql",
-            row_count = result.row_count,
-            columns = result.columns.len(),
-            "Query completed"
-        );
-
+        record_query("execute_sql", started, result.row_count, cached);
         Ok(Json(result))
     }
 
-    #[tool(description = "Execute a DML statement (INSERT, UPDATE, DELETE) with safety checks")]
+    #[tool(
+        description = "Execute a DML statement (INSERT, UPDATE, DELETE) with safety checks",
+        annotations(destructive_hint = true, open_world_hint = false)
+    )]
     async fn execute_dml(
         &self,
         context: RequestContext<RoleServer>,
         Parameters(params): Parameters<ExecuteDmlParams>,
-    ) -> ToolResult<DmlResult> {
+    ) -> Result<Json<DmlResult>, ErrorData> {
         let dml_config = self.config.dml();
 
         // 1. Check DML is enabled
@@ -624,7 +461,8 @@ impl ServerHandler {
         }
 
         // 2. Parse and validate statement
-        let operation = validate_dml_sql(&params.sql).map_err(ErrorData::from)?;
+        let script = Script::parse(&params.sql)?;
+        let operation = script.dml_operation()?;
 
         // 3. Check operation whitelist
         if !dml_config.allowed_operations.is_allowed(operation) {
@@ -633,16 +471,17 @@ impl ServerHandler {
 
         // 4. WHERE clause validation for UPDATE/DELETE
         if dml_config.require_where_clause && operation.requires_where_clause() {
-            validate_where_clause(&params.sql, operation).map_err(ErrorData::from)?;
+            script.require_where_clause(operation)?;
         }
 
-        // 5. Schema validation (reuse existing)
-        if let Some(ref schema) = params.schema {
-            validate_identifier(&schema.name, "schema name").map_err(ErrorData::from)?;
-            debug_assert!(is_valid_identifier(&schema.name));
-            self.query_guard
-                .validate_schema(&schema.name)
-                .map_err(ErrorData::from)?;
+        // 5. Schema validation
+        let schema = params
+            .schema
+            .as_ref()
+            .map(|schema| Identifier::try_from(schema.name.clone()))
+            .transpose()?;
+        if let Some(ref schema) = schema {
+            self.query_guard.validate_schema(schema.as_str())?;
         }
 
         // 6. Request confirmation (unless force)
@@ -659,7 +498,7 @@ impl ServerHandler {
                 .await;
 
             match confirmation_result {
-                Ok(Some(confirmation)) if confirmation.is_confirmed() => {
+                Ok(Some(DmlConfirmation { confirm: true })) => {
                     // User confirmed, proceed
                 }
                 _ => {
@@ -669,332 +508,187 @@ impl ServerHandler {
         }
 
         // 7. Execute DML statement with transaction control
+        let started = Instant::now();
         let mut conn = get_connection(&self.pool).await?;
 
-        if let Some(ref schema) = params.schema {
+        if let Some(ref schema) = schema {
             conn.discard_on_return();
-            let set_schema = format!("SET SCHEMA \"{}\"", schema.name);
+            let set_schema = format!("SET SCHEMA \"{schema}\"");
             conn.run(self.query_guard.execute(conn.exec(&set_schema)))
                 .await
                 .map_err(ErrorData::from)?;
         }
         let sql_to_execute = &params.sql;
 
-        // 8. If row limit is set, use explicit transaction control
-        if let Some(limit) = dml_config.max_affected_rows {
-            // Disable auto-commit to control transaction manually
-            conn.begin_transaction().await;
+        // 8. Commit explicitly, so that a call cut off at shutdown commits nothing
+        conn.begin_transaction().await;
 
-            let dml_result = conn
-                .run(self.query_guard.execute(conn.dml(sql_to_execute)))
-                .await;
+        let dml_result = conn
+            .run(self.query_guard.execute(conn.dml(sql_to_execute)))
+            .await;
 
-            let affected_rows = match dml_result {
-                Ok(rows) => rows,
-                // A rollback would wait for the abandoned statement; dropping the lease
-                // closes the session, which ends the transaction.
-                Err(e @ Error::QueryTimeout(_)) => return Err(ErrorData::from(e)),
-                Err(e) => {
-                    // Rollback on error and re-enable auto-commit
-                    match conn.rollback().await {
-                        Ok(()) => conn.end_transaction().await,
-                        Err(rollback_err) => tracing::warn!(
-                            tool = "execute_dml",
-                            operation = %operation,
-                            error = %rollback_err,
-                            "Failed to rollback after DML error (in error recovery path)"
-                        ),
-                    }
-                    return Err(ErrorData::from(e));
-                }
-            };
-
-            let affected_rows_u64 = affected_rows as u64;
-
-            // Check row limit BEFORE commit
-            if affected_rows_u64 > u64::from(limit.get()) {
-                // ROLLBACK: limit exceeded
+        let affected_rows = match dml_result {
+            Ok(rows) => rows,
+            // A rollback would wait for the abandoned statement; dropping the lease
+            // closes the session, which ends the transaction.
+            Err(e @ Error::QueryTimeout(_)) => return Err(ErrorData::from(e)),
+            Err(e) => {
+                // Rollback on error and re-enable auto-commit
                 match conn.rollback().await {
                     Ok(()) => conn.end_transaction().await,
-                    Err(e) => tracing::error!(
+                    Err(rollback_err) => tracing::warn!(
                         tool = "execute_dml",
                         operation = %operation,
-                        affected_rows = affected_rows,
-                        limit = limit.get(),
-                        error = %e,
-                        "Failed to rollback after row limit exceeded"
+                        error = %rollback_err,
+                        "Failed to rollback after DML error (in error recovery path)"
                     ),
                 }
+                return Err(ErrorData::from(e));
+            }
+        };
 
-                tracing::warn!(
+        let affected_rows_u64 = affected_rows as u64;
+
+        // Check row limit BEFORE commit
+        if let Some(limit) = dml_config.max_affected_rows
+            && affected_rows_u64 > u64::from(limit.get())
+        {
+            // ROLLBACK: limit exceeded
+            match conn.rollback().await {
+                Ok(()) => conn.end_transaction().await,
+                Err(e) => tracing::error!(
                     tool = "execute_dml",
                     operation = %operation,
                     affected_rows = affected_rows,
                     limit = limit.get(),
-                    "Row limit exceeded, operation rolled back"
-                );
-
-                return Err(ErrorData::from(Error::DmlRowLimitExceeded {
-                    actual: affected_rows_u64,
-                    limit: limit.get(),
-                }));
-            }
-
-            // COMMIT: within limit
-            if let Err(e) = conn.commit().await {
-                tracing::error!(
-                    tool = "execute_dml",
-                    operation = %operation,
-                    affected_rows = affected_rows,
                     error = %e,
-                    "Failed to commit DML operation"
-                );
-                return Err(ErrorData::from(Error::Connection(e)));
+                    "Failed to rollback after row limit exceeded"
+                ),
             }
-            conn.end_transaction().await;
 
-            tracing::info!(
+            tracing::warn!(
                 tool = "execute_dml",
                 operation = %operation,
                 affected_rows = affected_rows,
-                "DML operation committed"
+                limit = limit.get(),
+                "Row limit exceeded, operation rolled back"
             );
 
-            Ok(Json(DmlResult {
-                operation: operation.to_string(),
-                affected_rows: affected_rows_u64,
-                status: DML_STATUS_SUCCESS.to_string(),
-                message: None,
-            }))
-        } else {
-            // No row limit: execute with auto-commit (default behavior)
-            let affected_rows = conn
-                .run(self.query_guard.execute(conn.dml(sql_to_execute)))
-                .await
-                .map_err(ErrorData::from)?;
-
-            let affected_rows_u64 = affected_rows as u64;
-
-            tracing::info!(
-                tool = "execute_dml",
-                operation = %operation,
-                affected_rows = affected_rows,
-                "DML operation completed"
-            );
-
-            Ok(Json(DmlResult {
-                operation: operation.to_string(),
-                affected_rows: affected_rows_u64,
-                status: DML_STATUS_SUCCESS.to_string(),
-                message: None,
-            }))
+            return Err(ErrorData::from(Error::DmlRowLimitExceeded {
+                actual: affected_rows_u64,
+                limit: limit.get(),
+            }));
         }
+
+        if let Err(e) = conn.commit().await {
+            tracing::error!(
+                tool = "execute_dml",
+                operation = %operation,
+                affected_rows = affected_rows,
+                error = %e,
+                "Failed to commit DML operation"
+            );
+            return Err(ErrorData::from(Error::from(e)));
+        }
+        conn.end_transaction().await;
+        record_query("execute_dml", started, affected_rows, false);
+
+        tracing::info!(
+            tool = "execute_dml",
+            operation = %operation,
+            affected_rows = affected_rows,
+            "DML operation committed"
+        );
+
+        Ok(Json(DmlResult {
+            operation,
+            affected_rows: affected_rows_u64,
+            status: DmlStatus::Success,
+            message: None,
+        }))
     }
 
-    // Procedure tools
-
-    #[tool(description = "List stored procedures in a schema")]
+    #[tool(
+        description = "List the stored procedures of a schema",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
     async fn list_procedures(
         &self,
         context: RequestContext<RoleServer>,
-        Parameters(mut params): Parameters<ListProceduresParams>,
-    ) -> ToolResult<Vec<ProcedureInfo>> {
-        let proc_config = self.config.procedure();
-
-        // Check procedures are enabled
-        if !proc_config.allow_procedures {
+        Parameters(params): Parameters<ListProceduresParams>,
+    ) -> Result<Json<ProcedureList>, ErrorData> {
+        if !self.config.procedure().allow_procedures {
             return Err(ErrorData::from(Error::ProcedureDisabled));
         }
-
-        // Schema elicitation if not provided
-        if params.schema.is_none()
-            && !context.peer.supported_elicitation_modes().is_empty()
-            && let Ok(Some(selection)) = context
-                .peer
-                .elicit::<SchemaName>(ELICIT_SCHEMA_LIST_PROCEDURES.to_string())
-                .await
-        {
-            // Only set schema if user provided a non-empty name
-            if !selection.name.is_empty() {
-                params.schema = Some(selection);
-            }
-        }
-
-        // Validate schema access
-        if let Some(ref schema) = params.schema {
-            validate_identifier(&schema.name, "schema name").map_err(ErrorData::from)?;
-            self.query_guard
-                .validate_schema(&schema.name)
-                .map_err(ErrorData::from)?;
-        }
-
-        // Validate name_pattern to prevent SQL injection
-        if let Some(ref pattern) = params.name_pattern {
-            validate_like_pattern(pattern).map_err(ErrorData::from)?;
-        }
-
-        #[cfg(feature = "cache")]
-        {
-            let cache_key = CacheKey::procedure_list(
-                params.schema.as_ref().map(|s| s.name.as_str()),
-                params.name_pattern.as_deref(),
-            );
-            let ttl = self.config.cache().ttl.schema;
-            let schema_ref = params.schema.as_ref();
-            let pattern = params.name_pattern.as_deref();
-
-            let procedures = cached_or_fetch(self.cache.as_ref(), &cache_key, ttl, || async {
-                self.fetch_procedures_from_db(schema_ref, pattern).await
-            })
-            .await
-            .map_err(ErrorData::from)?;
-
-            tracing::debug!(
-                tool = "list_procedures",
-                count = procedures.len(),
-                "Query completed"
-            );
-
-            return Ok(Json(procedures));
-        }
-
-        #[cfg(not(feature = "cache"))]
-        {
-            let procedures = self
-                .fetch_procedures_from_db(params.schema.as_ref(), params.name_pattern.as_deref())
-                .await
-                .map_err(ErrorData::from)?;
-
-            tracing::debug!(
-                tool = "list_procedures",
-                count = procedures.len(),
-                "Query completed"
-            );
-
-            Ok(Json(procedures))
-        }
+        let schema = elicit_schema(&context, params.schema, ELICIT_SCHEMA_LIST_PROCEDURES).await;
+        let schema = self.requested_schema(schema.as_ref())?;
+        let pattern = params.name_pattern.as_ref();
+        let key = CacheKey::procedure_list(
+            schema.as_ref().map(CatalogName::as_str),
+            pattern.map(CatalogName::as_str),
+        );
+        let ttl = self.config.cache().ttl.schema;
+        let procedures = cached_or_fetch(self.cache.as_ref(), &key, ttl, || {
+            self.fetch_procedures(schema.as_ref(), pattern)
+        })
+        .await?;
+        Ok(Json(procedures))
     }
 
-    #[tool(description = "Get parameter definitions for a stored procedure")]
+    #[tool(
+        description = "Get the parameter definitions of a stored procedure",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
     async fn describe_procedure(
         &self,
         context: RequestContext<RoleServer>,
-        Parameters(mut params): Parameters<DescribeProcedureParams>,
-    ) -> ToolResult<ProcedureSchema> {
-        let proc_config = self.config.procedure();
-
-        // Check procedures are enabled
-        if !proc_config.allow_procedures {
+        Parameters(params): Parameters<DescribeProcedureParams>,
+    ) -> Result<Json<ProcedureSchema>, ErrorData> {
+        if !self.config.procedure().allow_procedures {
             return Err(ErrorData::from(Error::ProcedureDisabled));
         }
-
-        // Validate procedure name
-        validate_procedure_name(&params.procedure).map_err(ErrorData::from)?;
-
-        // Parse qualified name
-        let (schema_from_name, proc_name) =
-            parse_qualified_name(&params.procedure, params.schema.as_ref());
-
-        // Use schema from name if not explicitly provided
-        if params.schema.is_none() && schema_from_name.is_some() {
-            params.schema = schema_from_name.clone().map(|s| SchemaName { name: s });
-        }
-
-        // Schema elicitation if still not provided
-        if params.schema.is_none()
-            && !context.peer.supported_elicitation_modes().is_empty()
-            && let Ok(Some(selection)) = context
-                .peer
-                .elicit::<SchemaName>(ELICIT_SCHEMA_LIST_PROCEDURES.to_string())
-                .await
-        {
-            // Only set schema if user provided a non-empty name
-            if !selection.name.is_empty() {
-                params.schema = Some(selection);
-            }
-        }
-
-        // Validate schema access
-        if let Some(ref schema) = params.schema {
-            validate_identifier(&schema.name, "schema name").map_err(ErrorData::from)?;
-            self.query_guard
-                .validate_schema(&schema.name)
-                .map_err(ErrorData::from)?;
-        }
-
-        #[cfg(feature = "cache")]
-        {
-            let cache_key = CacheKey::procedure_schema(
-                params.schema.as_ref().map(|s| s.name.as_str()),
-                &proc_name,
-            );
-            let ttl = self.config.cache().ttl.schema;
-            let proc_name_clone = proc_name.clone();
-            let schema_ref = params.schema.as_ref();
-
-            let schema_result = cached_or_fetch(self.cache.as_ref(), &cache_key, ttl, || async {
-                self.fetch_procedure_schema_from_db(&proc_name_clone, schema_ref)
-                    .await
-            })
-            .await
-            .map_err(ErrorData::from)?;
-
-            tracing::debug!(
-                tool = "describe_procedure",
-                procedure = %proc_name,
-                parameters = schema_result.parameters.len(),
-                "Query completed"
-            );
-
-            return Ok(Json(schema_result));
-        }
-
-        #[cfg(not(feature = "cache"))]
-        {
-            let schema_result = self
-                .fetch_procedure_schema_from_db(&proc_name, params.schema.as_ref())
-                .await
-                .map_err(ErrorData::from)?;
-
-            tracing::debug!(
-                tool = "describe_procedure",
-                procedure = %proc_name,
-                parameters = schema_result.parameters.len(),
-                "Query completed"
-            );
-
-            Ok(Json(schema_result))
-        }
+        let qualified = params.procedure.schema().map(|schema| SchemaName {
+            name: schema.to_string(),
+        });
+        let schema = elicit_schema(
+            &context,
+            qualified.or(params.schema),
+            ELICIT_SCHEMA_LIST_PROCEDURES,
+        )
+        .await;
+        let schema = self.requested_schema(schema.as_ref())?;
+        let procedure = CatalogName::from(params.procedure.name().clone());
+        let key = CacheKey::procedure_schema(
+            schema.as_ref().map(CatalogName::as_str),
+            procedure.as_str(),
+        );
+        let ttl = self.config.cache().ttl.schema;
+        let result = cached_or_fetch(self.cache.as_ref(), &key, ttl, || {
+            self.fetch_procedure_schema(&procedure, schema.as_ref())
+        })
+        .await?;
+        Ok(Json(result))
     }
 
-    #[tool(description = "Execute a stored procedure with parameter binding")]
+    #[tool(
+        description = "Execute a stored procedure, binding parameters by name. Every INOUT parameter needs a value (null is allowed)",
+        annotations(destructive_hint = true, open_world_hint = false)
+    )]
     async fn call_procedure(
         &self,
         context: RequestContext<RoleServer>,
         Parameters(params): Parameters<CallProcedureParams>,
-    ) -> ToolResult<ProcedureResult> {
+    ) -> Result<Json<ProcedureResult>, ErrorData> {
         let proc_config = self.config.procedure();
-
-        // 1. Check procedures are enabled
         if !proc_config.allow_procedures {
             return Err(ErrorData::from(Error::ProcedureDisabled));
         }
 
-        // 2. Validate procedure name
-        validate_procedure_name(&params.procedure).map_err(ErrorData::from)?;
+        let qualified = params.procedure.schema().map(|schema| SchemaName {
+            name: schema.to_string(),
+        });
+        let schema = self.requested_schema(qualified.as_ref().or(params.schema.as_ref()))?;
 
-        // 3. Parse qualified name
-        let (schema_name, proc_name) =
-            parse_qualified_name(&params.procedure, params.schema.as_ref());
-
-        // 4. Validate schema access
-        if let Some(ref schema) = schema_name {
-            self.query_guard
-                .validate_schema(schema)
-                .map_err(ErrorData::from)?;
-        }
-
-        // 5. Request confirmation (unless force)
         if proc_config.require_confirmation
             && !params.force
             && !context.peer.supported_elicitation_modes().is_empty()
@@ -1003,371 +697,90 @@ impl ServerHandler {
                 || "{}".to_string(),
                 |p| serde_json::to_string(p).unwrap_or_else(|_| "{}".to_string()),
             );
-
-            let confirmation_msg = ELICIT_PROCEDURE_CONFIRMATION
-                .replace(PROCEDURE_NAME_PLACEHOLDER, &params.procedure)
+            let message = ELICIT_PROCEDURE_CONFIRMATION
+                .replace(PROCEDURE_NAME_PLACEHOLDER, &params.procedure.to_string())
                 .replace(PROCEDURE_PARAMS_PLACEHOLDER, &params_json);
-
-            let confirmation_result = context
-                .peer
-                .elicit::<ProcedureConfirmation>(confirmation_msg)
-                .await;
-
-            match confirmation_result {
+            match context.peer.elicit::<ProcedureConfirmation>(message).await {
                 Ok(Some(confirmation)) if confirmation.is_confirmed() => {}
                 _ => return Err(ErrorData::from(Error::ProcedureCancelled)),
             }
         }
 
-        // 6. Build CALL statement with literal parameter values
-        let qualified_name = schema_name.as_ref().map_or_else(
-            || format!("\"{proc_name}\""),
-            |s| format!("\"{s}\".\"{proc_name}\""),
-        );
-
-        let call_sql = params.parameters.as_ref().map_or_else(
-            || format!("CALL {qualified_name}()"),
-            |param_map| {
-                if param_map.is_empty() {
-                    format!("CALL {qualified_name}()")
-                } else {
-                    let param_values: Vec<String> =
-                        param_map.values().map(json_value_to_sql_literal).collect();
-                    format!("CALL {qualified_name}({})", param_values.join(", "))
-                }
-            },
-        );
-
-        // 7. Execute with transaction control
+        let started = Instant::now();
         let mut conn = get_connection(&self.pool).await?;
-
         if params.explicit_transaction {
             conn.begin_transaction().await;
         }
-
-        // 8. Execute procedure
-        let response = conn
-            .run(self.query_guard.execute(conn.statement(&call_sql)))
-            .await
-            .map_err(ErrorData::from)?;
-
-        // 9. Process response - collect all return values
-        let max_sets = proc_config
-            .max_result_sets
-            .map_or(u32::MAX, NonZeroU32::get) as usize;
-        let max_rows = proc_config
-            .max_rows_per_result_set
-            .map_or(u32::MAX, NonZeroU32::get) as usize;
-
-        let mut result_sets = Vec::new();
-        let mut output_parameters = Vec::new();
-        let mut affected_rows: Option<u64> = None;
-        let mut result_set_index = 0;
-
-        let mut budget = ResponseBudget::new(self.query_guard.timeout());
-
-        for return_value in response {
-            match return_value {
-                hdbconnect_async::HdbReturnValue::ResultSet(rs) => {
-                    if result_set_index >= max_sets {
-                        if params.explicit_transaction {
-                            match conn.rollback().await {
-                                Ok(()) => conn.end_transaction().await,
-                                Err(e) => tracing::warn!(
-                                    tool = "call_procedure",
-                                    procedure = %params.procedure,
-                                    error = %e,
-                                    "Failed to rollback after result set limit exceeded (in error path)"
-                                ),
-                            }
-                        }
-                        return Err(ErrorData::from(Error::ProcedureResultSetLimitExceeded {
-                            actual: result_set_index + 1,
-                            limit: max_sets as u32,
-                        }));
-                    }
-
-                    let metadata = rs.metadata().clone();
-                    let columns: Vec<String> = metadata
-                        .iter()
-                        .map(|col| col.columnname().to_string())
-                        .collect();
-
-                    let all_rows = conn
-                        .run(self.query_guard.execute(rs.into_rows()))
-                        .await
-                        .map_err(ErrorData::from)?;
-
-                    let (rows, truncated) = conn
-                        .run(budget.convert_rows(all_rows, max_rows))
-                        .await
-                        .map_err(ErrorData::from)?;
-
-                    let row_count = rows.len();
-                    result_sets.push(ProcedureResultSet {
-                        index: result_set_index,
-                        columns,
-                        rows,
-                        row_count,
-                        truncated,
-                    });
-
-                    result_set_index += 1;
-                }
-                hdbconnect_async::HdbReturnValue::OutputParameters(op) => {
-                    // Output parameters return null values because hdbconnect's OutputParameters
-                    // API does not expose a method to extract values by index. Future enhancement
-                    // could use descriptor info + raw protocol access if needed.
-                    for (idx, opar) in op.descriptors().iter().enumerate() {
-                        let name = opar
-                            .name()
-                            .map_or_else(|| format!("OUT_{idx}"), ToString::to_string);
-                        output_parameters.push(OutputParameter {
-                            name,
-                            value: serde_json::Value::Null,
-                            data_type: opar.type_id().to_string(),
-                        });
-                    }
-                }
-                hdbconnect_async::HdbReturnValue::AffectedRows(counts) => {
-                    let total: usize = counts.iter().sum();
-                    affected_rows = Some(total as u64);
-                }
-                hdbconnect_async::HdbReturnValue::Success => {}
-            }
-        }
-
-        // 10. Commit if explicit transaction
+        // On failure the lease is dropped inside its transaction, which closes the session.
+        let result = self.run_call(&conn, schema.as_ref(), &params).await?;
         if params.explicit_transaction {
-            conn.commit().await.map_err(|e| {
-                tracing::error!(
-                    tool = "call_procedure",
-                    procedure = %params.procedure,
-                    error = %e,
-                    "Failed to commit procedure execution"
-                );
-                ErrorData::from(Error::Connection(e))
-            })?;
+            conn.commit().await.map_err(Error::from)?;
             conn.end_transaction().await;
         }
 
+        let rows = result.result_sets.iter().map(|set| set.row_count).sum();
+        record_query("call_procedure", started, rows, false);
         tracing::info!(
             tool = "call_procedure",
             procedure = %params.procedure,
-            result_sets = result_sets.len(),
-            output_params = output_parameters.len(),
-            affected_rows = ?affected_rows,
+            result_sets = result.result_sets.len(),
+            output_params = result.output_parameters.len(),
+            affected_rows = ?result.affected_rows,
             "Procedure executed"
         );
-
-        Ok(Json(ProcedureResult {
-            procedure: params.procedure,
-            status: PROCEDURE_STATUS_SUCCESS.to_string(),
-            result_sets,
-            output_parameters,
-            affected_rows,
-            message: None,
-        }))
-    }
-}
-
-/// Sanitize string for SQL literal embedding.
-/// Removes control characters and null bytes to prevent injection attacks.
-fn sanitize_string_for_sql(s: &str) -> String {
-    s.chars()
-        .filter(|c| !c.is_control() && *c != '\0')
-        .collect::<String>()
-        .replace('\'', "''")
-}
-
-/// Convert JSON value to SQL literal for parameter embedding.
-/// Strings are sanitized to remove control characters and properly escape quotes.
-fn json_value_to_sql_literal(value: &serde_json::Value) -> String {
-    match value {
-        serde_json::Value::Null => "NULL".to_string(),
-        serde_json::Value::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
-        serde_json::Value::Number(n) => n.to_string(),
-        serde_json::Value::String(s) => {
-            format!("'{}'", sanitize_string_for_sql(s))
-        }
-        serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
-            let json_str = value.to_string();
-            format!("'{}'", sanitize_string_for_sql(&json_str))
-        }
+        Ok(Json(result))
     }
 }
 
 #[tool_handler]
-#[allow(clippy::unused_async_trait_impl)]
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "the macro generates the trait methods"
+)]
 impl RmcpServerHandler for ServerHandler {
-    #[allow(clippy::field_reassign_with_default)]
-    fn get_info(&self) -> rmcp::model::ServerConfig {
-        let mut info = rmcp::model::ServerConfig::default();
-        info.instructions = Some(
-            "MCP server for SAP HANA database. Provides tools to query and explore HANA databases."
-                .to_string(),
-        );
-        info.capabilities = ServerCapabilities::builder().enable_tools().build();
-        info
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_json_to_sql_null() {
-        let value = serde_json::Value::Null;
-        assert_eq!(json_value_to_sql_literal(&value), "NULL");
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new(
+                env!("CARGO_PKG_NAME"),
+                env!("CARGO_PKG_VERSION"),
+            ))
+            .with_instructions(
+                "MCP server for SAP HANA database. Provides tools to query and explore HANA \
+                 databases.",
+            )
     }
 
-    #[test]
-    fn test_json_to_sql_bool_true() {
-        let value = serde_json::Value::Bool(true);
-        assert_eq!(json_value_to_sql_literal(&value), "TRUE");
-    }
+    /// Every tool call passes here, which makes it the place for instrumentation.
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let router = Self::tool_router();
+        // Unknown names would let a client create any number of metric series.
+        #[cfg(feature = "metrics")]
+        let tool = router
+            .get(&request.name)
+            .map_or_else(|| "unknown".to_string(), |tool| tool.name.to_string());
+        #[cfg(feature = "metrics")]
+        crate::observability::record_request(&tool);
 
-    #[test]
-    fn test_json_to_sql_bool_false() {
-        let value = serde_json::Value::Bool(false);
-        assert_eq!(json_value_to_sql_literal(&value), "FALSE");
-    }
+        let call = router.call(ToolCallContext::new(self, request, context));
+        let result = self
+            .drain
+            .run(call)
+            .await
+            .unwrap_or_else(|| Err(ErrorData::internal_error("server is shutting down", None)));
 
-    #[test]
-    fn test_json_to_sql_integer() {
-        let value = serde_json::json!(42);
-        assert_eq!(json_value_to_sql_literal(&value), "42");
-    }
-
-    #[test]
-    fn test_json_to_sql_negative_integer() {
-        let value = serde_json::json!(-123);
-        assert_eq!(json_value_to_sql_literal(&value), "-123");
-    }
-
-    #[test]
-    fn test_json_to_sql_float() {
-        let value = serde_json::json!(3.14);
-        assert_eq!(json_value_to_sql_literal(&value), "3.14");
-    }
-
-    #[test]
-    fn test_json_to_sql_simple_string() {
-        let value = serde_json::json!("hello world");
-        assert_eq!(json_value_to_sql_literal(&value), "'hello world'");
-    }
-
-    #[test]
-    fn test_json_to_sql_string_with_single_quotes() {
-        let value = serde_json::json!("it's a test");
-        assert_eq!(json_value_to_sql_literal(&value), "'it''s a test'");
-    }
-
-    #[test]
-    fn test_json_to_sql_string_with_multiple_quotes() {
-        let value = serde_json::json!("O'Brien's 'quoted' text");
-        assert_eq!(
-            json_value_to_sql_literal(&value),
-            "'O''Brien''s ''quoted'' text'"
-        );
-    }
-
-    #[test]
-    fn test_json_to_sql_empty_string() {
-        let value = serde_json::json!("");
-        assert_eq!(json_value_to_sql_literal(&value), "''");
-    }
-
-    #[test]
-    fn test_json_to_sql_string_with_control_chars() {
-        let value = serde_json::json!("line1\nline2\ttab\rcarriage");
-        assert_eq!(json_value_to_sql_literal(&value), "'line1line2tabcarriage'");
-    }
-
-    #[test]
-    fn test_json_to_sql_string_with_null_byte() {
-        let value = serde_json::Value::String("hello\0world".to_string());
-        assert_eq!(json_value_to_sql_literal(&value), "'helloworld'");
-    }
-
-    #[test]
-    fn test_json_to_sql_string_only_control_chars() {
-        let value = serde_json::Value::String("\n\r\t\0".to_string());
-        assert_eq!(json_value_to_sql_literal(&value), "''");
-    }
-
-    #[test]
-    fn test_json_to_sql_unicode_string() {
-        let value = serde_json::json!("日本語テスト");
-        assert_eq!(json_value_to_sql_literal(&value), "'日本語テスト'");
-    }
-
-    #[test]
-    fn test_json_to_sql_unicode_with_quotes() {
-        let value = serde_json::json!("It's 日本語");
-        assert_eq!(json_value_to_sql_literal(&value), "'It''s 日本語'");
-    }
-
-    #[test]
-    fn test_json_to_sql_array() {
-        let value = serde_json::json!([1, 2, 3]);
-        assert_eq!(json_value_to_sql_literal(&value), "'[1,2,3]'");
-    }
-
-    #[test]
-    fn test_json_to_sql_array_with_strings() {
-        let value = serde_json::json!(["a", "b'c"]);
-        assert_eq!(json_value_to_sql_literal(&value), "'[\"a\",\"b''c\"]'");
-    }
-
-    #[test]
-    fn test_json_to_sql_object() {
-        let value = serde_json::json!({"key": "value"});
-        assert_eq!(json_value_to_sql_literal(&value), "'{\"key\":\"value\"}'");
-    }
-
-    #[test]
-    fn test_json_to_sql_nested_object() {
-        let value = serde_json::json!({"outer": {"inner": "val'ue"}});
-        assert_eq!(
-            json_value_to_sql_literal(&value),
-            "'{\"outer\":{\"inner\":\"val''ue\"}}'"
-        );
-    }
-
-    #[test]
-    fn test_sanitize_string_normal() {
-        assert_eq!(sanitize_string_for_sql("hello"), "hello");
-    }
-
-    #[test]
-    fn test_sanitize_string_with_quotes() {
-        assert_eq!(sanitize_string_for_sql("it's"), "it''s");
-    }
-
-    #[test]
-    fn test_sanitize_string_with_newline() {
-        assert_eq!(sanitize_string_for_sql("a\nb"), "ab");
-    }
-
-    #[test]
-    fn test_sanitize_string_with_tab() {
-        assert_eq!(sanitize_string_for_sql("a\tb"), "ab");
-    }
-
-    #[test]
-    fn test_sanitize_string_with_carriage_return() {
-        assert_eq!(sanitize_string_for_sql("a\rb"), "ab");
-    }
-
-    #[test]
-    fn test_sanitize_string_with_null_byte() {
-        assert_eq!(sanitize_string_for_sql("a\0b"), "ab");
-    }
-
-    #[test]
-    fn test_sanitize_string_mixed() {
-        assert_eq!(sanitize_string_for_sql("a\n'b\0c'd"), "a''bc''d");
+        #[cfg(feature = "metrics")]
+        if let Err(error) = &result {
+            let kind = if error.code == rmcp::model::ErrorCode::INTERNAL_ERROR {
+                "server"
+            } else {
+                "request"
+            };
+            crate::observability::record_query_error(&tool, kind);
+        }
+        result
     }
 }

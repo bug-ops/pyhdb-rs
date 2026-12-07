@@ -6,7 +6,7 @@
 //! # Available Backends
 //!
 //! - [`NoopCache`] - No-op implementation (caching disabled)
-//! - [`InMemoryCache`] - Thread-safe in-memory cache with TTL support
+//! - `InMemoryCache` (feature `cache`) - Thread-safe in-memory cache with TTL support
 //!
 //! # Observability
 //!
@@ -48,6 +48,7 @@
 mod config;
 mod error;
 mod key;
+#[cfg(feature = "cache")]
 mod memory;
 mod noop;
 mod provider;
@@ -58,6 +59,8 @@ use std::sync::Arc;
 pub use config::{CacheBackend, CacheConfig, CacheTtlConfig, DEFAULT_MAX_VALUE_SIZE};
 pub use error::{CacheError, CacheResult};
 pub use key::{CacheKey, CacheNamespace};
+#[cfg(feature = "cache")]
+#[cfg_attr(docsrs, doc(cfg(feature = "cache")))]
 pub use memory::InMemoryCache;
 pub use noop::NoopCache;
 pub use provider::{CacheEntryMeta, CacheProvider, CacheStats};
@@ -72,6 +75,12 @@ pub fn create_cache(config: &CacheConfig) -> Arc<dyn CacheProvider> {
 
     match config.backend {
         CacheBackend::Noop => Arc::new(NoopCache::new()),
+        #[cfg(not(feature = "cache"))]
+        CacheBackend::Memory => {
+            tracing::warn!("built without the `cache` feature, caching is disabled");
+            Arc::new(NoopCache::new())
+        }
+        #[cfg(feature = "cache")]
         CacheBackend::Memory => {
             let mut cache = InMemoryCache::new()
                 .with_default_ttl(config.ttl.default)
@@ -110,6 +119,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "cache")]
     fn test_create_cache_memory() {
         let config = CacheConfig {
             enabled: true,
@@ -120,6 +130,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "cache")]
     async fn test_create_cache_memory_functional() {
         let config = CacheConfig {
             enabled: true,
@@ -137,6 +148,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "cache")]
     async fn test_create_cache_memory_with_custom_max_value_size() {
         let config = CacheConfig {
             enabled: true,

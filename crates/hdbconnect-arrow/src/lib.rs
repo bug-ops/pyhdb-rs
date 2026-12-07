@@ -18,7 +18,7 @@
 //! // Configure batch processing
 //! let config = BatchConfig::default();
 //! let schema = /* Arrow schema */;
-//! let mut processor = HanaBatchProcessor::new(schema, config);
+//! let mut processor = HanaBatchProcessor::new(schema, config)?;
 //!
 //! // Process rows
 //! for row in result_set {
@@ -32,9 +32,6 @@
 //!     // Handle final batch
 //! }
 //! ```
-#![warn(missing_docs)]
-#![warn(clippy::all)]
-#![warn(clippy::pedantic)]
 
 // Profiling support: dhat heap allocator (enabled via `--features profiling`)
 #[cfg(feature = "profiling")]
@@ -65,7 +62,4 @@ pub use traits::sealed::FromHanaValue;
 pub use traits::streaming::{BatchConfig, BatchProcessor, LendingBatchIterator};
 pub use types::arrow::{FieldMetadataExt, hana_field_to_arrow, hana_type_to_arrow};
 pub use types::conversion::TypeCategory;
-pub use types::hana::{
-    Binary, Decimal, DecimalPrecision, DecimalScale, HanaTypeCategory, Lob, Numeric, Spatial,
-    StringType, Temporal, TypedColumn,
-};
+pub use types::hana::{DecimalPrecision, DecimalScale};

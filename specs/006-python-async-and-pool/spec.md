@@ -18,7 +18,7 @@ related:
 > [!info] Metadata
 > **Baseline**: version 0.5.0, commit bc9eea8
 > **Evidence**: code reading unless an issue states otherwise.
-> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA.
+> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA. The backlog sweep delta (`changes/archive/2026-12-07-p0-p3-backlog-sweep.md`) is applied with the same level of evidence.
 
 ## 1. Overview
 
@@ -28,7 +28,7 @@ related:
 
 ### Out of Scope
 
-Parameter binding is specified in [[001-async-cursor-parameter-binding/spec|001]]. Row fetch methods on `AsyncCursor` raise `NotSupportedError`. Without parameters, `AsyncCursor.execute` and `callproc` accept queries, DML and DDL, update `description` and `rowcount` together, and reset them on failure.
+Row fetch methods and iteration on `AsyncCursor` raise `NotSupportedError`. Parameter binding follows [[001-async-cursor-parameter-binding/spec|001]]; `execute`, `executemany` and `callproc` update `description` and `rowcount` together and reset them on failure.
 
 ## 2. User Stories
 
@@ -66,19 +66,19 @@ WHEN `execute_arrow` is awaited on a direct or pooled connection THE SYSTEM SHAL
 
 ### FR-004
 
-WHEN a pool is built (`ConnectionPoolBuilder`: url, max_size default 10, min_idle, connection_timeout default 30 s, TLS, config, network group) THE SYSTEM SHALL honor every setting or reject it, including `min_idle` greater than `max_size`.
+WHEN a pool is built (`ConnectionPoolBuilder`: url, max_size default 10, connection_timeout default 30 s, TLS, config, network group) THE SYSTEM SHALL honor every setting or reject it.
 
 **Priority**: must
 
 ### FR-005
 
-WHEN a pooled connection is reused THE SYSTEM SHALL verify it is alive and free of the previous borrower's open transaction and session settings.
+WHEN a pooled connection is reused THE SYSTEM SHALL verify it is alive and free of the previous borrower's open transaction and session settings. Recycling rolls back, restores the builder's autocommit and the schema captured at creation, and validates the connection.
 
 **Priority**: must
 
 ### FR-006
 
-WHEN an `acquire()` block exits THE SYSTEM SHALL return the connection, and later use of that handle or its cursors SHALL raise `OperationalError`.
+WHEN an `acquire()` block exits THE SYSTEM SHALL return the connection, and later use of that handle, its cursors or its readers SHALL raise `OperationalError`.
 
 **Priority**: must
 
@@ -117,22 +117,17 @@ THE SYSTEM SHALL report `size`, `available` and `max_size`, and expose public na
 | Scenario | Expected Behavior |
 |----------|-------------------|
 | Database restart | Dead connections discarded, new ones created |
-| Release during active reader | [NEEDS CLARIFICATION: reject, drain or discard] |
+| Release during active reader | The reader fails with "connection returned to pool"; consume it inside the `acquire()` block |
 | `execute_arrow` on DML or DDL | Empty reader with no columns |
 | `ASYNC_AVAILABLE` false build | `aio` names are unusable with a clear error |
+| Submission after the interpreter exit wait | `OperationalError`; no result enters Python afterwards |
 
 ## 7. Current Gaps
 
 | Gap | Requirement | Evidence | Reference |
 |-----|-------------|----------|-----------|
-| No parameter binding | spec 001 | code reading | #267 |
-| `min_idle` has no effect | FR-004 | code reading | #308 |
-| Recycle runs a validation query only; session state is not reset | FR-005 | code reading | #320 |
-| Stubs and module names disagree with the extension | FR-009 | observed | #297, #306 |
-| `create_pool` import documented but missing | FR-009 | observed | #296 |
-| `aio` module docstring says async Arrow loads all rows, the code streams through a bounded channel | documentation | code reading | #321 |
-| Password in builder `repr` | NFR-SEC-001 | code reading | #252 |
-| `ArrowConfig` cannot limit LOB size | [[004-arrow-conversion/spec\|004]] FR-006 | code reading | #329 |
+| Connection creation and recycling are not bounded by a timeout | FR-004, [[nfr]] NFR-REL-003 | code reading | #343 |
+| Settings changed on a pooled connection leak to the next borrower | FR-005 | code reading | #345 |
 
 ## 8. Success Criteria
 
@@ -153,7 +148,6 @@ THE SYSTEM SHALL report `size`, `available` and `max_size`, and expose public na
 
 ## 10. Open Questions
 
-- [NEEDS CLARIFICATION: is `min_idle` to be implemented or removed]
 - [NEEDS CLARIFICATION: maximum connection lifetime and idle timeout requirements]
 - [NEEDS CLARIFICATION: should `AsyncCursor` gain row fetch methods]
 

@@ -24,7 +24,7 @@
 //!
 //! # Or get as Polars DataFrame via Arrow
 //! reader = conn.execute_arrow("SELECT * FROM USERS")
-//! df = pl.from_arrow(reader)
+//! df = pl.DataFrame(reader)
 //!
 //! conn.close()
 //! ```
@@ -33,14 +33,22 @@ use pyo3::prelude::*;
 use rustls::crypto::aws_lc_rs;
 
 pub mod config;
+mod connect_spec;
 pub mod connection;
+/// Statistics the driver collects per connection.
 pub mod connection_statistics;
 pub mod cursor;
 pub mod cursor_holdability;
 pub mod error;
-mod private;
+/// Entry point of the URL fuzz target; not part of the public API.
+#[doc(hidden)]
+pub fn fuzz_connection_url(url: &str) {
+    // Stops before `build`, which would read the files the URL names.
+    let _builder = connect_spec::ConnectSpecBuilder::from_url(url);
+}
 pub mod reader;
 pub mod runtime;
+mod session;
 mod statement;
 pub mod tls;
 pub mod types;
@@ -100,10 +108,14 @@ const PARAMSTYLE: &str = "qmark";
 /// ```
 #[pyfunction]
 #[pyo3(signature = (url, *, config=None))]
-fn connect(url: &str, config: Option<&PyConnectionConfig>) -> PyResult<PyConnection> {
+fn connect(
+    py: Python<'_>,
+    url: &str,
+    config: Option<&PyConnectionConfig>,
+) -> PyResult<PyConnection> {
     config.map_or_else(
-        || PyConnection::new(url),
-        |cfg| PyConnection::with_config(url, cfg),
+        || PyConnection::new(py, url),
+        |cfg| PyConnection::with_config(py, url, cfg),
     )
 }
 

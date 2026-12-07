@@ -390,7 +390,11 @@ impl HanaCompatibleBuilder for TimestampNanosecondBuilderWrapper {
 /// Calculate days since Unix epoch (1970-01-01) from year, month, day.
 ///
 /// Uses a simplified algorithm that handles leap years correctly.
-#[allow(clippy::cast_possible_wrap, clippy::cast_sign_loss)]
+#[expect(
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    reason = "calendar arithmetic on HANA dates, years 1 to 9999, stays far inside both ranges"
+)]
 const fn days_from_ymd(year: i32, month: u32, day: u32) -> i32 {
     // Algorithm from https://howardhinnant.github.io/date_algorithms.html
     let y = if month <= 2 { year - 1 } else { year };

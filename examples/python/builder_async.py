@@ -80,7 +80,7 @@ async def async_with_arrow():
                ORDER BY TABLE_COUNT DESC
                LIMIT 10"""
         )
-        df = pl.from_arrow(reader)
+        df = pl.DataFrame(reader)
         print(df)
     finally:
         await conn.close()

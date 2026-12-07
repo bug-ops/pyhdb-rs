@@ -16,15 +16,15 @@ related:
 
 ## Progress
 
-- [ ] T001: list_schemas
-- [ ] T002: views in listing and describe
+- [x] T001: list_schemas
+- [x] T002: views in listing and describe
 - [ ] T003: cache, descriptions, docs
 
 ### T001: list_schemas
 
 **Spec reference**: FR-001, FR-006, FR-007
 **Acceptance criteria**:
-- [ ] Honors schema filter and row limit
+- [x] Honors schema filter and row limit
 **Dependencies**: none
 **Complexity**: low
 
@@ -32,9 +32,9 @@ related:
 
 **Spec reference**: FR-002 to FR-007
 **Acceptance criteria**:
-- [ ] Views listed with a distinct type and describable by the listed name
-- [ ] Missing relation yields not-found (#292)
-- [ ] Honors schema filter and row limit
+- [x] Views listed with a distinct type and describable by the listed name
+- [x] Missing relation yields not-found (#292)
+- [x] Honors schema filter and row limit
 **Dependencies**: T001
 **Complexity**: medium
 
@@ -42,7 +42,8 @@ related:
 
 **Spec reference**: FR-008, FR-009, NFR-MNT-001
 **Acceptance criteria**:
-- [ ] Metadata cached per filter; tool descriptions and CHANGELOG updated
+- [ ] Metadata cached per filter (done for relations and columns; the schema list is not cached)
+- [x] Tool descriptions and CHANGELOG updated
 **Dependencies**: T002
 **Complexity**: low
 

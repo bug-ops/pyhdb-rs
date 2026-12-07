@@ -1,3 +1,5 @@
+allow-expect-in-tests = true
+allow-unwrap-in-tests = true
 disallowed-methods = [
     { path = "pyo3_async_runtimes::tokio::future_into_py", reason = "interpreter exit does not wait for its deliveries (#336); use crate::async_support::future_into_py" },
 ]

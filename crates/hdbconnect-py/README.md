@@ -75,6 +75,8 @@ DB-API 2.0 exception hierarchy:
   - `InterfaceError` — Driver interface errors
 - `Warning` — Non-fatal warnings
 
+For usage of the Python API (parameters, URL options, TLS, pooling), see the [Python package README](../../python/README.md).
+
 ## Feature Flags
 
 | Feature | Description | Default |

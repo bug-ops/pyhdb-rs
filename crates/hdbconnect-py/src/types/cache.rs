@@ -131,25 +131,37 @@ thread_local! {
 ///
 /// First call imports the module and caches the reference.
 /// Subsequent calls return the cached reference with minimal overhead.
-#[allow(clippy::elidable_lifetime_names)]
+#[expect(
+    clippy::elidable_lifetime_names,
+    reason = "the lifetime ties the result to py"
+)]
 pub fn get_datetime_cls<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyType>> {
     DATETIME_CACHE.with(|cache| cache.datetime(py))
 }
 
 /// Get cached datetime.date class.
-#[allow(clippy::elidable_lifetime_names)]
+#[expect(
+    clippy::elidable_lifetime_names,
+    reason = "the lifetime ties the result to py"
+)]
 pub fn get_date_cls<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyType>> {
     DATETIME_CACHE.with(|cache| cache.date(py))
 }
 
 /// Get cached datetime.time class.
-#[allow(clippy::elidable_lifetime_names)]
+#[expect(
+    clippy::elidable_lifetime_names,
+    reason = "the lifetime ties the result to py"
+)]
 pub fn get_time_cls<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyType>> {
     DATETIME_CACHE.with(|cache| cache.time(py))
 }
 
 /// Get cached decimal.Decimal class.
-#[allow(clippy::elidable_lifetime_names)]
+#[expect(
+    clippy::elidable_lifetime_names,
+    reason = "the lifetime ties the result to py"
+)]
 pub fn get_decimal_cls<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyType>> {
     DECIMAL_CACHE.with(|cache| cache.decimal(py))
 }
@@ -162,41 +174,41 @@ mod tests {
 
     #[test]
     fn test_datetime_cache() {
-        Python::try_attach(|py| {
+        Python::initialize();
+        Python::attach(|py| {
             let cls1 = get_datetime_cls(py).unwrap();
             let cls2 = get_datetime_cls(py).unwrap();
             assert!(cls1.is(&cls2));
-        })
-        .unwrap();
+        });
     }
 
     #[test]
     fn test_date_cache() {
-        Python::try_attach(|py| {
+        Python::initialize();
+        Python::attach(|py| {
             let cls1 = get_date_cls(py).unwrap();
             let cls2 = get_date_cls(py).unwrap();
             assert!(cls1.is(&cls2));
-        })
-        .unwrap();
+        });
     }
 
     #[test]
     fn test_time_cache() {
-        Python::try_attach(|py| {
+        Python::initialize();
+        Python::attach(|py| {
             let cls1 = get_time_cls(py).unwrap();
             let cls2 = get_time_cls(py).unwrap();
             assert!(cls1.is(&cls2));
-        })
-        .unwrap();
+        });
     }
 
     #[test]
     fn test_decimal_cache() {
-        Python::try_attach(|py| {
+        Python::initialize();
+        Python::attach(|py| {
             let cls1 = get_decimal_cls(py).unwrap();
             let cls2 = get_decimal_cls(py).unwrap();
             assert!(cls1.is(&cls2));
-        })
-        .unwrap();
+        });
     }
 }

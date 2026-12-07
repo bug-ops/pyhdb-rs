@@ -8,6 +8,7 @@ use super::claims::JwtClaims;
 use super::config::JwtConfig;
 use super::error::{AuthError, Result};
 use super::jwks::JwksCache;
+use crate::Cause;
 
 /// JWT validator
 pub struct JwtValidator {
@@ -31,14 +32,18 @@ impl JwtValidator {
     ///
     /// # Errors
     ///
-    /// Returns [`AuthError::Config`] if the configured HS secret is rejected, e.g. when empty.
+    /// Returns [`AuthError::InvalidSetting`] if the configured HS secret is rejected, e.g. when
+    /// empty.
     pub fn new(config: JwtConfig, jwks_cache: Option<Arc<JwksCache>>) -> Result<Self> {
         let hs_key = config
             .hs_secret
             .as_ref()
             .map(|s| DecodingKey::from_secret(s.as_bytes()))
             .transpose()
-            .map_err(|e| AuthError::Config(format!("invalid HS secret: {e}")))?;
+            .map_err(|e| AuthError::InvalidSetting {
+                setting: "HS secret",
+                cause: Cause::new(e),
+            })?;
         Ok(Self {
             config,
             jwks_cache,
@@ -46,6 +51,7 @@ impl JwtValidator {
         })
     }
 
+    /// Verify signature, issuer, audience and lifetime of `token` and return its claims.
     pub async fn validate(&self, token: &str) -> Result<JwtClaims> {
         let header = decode_header(token).map_err(|_| AuthError::InvalidToken)?;
 
@@ -87,13 +93,14 @@ impl JwtValidator {
             return self
                 .hs_key
                 .clone()
-                .ok_or_else(|| AuthError::Config("HS secret not configured".into()));
+                .ok_or(AuthError::MissingSetting("HS secret"));
         }
 
         // For RS*/ES* algorithms, use JWKS
-        let jwks_cache = self.jwks_cache.as_ref().ok_or_else(|| {
-            AuthError::Config("JWKS not configured for asymmetric algorithm".into())
-        })?;
+        let jwks_cache = self
+            .jwks_cache
+            .as_ref()
+            .ok_or(AuthError::MissingSetting("JWKS for asymmetric algorithms"))?;
 
         jwks_cache.get_key(kid, alg).await
     }
@@ -133,10 +140,8 @@ mod tests {
     }
 
     fn current_time() -> i64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64
+        let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        i64::try_from(elapsed.as_secs()).unwrap()
     }
 
     #[tokio::test]
@@ -320,6 +325,9 @@ mod tests {
             ..Default::default()
         };
 
-        assert_matches!(JwtValidator::new(config, None), Err(AuthError::Config(_)));
+        assert_matches!(
+            JwtValidator::new(config, None),
+            Err(AuthError::InvalidSetting { .. })
+        );
     }
 }

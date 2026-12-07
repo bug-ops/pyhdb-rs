@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;
-use arrow_schema::{DataType, Schema, SchemaRef, TimeUnit};
+use arrow_schema::SchemaRef;
 
 use crate::Result;
 use crate::builders::dispatch::{BuilderEnum, BuilderKind};
@@ -30,29 +30,26 @@ fn append_value_to_builder<B: HanaCompatibleBuilder>(
     }
 }
 
-/// Macro to generate specialized homogeneous processing loops for inline variants.
-///
-/// Eliminates per-value enum dispatch by extracting concrete builder type per column.
-macro_rules! specialize_homogeneous_loop {
-    ($self:expr, $row:expr, $variant:ident) => {{
-        for (i, builder) in $self.builders.iter_mut().enumerate() {
-            let BuilderEnum::$variant(concrete_builder) = builder else {
-                unreachable!("SchemaProfile guarantees homogeneous type")
-            };
-            append_value_to_builder(concrete_builder, &$row.get(i))?;
+/// Append one value through enum dispatch.
+#[inline]
+fn append_value(builder: &mut BuilderEnum, value: &hdbconnect_async::HdbValue) -> Result<()> {
+    match value {
+        hdbconnect_async::HdbValue::NULL => {
+            builder.append_null();
+            Ok(())
         }
-        Ok(())
-    }};
+        v => builder.append_hana_value(v),
+    }
 }
 
-/// Macro for boxed variants that require explicit deref.
-macro_rules! specialize_homogeneous_loop_boxed {
-    ($self:expr, $row:expr, $variant:ident) => {{
+/// Column loop with the concrete builder type of a homogeneous schema hoisted out.
+macro_rules! specialize_homogeneous_loop {
+    ($self:expr, $row:expr, $variant:ident, $b:ident => $concrete:expr) => {{
         for (i, builder) in $self.builders.iter_mut().enumerate() {
-            let BuilderEnum::$variant(boxed) = builder else {
-                unreachable!("SchemaProfile guarantees homogeneous type")
-            };
-            append_value_to_builder(boxed.as_mut(), &$row.get(i))?;
+            match builder {
+                BuilderEnum::$variant($b) => append_value_to_builder($concrete, $row.get(i))?,
+                other => append_value(other, $row.get(i))?,
+            }
         }
         Ok(())
     }};
@@ -76,75 +73,34 @@ pub enum SchemaProfile {
 }
 
 impl SchemaProfile {
-    /// Analyze schema and return its profile.
+    /// Profile of the builders that will process the rows.
+    ///
+    /// Deriving it from the created builders, not from the schema, keeps the
+    /// specialized loops consistent with them.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hdbconnect_arrow::builders::BuilderKind;
+    /// use hdbconnect_arrow::conversion::SchemaProfile;
+    ///
+    /// let profile = SchemaProfile::from_kinds([BuilderKind::Int64, BuilderKind::Int64]);
+    /// assert!(profile.is_homogeneous());
+    /// ```
     #[must_use]
-    pub fn analyze(schema: &Schema) -> Self {
-        let fields = schema.fields();
-        if fields.is_empty() {
+    pub fn from_kinds(kinds: impl IntoIterator<Item = BuilderKind>) -> Self {
+        let mut kinds = kinds.into_iter();
+        let Some(kind) = kinds.next() else {
             return Self::Mixed;
-        }
-
-        let first_type = fields[0].data_type();
-        let all_same = fields
-            .iter()
-            .skip(1)
-            .all(|f| Self::types_equivalent(first_type, f.data_type()));
-
-        // Verify discriminant comparison works correctly for homogeneous schemas
-        debug_assert!(
-            !all_same
-                || fields.iter().all(|f| {
-                    let kind1 = Self::data_type_to_kind(first_type);
-                    let kind2 = Self::data_type_to_kind(f.data_type());
-                    kind1 == kind2
-                }),
-            "Discriminant-equivalent types must map to same BuilderKind"
-        );
-
-        if all_same {
-            Self::Homogeneous {
-                column_count: fields.len(),
-                kind: Self::data_type_to_kind(first_type),
+        };
+        let mut column_count = 1;
+        for other in kinds {
+            if other != kind {
+                return Self::Mixed;
             }
-        } else {
-            Self::Mixed
+            column_count += 1;
         }
-    }
-
-    /// Check if two `DataTypes` are equivalent for homogeneous schema detection.
-    ///
-    /// Uses discriminant comparison, which treats types as equivalent if they
-    /// have the same variant, ignoring associated data. For example:
-    /// - `Decimal128(18, 2)` is equivalent to `Decimal128(10, 4)`
-    /// - `Timestamp(Nanosecond, None)` is equivalent to `Timestamp(Nanosecond, Some(tz))`
-    ///
-    /// This design choice enables homogeneous optimization for schemas where
-    /// all columns use the same Arrow type variant, even if parameters differ.
-    fn types_equivalent(a: &DataType, b: &DataType) -> bool {
-        std::mem::discriminant(a) == std::mem::discriminant(b)
-    }
-
-    #[allow(clippy::match_same_arms, clippy::missing_const_for_fn)]
-    fn data_type_to_kind(dt: &DataType) -> BuilderKind {
-        match dt {
-            DataType::UInt8 => BuilderKind::UInt8,
-            DataType::Int16 => BuilderKind::Int16,
-            DataType::Int32 => BuilderKind::Int32,
-            DataType::Int64 => BuilderKind::Int64,
-            DataType::Float32 => BuilderKind::Float32,
-            DataType::Float64 => BuilderKind::Float64,
-            DataType::Decimal128(_, _) => BuilderKind::Decimal128,
-            DataType::Boolean => BuilderKind::Boolean,
-            DataType::Utf8 => BuilderKind::Utf8,
-            DataType::LargeUtf8 => BuilderKind::LargeUtf8,
-            DataType::Binary => BuilderKind::Binary,
-            DataType::LargeBinary => BuilderKind::LargeBinary,
-            DataType::FixedSizeBinary(_) => BuilderKind::FixedSizeBinary,
-            DataType::Date32 => BuilderKind::Date32,
-            DataType::Time64(TimeUnit::Nanosecond) => BuilderKind::Time64Nanosecond,
-            DataType::Timestamp(TimeUnit::Nanosecond, None) => BuilderKind::TimestampNanosecond,
-            _ => BuilderKind::Utf8,
-        }
+        Self::Homogeneous { column_count, kind }
     }
 
     /// Returns true if the schema is homogeneous.
@@ -167,7 +123,7 @@ impl SchemaProfile {
 ///
 /// let schema = /* Arrow schema */;
 /// let config = BatchConfig::with_batch_size(10000);
-/// let mut processor = HanaBatchProcessor::new(Arc::new(schema), config);
+/// let mut processor = HanaBatchProcessor::new(Arc::new(schema), config)?;
 ///
 /// for row in result_set {
 ///     if let Some(batch) = processor.process_row(row)? {
@@ -207,24 +163,47 @@ impl HanaBatchProcessor {
     ///
     /// * `schema` - Arrow schema for the batches
     /// * `config` - Batch processing configuration
-    #[must_use]
-    pub fn new(schema: SchemaRef, config: BatchConfig) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a field has an Arrow type without a builder or an
+    /// invalid decimal precision or scale.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use arrow_schema::{DataType, Field, Schema};
+    /// use hdbconnect_arrow::{BatchConfig, HanaBatchProcessor};
+    ///
+    /// # fn main() -> hdbconnect_arrow::Result<()> {
+    /// let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+    /// let processor = HanaBatchProcessor::new(schema, BatchConfig::default())?;
+    /// assert_eq!(processor.buffered_rows(), 0);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn new(schema: SchemaRef, config: BatchConfig) -> Result<Self> {
         let factory = BuilderFactory::from_config(&config);
-        let builders = factory.create_builders_enum_for_schema_with_metadata(&schema);
-        let profile = SchemaProfile::analyze(&schema);
+        let builders = factory.create_builders_enum_for_schema_with_metadata(&schema)?;
+        let profile = SchemaProfile::from_kinds(builders.iter().map(BuilderEnum::kind));
 
-        Self {
+        Ok(Self {
             schema,
             config,
             builders,
             profile,
             row_count: 0,
-        }
+        })
     }
 
     /// Create with default configuration.
-    #[must_use]
-    pub fn with_defaults(schema: SchemaRef) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// Same as [`new`](Self::new).
+    pub fn with_defaults(schema: SchemaRef) -> Result<Self> {
         Self::new(schema, BatchConfig::default())
     }
 
@@ -337,19 +316,19 @@ impl HanaBatchProcessor {
     fn process_row_homogeneous<R: RowLike>(&mut self, row: &R, kind: BuilderKind) -> Result<()> {
         match kind {
             BuilderKind::Int64 => {
-                specialize_homogeneous_loop!(self, row, Int64)
+                specialize_homogeneous_loop!(self, row, Int64, b => b)
             }
             BuilderKind::Decimal128 => {
-                specialize_homogeneous_loop_boxed!(self, row, Decimal128)
+                specialize_homogeneous_loop!(self, row, Decimal128, b => b.as_mut())
             }
             BuilderKind::Utf8 => {
-                specialize_homogeneous_loop_boxed!(self, row, Utf8)
+                specialize_homogeneous_loop!(self, row, Utf8, b => b.as_mut())
             }
             BuilderKind::Int32 => {
-                specialize_homogeneous_loop!(self, row, Int32)
+                specialize_homogeneous_loop!(self, row, Int32, b => b)
             }
             BuilderKind::Float64 => {
-                specialize_homogeneous_loop!(self, row, Float64)
+                specialize_homogeneous_loop!(self, row, Float64, b => b)
             }
             _ => self.process_row_mixed(row),
         }
@@ -358,11 +337,7 @@ impl HanaBatchProcessor {
     /// Process row for mixed schemas with enum dispatch per column.
     fn process_row_mixed<R: RowLike>(&mut self, row: &R) -> Result<()> {
         for (i, builder) in self.builders.iter_mut().enumerate() {
-            let value = row.get(i);
-            match value {
-                hdbconnect_async::HdbValue::NULL => builder.append_null(),
-                v => builder.append_hana_value(v)?,
-            }
+            append_value(builder, row.get(i))?;
         }
         Ok(())
     }
@@ -423,9 +398,16 @@ impl HanaBatchProcessor {
 mod tests {
     use std::assert_matches;
 
-    use arrow_schema::{DataType, Field, Schema};
+    use arrow_schema::{DataType, Field, Schema, TimeUnit};
 
     use super::*;
+
+    fn profile_of(schema: &Schema) -> SchemaProfile {
+        let builders = BuilderFactory::new(1)
+            .create_builders_enum_for_schema(schema)
+            .unwrap();
+        SchemaProfile::from_kinds(builders.iter().map(BuilderEnum::kind))
+    }
 
     // ═══════════════════════════════════════════════════════════════════════════
     // SchemaProfile Tests
@@ -439,7 +421,7 @@ mod tests {
             Field::new("col3", DataType::Int64, false),
         ]);
 
-        let profile = SchemaProfile::analyze(&schema);
+        let profile = profile_of(&schema);
         assert!(profile.is_homogeneous());
         match profile {
             SchemaProfile::Homogeneous { column_count, kind } => {
@@ -457,7 +439,7 @@ mod tests {
             Field::new("col2", DataType::Utf8, true),
         ]);
 
-        let profile = SchemaProfile::analyze(&schema);
+        let profile = profile_of(&schema);
         assert!(profile.is_homogeneous());
         match profile {
             SchemaProfile::Homogeneous { column_count, kind } => {
@@ -476,7 +458,7 @@ mod tests {
             Field::new("active", DataType::Boolean, false),
         ]);
 
-        let profile = SchemaProfile::analyze(&schema);
+        let profile = profile_of(&schema);
         assert!(!profile.is_homogeneous());
         assert_matches!(profile, SchemaProfile::Mixed);
     }
@@ -485,7 +467,7 @@ mod tests {
     fn test_schema_profile_single_column() {
         let schema = Schema::new(vec![Field::new("id", DataType::Int32, false)]);
 
-        let profile = SchemaProfile::analyze(&schema);
+        let profile = profile_of(&schema);
         assert!(profile.is_homogeneous());
         match profile {
             SchemaProfile::Homogeneous { column_count, kind } => {
@@ -501,7 +483,7 @@ mod tests {
         let fields: Vec<Field> = vec![];
         let schema = Schema::new(fields);
 
-        let profile = SchemaProfile::analyze(&schema);
+        let profile = profile_of(&schema);
         assert!(!profile.is_homogeneous());
         assert_matches!(profile, SchemaProfile::Mixed);
     }
@@ -513,7 +495,7 @@ mod tests {
             Field::new("price2", DataType::Decimal128(18, 2), false),
         ]);
 
-        let profile = SchemaProfile::analyze(&schema);
+        let profile = profile_of(&schema);
         assert!(profile.is_homogeneous());
     }
 
@@ -524,7 +506,7 @@ mod tests {
             Field::new("price2", DataType::Decimal128(10, 4), false),
         ]);
 
-        let profile = SchemaProfile::analyze(&schema);
+        let profile = profile_of(&schema);
         assert!(profile.is_homogeneous());
     }
 
@@ -537,14 +519,14 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
         let config = BatchConfig::with_batch_size(100);
 
-        let processor = HanaBatchProcessor::new(schema, config);
+        let processor = HanaBatchProcessor::new(schema, config).unwrap();
         assert_eq!(processor.buffered_rows(), 0);
     }
 
     #[test]
     fn test_processor_with_defaults() {
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
-        let processor = HanaBatchProcessor::with_defaults(schema);
+        let processor = HanaBatchProcessor::with_defaults(schema).unwrap();
         assert_eq!(processor.buffered_rows(), 0);
     }
 
@@ -554,7 +536,7 @@ mod tests {
             Field::new("id", DataType::Int32, false),
             Field::new("name", DataType::Utf8, true),
         ]));
-        let processor = HanaBatchProcessor::with_defaults(Arc::clone(&schema));
+        let processor = HanaBatchProcessor::with_defaults(Arc::clone(&schema)).unwrap();
 
         let returned_schema = processor.schema();
         assert_eq!(returned_schema.fields().len(), 2);
@@ -565,7 +547,7 @@ mod tests {
     #[test]
     fn test_processor_initial_buffered_rows() {
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
-        let processor = HanaBatchProcessor::with_defaults(schema);
+        let processor = HanaBatchProcessor::with_defaults(schema).unwrap();
         assert_eq!(processor.buffered_rows(), 0);
     }
 
@@ -575,7 +557,7 @@ mod tests {
             Field::new("col1", DataType::Int64, false),
             Field::new("col2", DataType::Int64, false),
         ]));
-        let processor = HanaBatchProcessor::with_defaults(schema);
+        let processor = HanaBatchProcessor::with_defaults(schema).unwrap();
         assert!(processor.profile().is_homogeneous());
     }
 
@@ -585,7 +567,7 @@ mod tests {
             Field::new("id", DataType::Int64, false),
             Field::new("name", DataType::Utf8, true),
         ]));
-        let processor = HanaBatchProcessor::with_defaults(schema);
+        let processor = HanaBatchProcessor::with_defaults(schema).unwrap();
         assert!(!processor.profile().is_homogeneous());
     }
 
@@ -597,15 +579,15 @@ mod tests {
     fn test_processor_with_small_batch_size() {
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
         let config = BatchConfig::with_batch_size(10);
-        let processor = HanaBatchProcessor::new(schema, config);
+        let processor = HanaBatchProcessor::new(schema, config).unwrap();
         assert_eq!(processor.buffered_rows(), 0);
     }
 
     #[test]
     fn test_processor_with_large_batch_size() {
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
-        let config = BatchConfig::with_batch_size(100000);
-        let processor = HanaBatchProcessor::new(schema, config);
+        let config = BatchConfig::with_batch_size(100_000);
+        let processor = HanaBatchProcessor::new(schema, config).unwrap();
         assert_eq!(processor.buffered_rows(), 0);
     }
 
@@ -615,7 +597,7 @@ mod tests {
         let config = BatchConfig::with_batch_size(500)
             .string_capacity(10000)
             .binary_capacity(5000);
-        let processor = HanaBatchProcessor::new(schema, config);
+        let processor = HanaBatchProcessor::new(schema, config).unwrap();
         assert_eq!(processor.buffered_rows(), 0);
     }
 
@@ -627,14 +609,14 @@ mod tests {
     fn test_processor_with_empty_schema() {
         let fields: Vec<Field> = vec![];
         let schema = Arc::new(Schema::new(fields));
-        let processor = HanaBatchProcessor::with_defaults(schema);
+        let processor = HanaBatchProcessor::with_defaults(schema).unwrap();
         assert_eq!(processor.buffered_rows(), 0);
     }
 
     #[test]
     fn test_processor_with_single_column_schema() {
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
-        let processor = HanaBatchProcessor::with_defaults(schema);
+        let processor = HanaBatchProcessor::with_defaults(schema).unwrap();
         assert_eq!(processor.buffered_rows(), 0);
     }
 
@@ -646,7 +628,7 @@ mod tests {
             Field::new("price", DataType::Decimal128(18, 2), false),
             Field::new("is_active", DataType::Boolean, false),
         ]));
-        let processor = HanaBatchProcessor::with_defaults(schema);
+        let processor = HanaBatchProcessor::with_defaults(schema).unwrap();
         assert_eq!(processor.buffered_rows(), 0);
     }
 
@@ -660,7 +642,7 @@ mod tests {
             Field::new("real", DataType::Float32, false),
             Field::new("double", DataType::Float64, false),
         ]));
-        let processor = HanaBatchProcessor::with_defaults(schema);
+        let processor = HanaBatchProcessor::with_defaults(schema).unwrap();
         assert_eq!(processor.buffered_rows(), 0);
     }
 
@@ -670,7 +652,7 @@ mod tests {
             Field::new("small_str", DataType::Utf8, true),
             Field::new("large_str", DataType::LargeUtf8, true),
         ]));
-        let processor = HanaBatchProcessor::with_defaults(schema);
+        let processor = HanaBatchProcessor::with_defaults(schema).unwrap();
         assert_eq!(processor.buffered_rows(), 0);
     }
 
@@ -681,7 +663,7 @@ mod tests {
             Field::new("large_bin", DataType::LargeBinary, true),
             Field::new("fixed_bin", DataType::FixedSizeBinary(16), true),
         ]));
-        let processor = HanaBatchProcessor::with_defaults(schema);
+        let processor = HanaBatchProcessor::with_defaults(schema).unwrap();
         assert_eq!(processor.buffered_rows(), 0);
     }
 
@@ -692,7 +674,7 @@ mod tests {
     #[test]
     fn test_processor_flush_empty() {
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
-        let mut processor = HanaBatchProcessor::with_defaults(schema);
+        let mut processor = HanaBatchProcessor::with_defaults(schema).unwrap();
 
         let result = processor.flush();
         assert!(result.is_ok());
@@ -702,7 +684,7 @@ mod tests {
     #[test]
     fn test_processor_flush_multiple_times_when_empty() {
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
-        let mut processor = HanaBatchProcessor::with_defaults(schema);
+        let mut processor = HanaBatchProcessor::with_defaults(schema).unwrap();
 
         assert!(processor.flush().unwrap().is_none());
         assert!(processor.flush().unwrap().is_none());
@@ -716,9 +698,9 @@ mod tests {
     #[test]
     fn test_processor_debug() {
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
-        let processor = HanaBatchProcessor::with_defaults(schema);
+        let processor = HanaBatchProcessor::with_defaults(schema).unwrap();
 
-        let debug_str = format!("{:?}", processor);
+        let debug_str = format!("{processor:?}");
         assert!(debug_str.contains("HanaBatchProcessor"));
         assert!(debug_str.contains("row_count"));
         assert!(debug_str.contains("builders"));
@@ -735,7 +717,7 @@ mod tests {
             Field::new("id", DataType::Int32, false),
             Field::new("value", DataType::Float64, true),
         ]));
-        let processor = HanaBatchProcessor::with_defaults(Arc::clone(&original_schema));
+        let processor = HanaBatchProcessor::with_defaults(Arc::clone(&original_schema)).unwrap();
 
         let schema1 = processor.schema();
         let schema2 = processor.schema();
@@ -756,7 +738,7 @@ mod tests {
             Field::new("name", DataType::Utf8, true),
         ]));
         let config = BatchConfig::with_batch_size(10);
-        let mut processor = HanaBatchProcessor::new(schema, config);
+        let mut processor = HanaBatchProcessor::new(schema, config).unwrap();
 
         let row = MockRowBuilder::new().int(42).string("test").build();
 
@@ -772,7 +754,7 @@ mod tests {
 
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
         let config = BatchConfig::with_batch_size(3);
-        let mut processor = HanaBatchProcessor::new(schema, config);
+        let mut processor = HanaBatchProcessor::new(schema, config).unwrap();
 
         // Add rows until batch is ready
         for i in 0..3 {
@@ -797,7 +779,7 @@ mod tests {
             Field::new("name", DataType::Utf8, true),
         ]));
         let config = BatchConfig::with_batch_size(2);
-        let mut processor = HanaBatchProcessor::new(schema, config);
+        let mut processor = HanaBatchProcessor::new(schema, config).unwrap();
 
         // Row with null values
         let row = MockRowBuilder::new().null().null().build();
@@ -812,7 +794,7 @@ mod tests {
         use crate::traits::row::MockRowBuilder;
 
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
-        let mut processor = HanaBatchProcessor::with_defaults(schema);
+        let mut processor = HanaBatchProcessor::with_defaults(schema).unwrap();
 
         // Row with wrong number of columns
         let row = MockRowBuilder::new().int(1).string("extra").build();
@@ -829,7 +811,7 @@ mod tests {
 
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
         let config = BatchConfig::with_batch_size(100);
-        let mut processor = HanaBatchProcessor::new(schema, config);
+        let mut processor = HanaBatchProcessor::new(schema, config).unwrap();
 
         // Add some rows (less than batch size)
         for i in 0..5 {
@@ -861,7 +843,7 @@ mod tests {
             Field::new("name", DataType::Utf8, true),
         ]));
         let config = BatchConfig::with_batch_size(2);
-        let mut processor = HanaBatchProcessor::new(schema, config);
+        let mut processor = HanaBatchProcessor::new(schema, config).unwrap();
 
         // Process first batch
         for i in 0..2 {
@@ -905,7 +887,7 @@ mod tests {
             Field::new("col3", DataType::Int64, false),
         ]));
         let config = BatchConfig::with_batch_size(3);
-        let mut processor = HanaBatchProcessor::new(schema, config);
+        let mut processor = HanaBatchProcessor::new(schema, config).unwrap();
 
         assert!(processor.profile().is_homogeneous());
 
@@ -935,7 +917,7 @@ mod tests {
             Field::new("col3", DataType::Int32, false),
         ]));
         let config = BatchConfig::with_batch_size(2);
-        let mut processor = HanaBatchProcessor::new(schema, config);
+        let mut processor = HanaBatchProcessor::new(schema, config).unwrap();
 
         assert!(processor.profile().is_homogeneous());
 
@@ -960,7 +942,7 @@ mod tests {
             Field::new("col2", DataType::Float64, false),
         ]));
         let config = BatchConfig::with_batch_size(2);
-        let mut processor = HanaBatchProcessor::new(schema, config);
+        let mut processor = HanaBatchProcessor::new(schema, config).unwrap();
 
         assert!(processor.profile().is_homogeneous());
 
@@ -986,7 +968,7 @@ mod tests {
             Field::new("col2", DataType::Decimal128(18, 2), false),
         ]));
         let config = BatchConfig::with_batch_size(2);
-        let mut processor = HanaBatchProcessor::new(schema, config);
+        let mut processor = HanaBatchProcessor::new(schema, config).unwrap();
 
         assert!(processor.profile().is_homogeneous());
 
@@ -1022,7 +1004,7 @@ mod tests {
             Field::new("col3", DataType::Utf8, true),
         ]));
         let config = BatchConfig::with_batch_size(2);
-        let mut processor = HanaBatchProcessor::new(schema, config);
+        let mut processor = HanaBatchProcessor::new(schema, config).unwrap();
 
         assert!(processor.profile().is_homogeneous());
 
@@ -1060,7 +1042,7 @@ mod tests {
             Field::new("active", DataType::Boolean, false),
         ]));
         let config = BatchConfig::with_batch_size(2);
-        let mut processor = HanaBatchProcessor::new(schema, config);
+        let mut processor = HanaBatchProcessor::new(schema, config).unwrap();
 
         assert!(!processor.profile().is_homogeneous());
 
@@ -1098,7 +1080,7 @@ mod tests {
             Field::new("col2", DataType::Int64, true),
         ]));
         let config = BatchConfig::with_batch_size(2);
-        let mut processor = HanaBatchProcessor::new(schema, config);
+        let mut processor = HanaBatchProcessor::new(schema, config).unwrap();
 
         assert!(processor.profile().is_homogeneous());
 
@@ -1123,7 +1105,7 @@ mod tests {
             Field::new("col3", DataType::Int32, true),
         ]));
         let config = BatchConfig::with_batch_size(3);
-        let mut processor = HanaBatchProcessor::new(schema, config);
+        let mut processor = HanaBatchProcessor::new(schema, config).unwrap();
 
         assert!(processor.profile().is_homogeneous());
 
@@ -1151,7 +1133,7 @@ mod tests {
             Field::new("col2", DataType::Float64, true),
         ]));
         let config = BatchConfig::with_batch_size(2);
-        let mut processor = HanaBatchProcessor::new(schema, config);
+        let mut processor = HanaBatchProcessor::new(schema, config).unwrap();
 
         assert!(processor.profile().is_homogeneous());
 
@@ -1176,7 +1158,7 @@ mod tests {
             Field::new("col2", DataType::Decimal128(18, 2), true),
         ]));
         let config = BatchConfig::with_batch_size(2);
-        let mut processor = HanaBatchProcessor::new(schema, config);
+        let mut processor = HanaBatchProcessor::new(schema, config).unwrap();
 
         assert!(processor.profile().is_homogeneous());
 
@@ -1200,7 +1182,7 @@ mod tests {
             Field::new("col2", DataType::Utf8, true),
         ]));
         let config = BatchConfig::with_batch_size(2);
-        let mut processor = HanaBatchProcessor::new(schema, config);
+        let mut processor = HanaBatchProcessor::new(schema, config).unwrap();
 
         assert!(processor.profile().is_homogeneous());
 
@@ -1221,18 +1203,18 @@ mod tests {
 
         let mut fields = vec![];
         for i in 0..100 {
-            fields.push(Field::new(&format!("col{}", i), DataType::Int64, false));
+            fields.push(Field::new(format!("col{i}"), DataType::Int64, false));
         }
 
         let schema = Arc::new(Schema::new(fields));
         let config = BatchConfig::with_batch_size(1);
-        let mut processor = HanaBatchProcessor::new(schema, config);
+        let mut processor = HanaBatchProcessor::new(schema, config).unwrap();
 
         assert!(processor.profile().is_homogeneous());
 
         let mut row_builder = MockRowBuilder::new();
         for i in 0..100 {
-            row_builder = row_builder.bigint(i as i64);
+            row_builder = row_builder.bigint(i64::from(i));
         }
 
         let result = processor.process_row_generic(&row_builder.build()).unwrap();
@@ -1249,7 +1231,7 @@ mod tests {
             Field::new("col2", DataType::Boolean, false),
         ]));
         let config = BatchConfig::with_batch_size(2);
-        let processor = HanaBatchProcessor::new(schema, config);
+        let processor = HanaBatchProcessor::new(schema, config).unwrap();
 
         assert!(processor.profile().is_homogeneous());
     }
@@ -1263,7 +1245,7 @@ mod tests {
             Field::new("col2", DataType::Int64, false),
         ]));
         let config = BatchConfig::with_batch_size(2);
-        let mut processor = HanaBatchProcessor::new(schema, config);
+        let mut processor = HanaBatchProcessor::new(schema, config).unwrap();
 
         assert!(processor.profile().is_homogeneous());
 
@@ -1295,18 +1277,18 @@ mod tests {
 
         let mut fields = vec![];
         for i in 0..50 {
-            fields.push(Field::new(&format!("col{}", i), DataType::Int32, false));
+            fields.push(Field::new(format!("col{i}"), DataType::Int32, false));
         }
 
         let schema = Arc::new(Schema::new(fields));
         let config = BatchConfig::with_batch_size(1);
-        let mut processor = HanaBatchProcessor::new(schema, config);
+        let mut processor = HanaBatchProcessor::new(schema, config).unwrap();
 
         assert!(processor.profile().is_homogeneous());
 
         let mut row_builder = MockRowBuilder::new();
         for i in 0..50 {
-            row_builder = row_builder.int(i as i32);
+            row_builder = row_builder.int(i);
         }
 
         let result = processor.process_row_generic(&row_builder.build()).unwrap();
@@ -1322,18 +1304,18 @@ mod tests {
 
         let mut fields = vec![];
         for i in 0..30 {
-            fields.push(Field::new(&format!("col{}", i), DataType::Float64, false));
+            fields.push(Field::new(format!("col{i}"), DataType::Float64, false));
         }
 
         let schema = Arc::new(Schema::new(fields));
         let config = BatchConfig::with_batch_size(1);
-        let mut processor = HanaBatchProcessor::new(schema, config);
+        let mut processor = HanaBatchProcessor::new(schema, config).unwrap();
 
         assert!(processor.profile().is_homogeneous());
 
         let mut row_builder = MockRowBuilder::new();
         for i in 0..30 {
-            row_builder = row_builder.double(i as f64 * 1.5);
+            row_builder = row_builder.double(f64::from(i) * 1.5);
         }
 
         let result = processor.process_row_generic(&row_builder.build()).unwrap();
@@ -1349,18 +1331,18 @@ mod tests {
 
         let mut fields = vec![];
         for i in 0..20 {
-            fields.push(Field::new(&format!("col{}", i), DataType::Utf8, true));
+            fields.push(Field::new(format!("col{i}"), DataType::Utf8, true));
         }
 
         let schema = Arc::new(Schema::new(fields));
         let config = BatchConfig::with_batch_size(1);
-        let mut processor = HanaBatchProcessor::new(schema, config);
+        let mut processor = HanaBatchProcessor::new(schema, config).unwrap();
 
         assert!(processor.profile().is_homogeneous());
 
         let mut row_builder = MockRowBuilder::new();
         for i in 0..20 {
-            row_builder = row_builder.string(&format!("value{}", i));
+            row_builder = row_builder.string(format!("value{i}"));
         }
 
         let result = processor.process_row_generic(&row_builder.build()).unwrap();
@@ -1371,6 +1353,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "test-utils")]
     fn test_fixed_transported_decimals_convert_to_decimal128() {
         use arrow_array::{Array, Decimal128Array};
         use hdbconnect_async::TypeId;
@@ -1381,7 +1364,7 @@ mod tests {
         for type_id in [TypeId::FIXED8, TypeId::FIXED12, TypeId::FIXED16] {
             let field = hana_field_to_arrow("amount", type_id, true, Some(15), Some(2));
             let schema = Arc::new(Schema::new(vec![field]));
-            let mut processor = HanaBatchProcessor::with_defaults(schema);
+            let mut processor = HanaBatchProcessor::with_defaults(schema).unwrap();
             for value in ["1.00", "2.50", "-9.99"] {
                 let row = MockRowBuilder::new().decimal_str(value).build();
                 processor.process_row_generic(&row).unwrap();
@@ -1396,5 +1379,29 @@ mod tests {
                 .unwrap();
             assert_eq!(column.values(), &[100, 250, -999]);
         }
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // Unsupported schema regression tests (#299)
+    // ═══════════════════════════════════════════════════════════════════════════
+
+    #[test]
+    fn test_mixed_timestamp_units_are_rejected() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Timestamp(TimeUnit::Microsecond, None), true),
+            Field::new("b", DataType::Timestamp(TimeUnit::Nanosecond, None), true),
+        ]));
+        let error = HanaBatchProcessor::new(schema, BatchConfig::default()).unwrap_err();
+        assert!(error.is_unsupported_arrow_type());
+    }
+
+    #[test]
+    fn test_invalid_decimal_schema_is_rejected() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "d",
+            DataType::Decimal128(10, -2),
+            true,
+        )]));
+        assert!(HanaBatchProcessor::with_defaults(schema).is_err());
     }
 }

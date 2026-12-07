@@ -2,7 +2,7 @@
 //!
 //! This module contains:
 //!
-//! - [`hana`] - HANA type representations with phantom type markers
+//! - [`hana`] - Validated `DECIMAL` precision and scale
 //! - [`arrow`] - Arrow type mappings from HANA types
 //! - [`conversion`] - Type conversion implementations
 
@@ -12,7 +12,4 @@ pub mod hana;
 
 pub use arrow::{FieldMetadataExt, hana_field_to_arrow, hana_type_to_arrow};
 pub use conversion::TypeCategory;
-pub use hana::{
-    Binary, Decimal, DecimalPrecision, DecimalScale, HanaTypeCategory, Lob, Numeric, Spatial,
-    StringType, Temporal, TypedColumn,
-};
+pub use hana::{DecimalPrecision, DecimalScale};

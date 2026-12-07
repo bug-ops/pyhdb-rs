@@ -13,7 +13,7 @@ pub mod temporal;
 
 // Re-export main types
 pub use boolean::BooleanBuilderWrapper;
-pub use decimal::{Decimal128BuilderWrapper, DecimalConfig};
+pub use decimal::{Decimal128BuilderWrapper, Decimal256BuilderWrapper, DecimalConfig};
 pub use dispatch::{BuilderEnum, BuilderKind};
 pub use factory::BuilderFactory;
 pub use primitive::{

@@ -2,37 +2,50 @@
 //!
 //! Provides DB-API 2.0 compliant cursor.
 
+use std::sync::Arc;
+
+use hdbconnect_async::Row;
 use parking_lot::Mutex;
 use pyo3::prelude::*;
-use pyo3::types::{PyList, PySequence, PyTuple};
+use pyo3::types::{PyList, PyTuple};
 
-use crate::config::{DEFAULT_ARROW_BATCH_SIZE, PyArrowConfig};
-use crate::connection::{ConnectionInner, SharedConnection};
-use crate::cursor::params::{convert_to_serializable, convert_to_serializable_batch};
-use crate::cursor::state::ColumnDescription;
+use crate::config::PyArrowConfig;
+use crate::cursor::description::ColumnDescription;
 use crate::error::PyHdbError;
 use crate::reader::PyRecordBatchReader;
-use crate::runtime::{InRuntime, block_on};
-use crate::statement::{StatementOutcome, build_description};
+use crate::runtime::{InRuntime, blocking};
+use crate::session::{Executed, OpenResult, Session, SlotHandle, no_result_set};
+use crate::statement::{StatementOutcome, build_description, description_list};
 use crate::types::hana_value_to_python;
+use crate::types::params::{ParameterBatch, ParameterRow};
+use crate::utils::procedure_call;
 
-/// Internal cursor state.
+/// Rows `fetchmany` and `fetchall` read before converting them, to bound peak memory.
+const CONVERSION_CHUNK: usize = 1000;
+
+/// The unread results of the last statement.
+#[derive(Debug, Clone)]
+struct Results {
+    slot: Arc<SlotHandle>,
+    /// Whether a procedure produced them, which makes `nextset` meaningful.
+    from_procedure: bool,
+}
+
 #[derive(Debug)]
-pub enum CursorInner {
-    /// Idle - no active result set.
-    Idle,
-    /// Single result set from `execute()`.
-    SingleResultSet {
-        result_set: InRuntime<hdbconnect_async::ResultSet>,
-        description: Vec<ColumnDescription>,
-    },
-    /// Multiple return values from `callproc()`.
-    MultipleReturnValues {
-        return_values: InRuntime<Vec<hdbconnect_async::HdbReturnValue>>,
-        current_index: usize,
-        current_result_set: Option<InRuntime<hdbconnect_async::ResultSet>>,
-        current_description: Option<Vec<ColumnDescription>>,
-    },
+struct CursorData {
+    results: Option<Results>,
+    description: Option<Vec<ColumnDescription>>,
+    rowcount: i64,
+}
+
+impl CursorData {
+    const fn empty() -> Self {
+        Self {
+            results: None,
+            description: None,
+            rowcount: -1,
+        }
+    }
 }
 
 /// Python Cursor class.
@@ -41,191 +54,120 @@ pub enum CursorInner {
 #[pyclass(name = "Cursor", module = "pyhdb_rs._core")]
 #[derive(Debug)]
 pub struct PyCursor {
-    /// Shared connection reference.
-    connection: SharedConnection,
-    /// Internal cursor state.
-    inner: Mutex<CursorInner>,
-    /// Number of rows affected by last DML.
-    #[pyo3(get)]
-    rowcount: i64,
+    session: Arc<Session>,
+    data: Mutex<CursorData>,
     /// Array size for fetchmany.
     #[pyo3(get, set)]
     arraysize: usize,
 }
 
 impl PyCursor {
-    /// Create a new cursor from a shared connection.
-    pub const fn new(connection: SharedConnection) -> Self {
+    pub(crate) const fn new(session: Arc<Session>) -> Self {
         Self {
-            connection,
-            inner: Mutex::new(CursorInner::Idle),
-            rowcount: -1,
+            session,
+            data: Mutex::new(CursorData::empty()),
             arraysize: 1,
         }
     }
 
     /// Discard the previous result before a new statement runs (PEP 249), so a
     /// failing statement cannot leave stale rows behind.
-    fn reset(&mut self) {
-        *self.inner.get_mut() = CursorInner::Idle;
-        self.rowcount = -1;
+    fn reset(&self) {
+        let previous = std::mem::replace(&mut *self.data.lock(), CursorData::empty());
+        drop(previous);
     }
 
     /// Store what the server returned for the executed statement.
-    fn apply(&mut self, outcome: StatementOutcome) {
-        let state = match outcome {
-            StatementOutcome::Rows(result_set) => CursorInner::SingleResultSet {
-                description: build_description(&result_set),
-                result_set,
-            },
+    fn apply(&self, executed: Executed) -> Result<(), PyHdbError> {
+        let Executed { outcome, statement } = executed;
+        let (open, from_procedure) = match outcome {
+            StatementOutcome::Rows(result_set) => (OpenResult::rows(result_set, statement), false),
             StatementOutcome::RowCount(count) => {
-                self.rowcount = count;
-                CursorInner::Idle
+                self.data.lock().rowcount = count;
+                return Ok(());
             }
-            StatementOutcome::Multiple(mut return_values) => {
-                let (current_index, current_result_set) = take_result_set(&mut return_values, 0)
-                    .map_or((0, None), |(i, rs)| (i, Some(rs)));
-                CursorInner::MultipleReturnValues {
-                    current_description: current_result_set.as_deref().map(build_description),
-                    return_values,
-                    current_index,
-                    current_result_set,
-                }
-            }
+            StatementOutcome::Success => return Ok(()),
+            StatementOutcome::Multiple(values) => (OpenResult::multiple(values, statement), true),
         };
-        *self.inner.get_mut() = state;
-    }
-
-    /// Run a statement on the shared connection, preparing it if it has parameters.
-    fn run(&self, sql: &str, parameters: Option<&Bound<'_, PyAny>>) -> PyResult<StatementOutcome> {
-        let params = parameters.map(convert_to_serializable).transpose()?;
-        let mut conn_guard = self.connection.lock();
-        let ConnectionInner::Connected(conn) = &mut *conn_guard else {
-            return Err(PyHdbError::operational("connection is closed").into());
-        };
-        let outcome = block_on(async {
-            let response = match &params {
-                Some(params) => {
-                    let mut stmt = InRuntime::new(conn.prepare(sql).await?);
-                    stmt.execute(params).await?
-                }
-                None => conn.statement(sql).await?,
-            };
-            Ok::<_, hdbconnect_async::HdbError>(StatementOutcome::from(response))
-        })
-        .map_err(PyHdbError::from)?;
-        drop(conn_guard);
-        Ok(outcome)
-    }
-}
-
-/// Take the first result set at or after `start`, with its index.
-fn take_result_set(
-    return_values: &mut [hdbconnect_async::HdbReturnValue],
-    start: usize,
-) -> Option<(usize, InRuntime<hdbconnect_async::ResultSet>)> {
-    return_values
-        .iter_mut()
-        .enumerate()
-        .skip(start)
-        .find_map(|(i, value)| {
-            if !matches!(value, hdbconnect_async::HdbReturnValue::ResultSet(_)) {
-                return None;
-            }
-            std::mem::replace(value, hdbconnect_async::HdbReturnValue::Success)
-                .into_result_set()
-                .ok()
-                .map(|rs| (i, InRuntime::new(rs)))
-        })
-}
-
-/// Validate procedure name for safety and correctness.
-fn validate_procedure_name(name: &str) -> PyResult<()> {
-    if name.is_empty() {
-        return Err(PyHdbError::programming("procedure name cannot be empty").into());
-    }
-
-    // Basic validation: allow alphanumeric, underscores, dots (for schema.procedure)
-    // and reject SQL injection patterns
-    let is_valid = name
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '$' || c == '#');
-
-    if !is_valid {
-        return Err(PyHdbError::programming(format!("invalid procedure name: {name}")).into());
-    }
-
-    // Check for consecutive dots or starting/ending with dot
-    if name.starts_with('.') || name.ends_with('.') || name.contains("..") {
-        return Err(PyHdbError::programming(format!("invalid procedure name: {name}")).into());
-    }
-
-    Ok(())
-}
-
-/// Build CALL statement with appropriate number of placeholders.
-fn build_call_statement(procname: &str, parameters: Option<&Bound<'_, PyAny>>) -> PyResult<String> {
-    let param_count = match parameters {
-        Some(params) => {
-            let sequence = params.cast::<PySequence>()?;
-            sequence.len()?
+        let description = open.current().map(build_description);
+        if description.is_none() {
+            return Ok(());
         }
-        None => 0,
-    };
+        let slot = Arc::new(self.session.open_result(open)?);
+        let data = CursorData {
+            results: Some(Results {
+                slot,
+                from_procedure,
+            }),
+            description,
+            rowcount: -1,
+        };
+        let previous = std::mem::replace(&mut *self.data.lock(), data);
+        drop(previous);
+        Ok(())
+    }
 
-    if param_count == 0 {
-        Ok(format!("CALL {procname}()"))
-    } else {
-        let placeholders = vec!["?"; param_count].join(", ");
-        Ok(format!("CALL {procname}({placeholders})"))
+    fn run(&self, py: Python<'_>, sql: &str, parameters: Option<&ParameterRow>) -> PyResult<()> {
+        let executed = blocking(py, self.session.execute(sql, parameters))?;
+        self.apply(executed)?;
+        Ok(())
+    }
+
+    fn results(&self) -> Result<Results, PyHdbError> {
+        self.session.ensure_open()?;
+        self.data.lock().results.clone().ok_or_else(no_result_set)
+    }
+
+    /// Read rows with the GIL released, converting and freeing them chunk by chunk.
+    fn fetch_rows<'py>(&self, py: Python<'py>, limit: usize) -> PyResult<Vec<Bound<'py, PyTuple>>> {
+        let slot = self.results()?.slot;
+        let mut tuples = Vec::new();
+        loop {
+            let wanted = (limit - tuples.len()).min(CONVERSION_CHUNK);
+            let rows: InRuntime<Vec<Row>> = py.detach(|| slot.fetch(wanted))?;
+            for row in rows.iter() {
+                tuples.push(row_to_python(py, row)?);
+            }
+            if rows.len() < wanted || tuples.len() == limit {
+                return Ok(tuples);
+            }
+        }
     }
 }
 
 #[pymethods]
 impl PyCursor {
+    /// Number of rows affected by the last DML, `-1` if undetermined.
+    #[getter]
+    fn rowcount(&self) -> i64 {
+        self.data.lock().rowcount
+    }
+
     /// Column descriptions from the last query.
     #[getter]
     fn description<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyList>>> {
-        let guard = self.inner.lock();
-        match &*guard {
-            CursorInner::SingleResultSet { description, .. }
-            | CursorInner::MultipleReturnValues {
-                current_description: Some(description),
-                ..
-            } => {
-                let desc_list: Vec<_> = description
-                    .iter()
-                    .map(|col| {
-                        (
-                            col.name.clone(),
-                            col.type_code,
-                            col.display_size,
-                            col.internal_size,
-                            col.precision,
-                            col.scale,
-                            col.nullable,
-                        )
-                    })
-                    .collect();
-                Ok(Some(PyList::new(py, desc_list)?))
-            }
-            CursorInner::Idle
-            | CursorInner::MultipleReturnValues {
-                current_description: None,
-                ..
-            } => Ok(None),
-        }
+        self.data
+            .lock()
+            .description
+            .as_deref()
+            .map(|columns| description_list(py, columns))
+            .transpose()
     }
 
     /// Execute a SQL query with optional parameters.
     ///
     /// Parameters are passed as a tuple or list and bound to ? placeholders in the SQL.
+    /// Parameterized statements are prepared once and reused.
     #[pyo3(signature = (sql, parameters=None))]
-    fn execute(&mut self, sql: &str, parameters: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
+    fn execute(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        parameters: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
         self.reset();
-        let outcome = self.run(sql, parameters)?;
-        self.apply(outcome);
-        Ok(())
+        let row = parameters.map(ParameterRow::from_python).transpose()?;
+        self.run(py, sql, row.as_ref())
     }
 
     /// Execute a DML statement with optional batch parameters.
@@ -233,32 +175,18 @@ impl PyCursor {
     /// For batch INSERT operations, accepts a sequence of parameter tuples/lists.
     #[pyo3(signature = (sql, seq_of_parameters=None))]
     fn executemany(
-        &mut self,
+        &self,
+        py: Python<'_>,
         sql: &str,
         seq_of_parameters: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<()> {
         self.reset();
-        let Some(seq) = seq_of_parameters else {
-            let outcome = self.run(sql, None)?;
-            self.apply(outcome);
-            return Ok(());
+        let Some(sequence) = seq_of_parameters else {
+            return self.run(py, sql, None);
         };
-        let param_batches = convert_to_serializable_batch(seq)?;
-        let mut conn_guard = self.connection.lock();
-        let ConnectionInner::Connected(conn) = &mut *conn_guard else {
-            return Err(PyHdbError::operational("connection is closed").into());
-        };
-        let outcome = block_on(async {
-            let mut stmt = InRuntime::new(conn.prepare(sql).await?);
-            for params in &param_batches {
-                stmt.add_batch(params)?;
-            }
-            let response = stmt.execute_batch().await?;
-            Ok::<_, hdbconnect_async::HdbError>(StatementOutcome::from(response))
-        })
-        .map_err(PyHdbError::from)?;
-        drop(conn_guard);
-        self.apply(outcome);
+        let batch = ParameterBatch::from_python(sequence)?;
+        let executed = blocking(py, self.session.execute_batch(sql, &batch))?;
+        self.apply(executed)?;
         Ok(())
     }
 
@@ -287,19 +215,16 @@ impl PyCursor {
     /// ```
     #[pyo3(signature = (procname, parameters=None))]
     fn callproc<'py>(
-        &mut self,
+        &self,
         py: Python<'py>,
         procname: &str,
-        parameters: Option<&Bound<'py, PyAny>>,
+        parameters: Option<Bound<'py, PyAny>>,
     ) -> PyResult<Option<Bound<'py, PyAny>>> {
         self.reset();
-        validate_procedure_name(procname)?;
-        let call_sql = build_call_statement(procname, parameters)?;
-        let outcome = self.run(&call_sql, parameters)?;
-        self.apply(outcome);
-
+        let (sql, row) = procedure_call(procname, parameters.as_ref())?;
+        self.run(py, &sql, row.as_ref())?;
         // DB-API 2.0: return input parameters unchanged
-        Ok(parameters.map(|p| p.clone().into_any().unbind().into_bound(py)))
+        Ok(parameters)
     }
 
     /// Skip to next result set from a stored procedure.
@@ -320,135 +245,58 @@ impl PyCursor {
     /// if cursor.nextset():
     ///     third_results = cursor.fetchall()
     /// ```
-    fn nextset(&self) -> bool {
-        let mut guard = self.inner.lock();
-        let CursorInner::MultipleReturnValues {
-            return_values,
-            current_index,
-            current_result_set,
-            current_description,
-        } = &mut *guard
-        else {
-            return false;
+    fn nextset(&self, py: Python<'_>) -> PyResult<bool> {
+        self.session.ensure_open()?;
+        let Some(results) = self.data.lock().results.clone() else {
+            return Ok(false);
         };
-
-        // Drop current result set (discards remaining rows)
-        *current_result_set = None;
-        *current_description = None;
-
-        if let Some((index, rs)) = take_result_set(return_values, *current_index + 1) {
-            *current_index = index;
-            *current_description = Some(build_description(&rs));
-            *current_result_set = Some(rs);
-            true
-        } else {
-            *guard = CursorInner::Idle;
-            false
+        if !results.from_procedure {
+            return Ok(false);
         }
+        let description = py.detach(|| {
+            results.slot.with(|open| {
+                open.advance();
+                open.current().map(build_description)
+            })
+        })?;
+        let more = description.is_some();
+        let mut data = self.data.lock();
+        data.description = description;
+        let consumed = if more { None } else { data.results.take() };
+        drop(data);
+        drop(consumed);
+        Ok(more)
     }
 
     /// Fetch one row from the result set.
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "the lock guards the result set while rows are read"
-    )]
     fn fetchone<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyTuple>>> {
-        let mut guard = self.inner.lock();
-        let result_set = match &mut *guard {
-            CursorInner::SingleResultSet { result_set, .. }
-            | CursorInner::MultipleReturnValues {
-                current_result_set: Some(result_set),
-                ..
-            } => Some(result_set),
-            CursorInner::Idle
-            | CursorInner::MultipleReturnValues {
-                current_result_set: None,
-                ..
-            } => None,
-        };
-
-        let rs = result_set.ok_or_else(no_result_set)?;
-        match block_on(rs.next_row()) {
-            Ok(Some(row)) => {
-                let values = row_to_python(py, &row)?;
-                Ok(Some(PyTuple::new(py, values)?))
-            }
-            Ok(None) => Ok(None),
-            Err(e) => Err(PyHdbError::from(e).into()),
+        let slot = self.results()?.slot;
+        if let Some(row) = slot.buffered_row() {
+            return row_to_python(py, &*row?).map(Some);
         }
+        let row = py.detach(|| slot.fetch_one())?;
+        row.as_ref().map(|row| row_to_python(py, row)).transpose()
     }
 
-    /// Fetch multiple rows from the result set.
+    /// Fetch up to `size` rows (default: `arraysize`) from the result set.
     #[pyo3(signature = (size=None))]
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "the lock guards the result set while rows are read"
-    )]
-    fn fetchmany<'py>(&self, py: Python<'py>, size: Option<usize>) -> PyResult<Bound<'py, PyList>> {
-        let size = size.unwrap_or(self.arraysize);
-        let mut rows = Vec::with_capacity(size);
-
-        let mut guard = self.inner.lock();
-        let result_set = match &mut *guard {
-            CursorInner::SingleResultSet { result_set, .. }
-            | CursorInner::MultipleReturnValues {
-                current_result_set: Some(result_set),
-                ..
-            } => Some(result_set),
-            _ => None,
+    fn fetchmany<'py>(&self, py: Python<'py>, size: Option<i64>) -> PyResult<Bound<'py, PyList>> {
+        let size = match size {
+            Some(size) => usize::try_from(size)
+                .map_err(|_| PyHdbError::programming("fetchmany size must not be negative"))?,
+            None => self.arraysize,
         };
-
-        let rs = result_set.ok_or_else(no_result_set)?;
-        for _ in 0..size {
-            match block_on(rs.next_row()) {
-                Ok(Some(row)) => {
-                    let values = row_to_python(py, &row)?;
-                    rows.push(PyTuple::new(py, values)?);
-                }
-                Ok(None) => break,
-                Err(e) => return Err(PyHdbError::from(e).into()),
-            }
-        }
-
-        PyList::new(py, rows)
+        PyList::new(py, self.fetch_rows(py, size)?)
     }
 
     /// Fetch all remaining rows from the result set.
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "the lock guards the result set while rows are read"
-    )]
     fn fetchall<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        let mut rows = Vec::new();
-
-        let mut guard = self.inner.lock();
-        let result_set = match &mut *guard {
-            CursorInner::SingleResultSet { result_set, .. }
-            | CursorInner::MultipleReturnValues {
-                current_result_set: Some(result_set),
-                ..
-            } => Some(result_set),
-            _ => None,
-        };
-
-        let rs = result_set.ok_or_else(no_result_set)?;
-        loop {
-            match block_on(rs.next_row()) {
-                Ok(Some(row)) => {
-                    let values = row_to_python(py, &row)?;
-                    rows.push(PyTuple::new(py, values)?);
-                }
-                Ok(None) => break,
-                Err(e) => return Err(PyHdbError::from(e).into()),
-            }
-        }
-
-        PyList::new(py, rows)
+        PyList::new(py, self.fetch_rows(py, usize::MAX)?)
     }
 
     /// Close the cursor.
     fn close(&self) {
-        *self.inner.lock() = CursorInner::Idle;
+        self.reset();
     }
 
     /// Get results as Arrow `RecordBatchReader`.
@@ -468,7 +316,7 @@ impl PyCursor {
     ///
     /// # With default config
     /// reader = cursor.fetch_arrow()
-    /// df = pl.from_arrow(reader)
+    /// df = pl.DataFrame(reader)
     ///
     /// # With custom batch size
     /// config = ArrowConfig(batch_size=10000)
@@ -480,29 +328,14 @@ impl PyCursor {
         py: Python<'_>,
         config: Option<&PyArrowConfig>,
     ) -> PyResult<PyRecordBatchReader> {
-        let batch_size = config.map_or(DEFAULT_ARROW_BATCH_SIZE, PyArrowConfig::batch_size);
-
-        // Extract result_set while holding lock briefly
-        let result_set = {
-            let mut guard = self.inner.lock();
-            match std::mem::replace(&mut *guard, CursorInner::Idle) {
-                CursorInner::SingleResultSet { result_set, .. }
-                | CursorInner::MultipleReturnValues {
-                    current_result_set: Some(result_set),
-                    ..
-                } => result_set,
-                CursorInner::Idle
-                | CursorInner::MultipleReturnValues {
-                    current_result_set: None,
-                    ..
-                } => {
-                    return Err(no_result_set());
-                }
-            }
-        };
-
-        // Release GIL for CPU-bound schema building and processor creation
-        Ok(py.detach(|| PyRecordBatchReader::from_resultset(Some(result_set), batch_size)))
+        let Results { slot, .. } = self.results()?;
+        {
+            let mut data = self.data.lock();
+            data.results = None;
+            data.description = None;
+        }
+        let config = PyArrowConfig::batch_config(config);
+        Ok(py.detach(|| PyRecordBatchReader::from_slot(slot, config))?)
     }
 
     /// Execute a query and return Arrow `RecordBatchReader`.
@@ -521,7 +354,7 @@ impl PyCursor {
     ///
     /// # With default config
     /// reader = cursor.execute_arrow("SELECT * FROM T")
-    /// df = pl.from_arrow(reader)
+    /// df = pl.DataFrame(reader)
     ///
     /// # With custom batch size
     /// config = ArrowConfig(batch_size=10000)
@@ -529,21 +362,26 @@ impl PyCursor {
     /// ```
     #[pyo3(signature = (sql, config=None))]
     fn execute_arrow(
-        &mut self,
+        &self,
         py: Python<'_>,
         sql: &str,
         config: Option<&PyArrowConfig>,
     ) -> PyResult<PyRecordBatchReader> {
-        let batch_size = config.map_or(DEFAULT_ARROW_BATCH_SIZE, PyArrowConfig::batch_size);
         self.reset();
-        let outcome = self.run(sql, None)?;
+        let Executed { outcome, statement } = blocking(py, self.session.execute(sql, None))?;
         if let StatementOutcome::RowCount(count) = outcome {
-            self.rowcount = count;
+            self.data.lock().rowcount = count;
         }
-        let result_set = outcome.into_result_set()?;
-
-        // Release GIL for CPU-bound schema building and processor creation
-        Ok(py.detach(|| PyRecordBatchReader::from_resultset(result_set, batch_size)))
+        let Some(result_set) = outcome.into_result_set()? else {
+            return Ok(PyRecordBatchReader::empty());
+        };
+        let slot = self
+            .session
+            .open_result(OpenResult::rows(result_set, statement))?;
+        Ok(PyRecordBatchReader::from_slot(
+            Arc::new(slot),
+            PyArrowConfig::batch_config(config),
+        )?)
     }
 
     // Iterator protocol
@@ -573,62 +411,16 @@ impl PyCursor {
     fn __repr__(&self) -> String {
         format!(
             "Cursor(rowcount={}, arraysize={})",
-            self.rowcount, self.arraysize
+            self.rowcount(),
+            self.arraysize
         )
     }
 }
 
-/// Convert a HANA row to Python values.
-fn row_to_python<'py>(
-    py: Python<'py>,
-    row: &hdbconnect_async::Row,
-) -> PyResult<Vec<Bound<'py, PyAny>>> {
-    let mut values = Vec::with_capacity(row.len());
-
-    for i in 0..row.len() {
-        let value = &row[i];
-        let py_value = hana_value_to_python(py, value)?;
-        values.push(py_value);
-    }
-
-    Ok(values)
-}
-
-fn no_result_set() -> PyErr {
-    PyHdbError::programming("no active result set").into()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_validate_procedure_name_valid() {
-        assert!(validate_procedure_name("MY_PROCEDURE").is_ok());
-        assert!(validate_procedure_name("SCHEMA.PROCEDURE").is_ok());
-        assert!(validate_procedure_name("_PROC_123").is_ok());
-        assert!(validate_procedure_name("PROC$NAME").is_ok());
-        assert!(validate_procedure_name("PROC#NAME").is_ok());
-    }
-
-    #[test]
-    fn test_validate_procedure_name_empty() {
-        let result = validate_procedure_name("");
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_validate_procedure_name_invalid_characters() {
-        assert!(validate_procedure_name("PROC;DROP TABLE").is_err());
-        assert!(validate_procedure_name("PROC'").is_err());
-        assert!(validate_procedure_name("PROC--").is_err());
-        assert!(validate_procedure_name("PROC()").is_err());
-    }
-
-    #[test]
-    fn test_validate_procedure_name_invalid_dots() {
-        assert!(validate_procedure_name(".PROC").is_err());
-        assert!(validate_procedure_name("PROC.").is_err());
-        assert!(validate_procedure_name("SCHEMA..PROC").is_err());
-    }
+/// Convert a HANA row to a Python tuple.
+fn row_to_python<'py>(py: Python<'py>, row: &Row) -> PyResult<Bound<'py, PyTuple>> {
+    let values = (0..row.len())
+        .map(|i| hana_value_to_python(py, &row[i]))
+        .collect::<PyResult<Vec<_>>>()?;
+    PyTuple::new(py, values)
 }

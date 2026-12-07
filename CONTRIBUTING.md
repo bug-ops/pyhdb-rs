@@ -93,8 +93,12 @@ cargo +nightly fmt
 cargo +nightly fmt --check
 
 # Run clippy with strict warnings
-cargo clippy --workspace --all-features -- -D warnings
+cargo clippy --workspace --all-features --all-targets -- -D warnings
 ```
+
+Local builds fail on warnings, as CI does (`.cargo/config.toml`). While iterating, relax this with `--config 'build.warnings="warn"'`.
+
+Lint gates deny `unsafe` code and warn on `unwrap`/`expect` outside tests. Suppress a lint only with `#[expect(lint, reason = "...")]`; `#[allow]` is rejected.
 
 Key style points:
 - Use `rustfmt` for formatting
@@ -131,6 +135,14 @@ pytest tests/python/ -v
 cargo llvm-cov --workspace --all-features
 ```
 
+### Property tests and fuzzing
+
+Property tests (`proptest`) run as part of the normal test suite. Fuzz targets live in `fuzz/` and need nightly and `cargo-fuzz`:
+
+```bash
+cargo +nightly fuzz run sql_guards      # or tool_arguments, connection_url
+```
+
 ### Writing Tests
 
 - All new features should include tests
@@ -159,7 +171,7 @@ Tests that require HANA are marked with `#[ignore]` by default.
 3. **Run the verification suite**:
    ```bash
    cargo +nightly fmt --check && \
-   cargo clippy --workspace --all-features -- -D warnings && \
+   cargo clippy --workspace --all-features --all-targets -- -D warnings && \
    cargo check --workspace && \
    cargo nextest run --workspace && \
    cargo deny check

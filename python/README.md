@@ -45,7 +45,7 @@ import polars as pl
 
 conn = ConnectionBuilder.from_url("hdbsql://USER:PASSWORD@HOST:39017").build()
 reader = conn.execute_arrow("SELECT * FROM SALES_ORDERS WHERE ORDER_STATUS = 'SHIPPED'")
-df = pl.from_arrow(reader)
+df = pl.DataFrame(reader)
 print(df)
 conn.close()
 ```
@@ -66,7 +66,7 @@ reader = conn.execute_arrow(
        GROUP BY PRODUCT_NAME
        ORDER BY REVENUE DESC"""
 )
-df = pl.from_arrow(reader)
+df = pl.DataFrame(reader)
 print(df.head())
 conn.close()
 ```
@@ -114,7 +114,7 @@ async def main():
                WHERE ORDER_DATE >= '2025-01-01'
                GROUP BY PRODUCT_CATEGORY"""
         )
-        df = pl.from_arrow(reader)
+        df = pl.DataFrame(reader)
         print(df)
 
 
@@ -128,27 +128,119 @@ asyncio.run(main())
 ```python
 import asyncio
 import polars as pl
-from pyhdb_rs.aio import create_pool
+from pyhdb_rs.aio import ConnectionPoolBuilder
 
-pool = create_pool("hdbsql://USER:PASSWORD@HOST:39017", max_size=10, connection_timeout=30)
+pool = (
+    ConnectionPoolBuilder()
+    .url("hdbsql://USER:PASSWORD@HOST:39017")
+    .max_size(10)
+    .connection_timeout(30)
+    .build()
+)
 
 
 async def handle_request(customer_id: int):
     async with pool.acquire() as conn:
         reader = await conn.execute_arrow(
-            f"""SELECT o.ORDER_ID, o.ORDER_DATE, o.TOTAL_AMOUNT, o.ORDER_STATUS
-                FROM SALES_ORDERS o
-                WHERE o.CUSTOMER_ID = {customer_id} AND o.ORDER_DATE >= '2025-01-01'
-                ORDER BY o.ORDER_DATE DESC"""
+            """SELECT o.ORDER_ID, o.ORDER_DATE, o.TOTAL_AMOUNT, o.ORDER_STATUS
+               FROM SALES_ORDERS o
+               WHERE o.CUSTOMER_ID = ? AND o.ORDER_DATE >= '2025-01-01'
+               ORDER BY o.ORDER_DATE DESC""",
+            parameters=[customer_id],
         )
-        return pl.from_arrow(reader)
+        return pl.DataFrame(reader)
 
 
-# Run concurrent queries
-results = await asyncio.gather(handle_request(1001), handle_request(1002), handle_request(1003))
+async def main():
+    # Run concurrent queries
+    results = await asyncio.gather(handle_request(1001), handle_request(1002), handle_request(1003))
+    for df in results:
+        print(df)
+
+
+asyncio.run(main())
 ```
 
+## Query parameters
+
+The async API takes parameters for `execute_arrow`, and its cursor supports `execute` and `executemany`:
+
+```python
+async with pool.acquire() as conn:
+    reader = await conn.execute_arrow(
+        "SELECT * FROM SALES_ORDERS WHERE CUSTOMER_ID = ?", parameters=[1001]
+    )
+    df = pl.DataFrame(reader)
+```
+
+Parameterized statements are prepared once and cached per connection (16 by default). Change the size with `ConnectionConfig(max_cached_statements=...)`; `0` disables the cache. Integers must fit in 64 bits, otherwise `DataError` is raised.
+
+## Connection URL options
+
+```text
+hdbsqls://USER:PASSWORD@HOST:39017?db=TENANT&network_group=ha-group
+```
+
+The same options apply to `connect()` and to the sync, async and pool builders. An unknown or invalid option raises `InterfaceError`.
+
+| Option | Meaning |
+|--------|---------|
+| `db` | Tenant database name |
+| `network_group` | Network group of a scale-out or HA system |
+| `client_locale` / `client_locale_from_env` | Locale sent to the server |
+| `no_compression` | Switch off request compression |
+| `tls_certificate_dir` | Directory of CA certificates (`hdbsqls://` only) |
+| `tls_certificate_env` | Environment variable with PEM certificates (`hdbsqls://` only) |
+| `use_mozillas_root_certificates` | Trust the bundled Mozilla roots (`hdbsqls://` only) |
+| `insecure_omit_server_certificate_check` | No certificate verification, for development only; cannot be combined with the trust options above |
+
+## TLS certificates
+
+```python
+from pyhdb_rs import ConnectionBuilder, TlsConfig
+
+with open("ca.pem") as f:
+    tls = TlsConfig.from_certificate(f.read())
+
+conn = ConnectionBuilder().host("hana.example.com").credentials("USER", "PASSWORD").tls(tls).build()
+```
+
+You can also use `TlsConfig.from_directory(path)` (`.pem`, `.crt` and `.cer` files, PEM or DER) or `TlsConfig.from_environment(name)` (PEM text). `from_certificate` validates the text immediately. Directories and variables are read when the connection or pool is built, so later changes do not affect it.
+
+## Closing and pool reuse
+
+- `close()` disconnects and invalidates the connection's cursors and readers. Consume readers first.
+- Read a pooled connection's results inside the `acquire()` block. A reader fails once the connection is released.
+- A returned pooled connection is rolled back, and its autocommit setting and original schema are restored. Other session variables and temporary tables are kept.
+
+## Threads
+
+Synchronous calls release the GIL while they wait for HANA, so other Python threads keep running.
+
+## Large values and decimals
+
+Limit the size of a single LOB value with `ArrowConfig(max_lob_bytes=...)`:
+
+```python
+from pyhdb_rs import ArrowConfig
+
+reader = conn.execute_arrow(
+    "SELECT DOCUMENT FROM ATTACHMENTS", config=ArrowConfig(max_lob_bytes=10_000_000)
+)
+```
+
+`DECIMAL` columns declared without precision and scale (floating decimals) arrive as Arrow `decimal256(76, 38)`. PyArrow and pandas read this type, Polars does not. For Polars, cast in SQL:
+
+```python
+reader = conn.execute_arrow("SELECT CAST(PRICE AS DECIMAL(18, 4)) AS PRICE FROM ITEMS")
+df = pl.DataFrame(reader)
+```
+
+A decimal value that cannot be represented exactly raises an error instead of being rounded.
+
 ## Error handling
+
+The exception class follows the server error code and SQLSTATE. Exceptions belong to the `pyhdb_rs` module and can be pickled, for example across `multiprocessing`.
 
 ```python
 from pyhdb_rs import ConnectionBuilder, DatabaseError, InterfaceError

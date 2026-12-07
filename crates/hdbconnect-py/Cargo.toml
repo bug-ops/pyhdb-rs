@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+authors.workspace = true
 description = "Python bindings for SAP HANA via hdbconnect"
 publish = false  # Published to PyPI, not crates.io
 readme = "README.md"
@@ -23,32 +24,32 @@ default = ["async"]
 async = [
     "dep:pyo3-async-runtimes",
     "dep:deadpool",
-    "hdbconnect-arrow/async",
 ]
 test-utils = ["hdbconnect-arrow/test-utils"]
 
+# Dependencies sorted ALPHABETICALLY
 [dependencies]
 arrow-array = { workspace = true }
 arrow-schema = { workspace = true }
-hdbconnect_async = { workspace = true }
+deadpool = { workspace = true, optional = true, features = ["rt_tokio_1", "managed"] }
 hdbconnect-arrow = { workspace = true }
+hdbconnect_async = { workspace = true }
 lru = { workspace = true }
 parking_lot = { workspace = true }
-percent-encoding = "2.3"
-pyo3 = { workspace = true, features = ["extension-module", "abi3-py312", "generate-import-lib"] }
+percent-encoding = { workspace = true }
+pyo3 = { workspace = true, features = ["abi3-py312", "generate-import-lib"] }
 pyo3-arrow = { workspace = true }
+pyo3-async-runtimes = { workspace = true, optional = true, features = ["tokio-runtime"] }
+rustls = { workspace = true, features = ["aws-lc-rs", "prefer-post-quantum"] }
 serde = { workspace = true, features = ["derive"] }
+tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "sync"] }
 url = { workspace = true }
-rustls = { version = "0.23.48", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum"] }
-
-# Async dependencies (optional)
-deadpool = { workspace = true, optional = true, features = ["rt_tokio_1", "managed"] }
-pyo3-async-runtimes = { workspace = true, optional = true, features = ["tokio-runtime"] }
 
 [dev-dependencies]
 criterion = { workspace = true }
+proptest = { workspace = true }
 
 [[bench]]
 name = "pyo3_overhead"

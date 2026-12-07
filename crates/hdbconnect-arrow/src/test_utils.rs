@@ -2,6 +2,13 @@
 //!
 //! This module provides builders and helpers for creating test data.
 
+#![expect(
+    clippy::approx_constant,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    reason = "small literal test data"
+)]
+
 use std::sync::Arc;
 
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
@@ -274,7 +281,7 @@ impl TestDataBuilder {
     }
 }
 
-/// Assertion helper for HdbValue comparisons.
+/// Assertion helper for `HdbValue` comparisons.
 pub fn assert_hdb_value_eq(actual: &HdbValue<'_>, expected: &HdbValue<'_>) {
     match (actual, expected) {
         (HdbValue::INT(a), HdbValue::INT(e)) => assert_eq!(a, e),
@@ -547,7 +554,10 @@ mod tests {
 
     #[test]
     fn test_assert_hdb_value_eq_bigint() {
-        assert_hdb_value_eq(&HdbValue::BIGINT(123456789), &HdbValue::BIGINT(123456789));
+        assert_hdb_value_eq(
+            &HdbValue::BIGINT(123_456_789),
+            &HdbValue::BIGINT(123_456_789),
+        );
     }
 
     #[test]

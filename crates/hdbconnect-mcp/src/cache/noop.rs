@@ -19,6 +19,7 @@ pub struct NoopCache {
 }
 
 impl NoopCache {
+    /// A cache that never stores anything.
     #[must_use]
     pub fn new() -> Self {
         Self::default()

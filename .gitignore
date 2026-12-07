@@ -58,4 +58,6 @@ credentials.json
 secrets.yaml
 *.pem
 *.key
-.cargo/
+.cargo/*
+!.cargo/audit.toml
+!.cargo/config.toml

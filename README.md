@@ -35,7 +35,7 @@ import polars as pl
 
 # Connect and extract — data flows directly to Polars without copies
 conn = ConnectionBuilder.from_url("hdbsql://user:pass@hana:30015").build()
-df = pl.from_arrow(conn.execute_arrow("""
+df = pl.DataFrame(conn.execute_arrow("""
     SELECT material, plant, SUM(quantity) as total
     FROM sapabap1.mard
     GROUP BY material, plant
@@ -100,6 +100,8 @@ Full DB-API 2.0 compliance with native Arrow integration. No SAP client required
 <summary><strong>Async ETL with connection pooling</strong></summary>
 
 ```python
+import asyncio
+
 from pyhdb_rs.aio import ConnectionPoolBuilder
 import polars as pl
 
@@ -107,13 +109,18 @@ pool = ConnectionPoolBuilder().url("hdbsql://user:pass@hana:30015").max_size(10)
 
 async def extract_sales(region: str) -> pl.DataFrame:
     async with pool.acquire() as conn:
-        return pl.from_arrow(await conn.execute_arrow(f"""
-            SELECT vbeln, erdat, netwr FROM sapabap1.vbak
-            WHERE region = '{region}' AND erdat >= '20240101'
-        """))
+        reader = await conn.execute_arrow(
+            """SELECT vbeln, erdat, netwr FROM sapabap1.vbak
+               WHERE region = ? AND erdat >= '20240101'""",
+            parameters=[region],
+        )
+        return pl.DataFrame(reader)
 
-# Parallel extraction across regions
-results = await asyncio.gather(*[extract_sales(r) for r in ["US", "EU", "APAC"]])
+async def main():
+    # Parallel extraction across regions
+    return await asyncio.gather(*[extract_sales(r) for r in ["US", "EU", "APAC"]])
+
+results = asyncio.run(main())
 ```
 
 </details>
@@ -140,7 +147,7 @@ from pyhdb_rs import ArrowConfig
 config = ArrowConfig(batch_size=50_000)
 reader = conn.execute_arrow("SELECT * FROM sapabap1.mseg", config=config)
 
-for batch in reader:
+for batch in reader.to_pyarrow():
     process_batch(batch)  # Each batch: 50K rows as Arrow RecordBatch
 ```
 
@@ -155,7 +162,7 @@ Production-ready server that exposes SAP HANA to Claude, Cline, Cursor, and any 
 **Why it matters:** Instead of copy-pasting schemas or writing boilerplate queries, let AI discover and query your data directly — with guardrails.
 
 **Security by design:**
-- Read-only mode blocks DML/DDL by default; writes and stored procedures are opt-in, confirmed, and rate-limited
+- Read-only mode blocks DML/DDL by default; writes and stored procedures are opt-in, with confirmation prompts and row limits
 - Row limits prevent data exfiltration
 - OIDC/JWT authentication for enterprise deployments
 - Per-user cache isolation in multi-tenant setups
@@ -164,7 +171,8 @@ Production-ready server that exposes SAP HANA to Claude, Cline, Cursor, and any 
 
 | Tool | What AI can do |
 |------|----------------|
-| `list_tables` | Explore schemas: *"What tables exist in SAPABAP1?"* |
+| `list_schemas` | Find schemas: *"Which schemas can I explore?"* |
+| `list_tables` | Explore tables and views: *"What tables exist in SAPABAP1?"* |
 | `describe_table` | Understand structure: *"Show me VBAK columns"* |
 | `execute_sql` | Query data: *"Get top customers by revenue"* |
 | `execute_dml` | Guarded writes: *"Update this customer's status"* (opt-in, confirmed) |

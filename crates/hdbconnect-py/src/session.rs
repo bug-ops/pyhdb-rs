@@ -1,0 +1,513 @@
+//! State of one database session, shared by connections, cursors, readers and the pool.
+//!
+//! The driver connection is `Clone` with a `&self` API, so no lock is held during I/O:
+//! every operation clones the handle under a short lock. The one exception is a sync fetch,
+//! which holds the lock of its own `ResultSlot` while it reads. Locks are never nested.
+//!
+//! Closing sets the `closed` signal first and then empties the session. Whoever stores a
+//! driver value re-reads the signal afterwards, so no value survives [`Session::close`].
+
+use std::collections::VecDeque;
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+
+use hdbconnect_async::{Connection, HdbResult, HdbReturnValue, PreparedStatement, ResultSet, Row};
+use parking_lot::Mutex;
+use tokio::sync::watch;
+
+use crate::error::PyHdbError;
+use crate::runtime::{InRuntime, block_on};
+use crate::statement::StatementOutcome;
+use crate::tls::TrustDir;
+use crate::types::params::{ParameterBatch, ParameterRow};
+use crate::types::prepared_cache::{CacheStatistics, PreparedStatementCache, StatementCache};
+
+/// Most rows one single-row fetch reads, so that most such fetches need not release the GIL.
+const READ_AHEAD: usize = 256;
+
+/// Rows of a result, one at a time.
+pub trait RowSource: Send {
+    fn next_row(&mut self) -> impl Future<Output = HdbResult<Option<Row>>> + Send;
+}
+
+impl RowSource for ResultSet {
+    async fn next_row(&mut self) -> HdbResult<Option<Row>> {
+        Self::next_row(self).await
+    }
+}
+
+/// A prepared statement taken out of the cache for exclusive use.
+///
+/// Dropping it instead of checking it in evicts it, which is what happens on any error.
+#[derive(Debug)]
+pub struct CheckedOut {
+    sql: String,
+    statement: InRuntime<PreparedStatement>,
+    /// Schema generation at check-out; a later one makes the statement stale.
+    generation: u64,
+}
+
+/// What one execution produced.
+#[derive(Debug)]
+pub struct Executed {
+    pub(crate) outcome: StatementOutcome,
+    /// Held back while the statement's result set is still to be read.
+    pub(crate) statement: Option<CheckedOut>,
+}
+
+/// Unread results of a sync cursor or reader.
+#[derive(Debug)]
+pub struct OpenResult {
+    current: Option<InRuntime<ResultSet>>,
+    /// Read ahead from `current`; an error is kept behind the rows that preceded it.
+    buffered: InRuntime<VecDeque<HdbResult<Row>>>,
+    pending: InRuntime<Vec<HdbReturnValue>>,
+    statement: Option<CheckedOut>,
+}
+
+impl OpenResult {
+    /// The result of one result set.
+    pub(crate) const fn rows(
+        result_set: InRuntime<ResultSet>,
+        statement: Option<CheckedOut>,
+    ) -> Self {
+        Self {
+            current: Some(result_set),
+            buffered: InRuntime::new(VecDeque::new()),
+            pending: InRuntime::new(Vec::new()),
+            statement,
+        }
+    }
+
+    /// The results of a procedure call, positioned on the first result set.
+    pub(crate) fn multiple(
+        values: InRuntime<Vec<HdbReturnValue>>,
+        statement: Option<CheckedOut>,
+    ) -> Self {
+        let mut result = Self {
+            current: None,
+            buffered: InRuntime::new(VecDeque::new()),
+            pending: values,
+            statement,
+        };
+        result.advance();
+        result
+    }
+
+    pub(crate) fn current(&self) -> Option<&ResultSet> {
+        self.current.as_deref()
+    }
+
+    /// Move to the next result set, discarding the rest of the current one.
+    pub(crate) fn advance(&mut self) -> bool {
+        self.buffered.clear();
+        let next = self
+            .pending
+            .iter()
+            .position(|value| matches!(value, HdbReturnValue::ResultSet(_)));
+        self.current = next.and_then(|index| {
+            self.pending
+                .drain(..=index)
+                .next_back()
+                .and_then(|value| value.into_result_set().ok())
+                .map(InRuntime::new)
+        });
+        self.current.is_some()
+    }
+}
+
+impl RowSource for OpenResult {
+    async fn next_row(&mut self) -> HdbResult<Option<Row>> {
+        if let Some(row) = self.buffered.pop_front() {
+            return row.map(Some);
+        }
+        match self.current.as_mut() {
+            Some(result_set) => result_set.next_row().await,
+            None => Ok(None),
+        }
+    }
+}
+
+type ResultSlot = Mutex<Option<OpenResult>>;
+
+/// Owner of a `ResultSlot`; the session can empty the slot at any time by closing.
+#[derive(Debug)]
+pub struct SlotHandle {
+    session: Arc<Session>,
+    slot: Arc<ResultSlot>,
+}
+
+impl SlotHandle {
+    /// Access the open result.
+    pub(crate) fn with<T>(&self, f: impl FnOnce(&mut OpenResult) -> T) -> Result<T, PyHdbError> {
+        let mut guard = self.slot.lock();
+        self.session.ensure_open()?;
+        guard.as_mut().map(f).ok_or_else(no_result_set)
+    }
+
+    /// Read up to `limit` rows; blocks on the network, so release the GIL around it.
+    pub(crate) fn fetch(&self, limit: usize) -> Result<InRuntime<Vec<Row>>, PyHdbError> {
+        let (rows, exhausted) = self.read(async |open| {
+            let mut rows = InRuntime::new(Vec::new());
+            while rows.len() < limit {
+                match open.next_row().await? {
+                    Some(row) => rows.push(row),
+                    None => return Ok::<_, PyHdbError>((rows, true)),
+                }
+            }
+            Ok((rows, false))
+        })??;
+        if exhausted {
+            self.release_statement();
+        }
+        Ok(rows)
+    }
+
+    /// A row that was read ahead, without blocking.
+    pub(crate) fn buffered_row(&self) -> Option<Result<InRuntime<Row>, PyHdbError>> {
+        let mut guard = self.slot.try_lock()?;
+        self.session.ensure_open().ok()?;
+        let row = guard.as_mut()?.buffered.pop_front()?;
+        drop(guard);
+        Some(row.map(InRuntime::new).map_err(PyHdbError::from))
+    }
+
+    /// Read one row and some ahead; blocks on the network, so release the GIL around it.
+    pub(crate) fn fetch_one(&self) -> Result<InRuntime<Option<Row>>, PyHdbError> {
+        let connection = self.session.connection()?;
+        let (row, exhausted) = self.read(async |open| {
+            // Never more than one fetch-size batch, so reading ahead adds no round trips.
+            let fetch_size = usize::try_from(connection.fetch_size().await).unwrap_or(usize::MAX);
+            let ahead = fetch_size.min(READ_AHEAD).saturating_sub(1);
+            let Some(row) = open.next_row().await? else {
+                return Ok::<_, PyHdbError>((InRuntime::new(None), true));
+            };
+            let row = InRuntime::new(Some(row));
+            while open.buffered.len() < ahead && !matches!(open.buffered.back(), Some(Err(_))) {
+                let Some(result_set) = open.current.as_mut() else {
+                    break;
+                };
+                match result_set.next_row().await.transpose() {
+                    Some(next) => open.buffered.push_back(next),
+                    None => return Ok((row, true)),
+                }
+            }
+            Ok((row, false))
+        })??;
+        if exhausted {
+            self.release_statement();
+        }
+        Ok(row)
+    }
+
+    /// Run `f` on the open result while holding the slot.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the lock guards the result set while it is read"
+    )]
+    pub(crate) fn read<T>(
+        &self,
+        f: impl AsyncFnOnce(&mut OpenResult) -> T,
+    ) -> Result<T, PyHdbError> {
+        let mut guard = self.slot.lock();
+        self.session.ensure_open()?;
+        let open = guard
+            .as_mut()
+            .filter(|open| open.current.is_some())
+            .ok_or_else(no_result_set)?;
+        Ok(block_on(f(open)))
+    }
+
+    /// Check the statement back in once its results are consumed.
+    pub(crate) fn release_statement(&self) {
+        let statement = self.slot.lock().as_mut().and_then(|open| {
+            let consumed = !open
+                .pending
+                .iter()
+                .any(|value| matches!(value, HdbReturnValue::ResultSet(_)));
+            consumed.then(|| open.statement.take()).flatten()
+        });
+        if let Some(statement) = statement {
+            self.session.check_in(statement);
+        }
+    }
+}
+
+impl Drop for SlotHandle {
+    fn drop(&mut self) {
+        let open = self.slot.lock().take();
+        if let Some(OpenResult {
+            current,
+            buffered,
+            pending,
+            statement,
+        }) = open
+        {
+            drop((current, buffered, pending));
+            if let Some(statement) = statement {
+                self.session.check_in(statement);
+            }
+        }
+    }
+}
+
+pub fn no_result_set() -> PyHdbError {
+    PyHdbError::programming("no active result set")
+}
+
+/// One database session.
+#[derive(Debug)]
+pub struct Session {
+    closed: watch::Sender<bool>,
+    connection: Mutex<Option<InRuntime<Connection>>>,
+    cache: Mutex<StatementCache>,
+    cache_size: usize,
+    /// Handed to the driver before each statement, so that setting it never blocks.
+    autocommit: AtomicBool,
+    /// Set when a statement may have changed the schema, until the pool resets the session.
+    schema_dirty: AtomicBool,
+    schema_generation: AtomicU64,
+    slots: Mutex<Vec<Weak<ResultSlot>>>,
+    _trust: Option<Arc<TrustDir>>,
+}
+
+impl Session {
+    pub(crate) fn new(
+        connection: Connection,
+        cache_size: usize,
+        trust: Option<Arc<TrustDir>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            closed: watch::Sender::new(false),
+            connection: Mutex::new(Some(InRuntime::new(connection))),
+            cache: Mutex::new(PreparedStatementCache::new(cache_size)),
+            cache_size,
+            autocommit: AtomicBool::new(true),
+            schema_dirty: AtomicBool::new(false),
+            schema_generation: AtomicU64::new(0),
+            slots: Mutex::new(Vec::new()),
+            _trust: trust,
+        })
+    }
+
+    /// A handle to the driver connection, to be used without any lock.
+    pub(crate) fn connection(&self) -> Result<InRuntime<Connection>, PyHdbError> {
+        self.connection
+            .lock()
+            .as_ref()
+            .map(|connection| InRuntime::new(Connection::clone(connection)))
+            .ok_or_else(closed_error)
+    }
+
+    pub(crate) fn autocommit(&self) -> bool {
+        self.autocommit.load(Ordering::SeqCst)
+    }
+
+    /// Takes effect with the next statement.
+    pub(crate) fn set_autocommit(&self, value: bool) -> Result<(), PyHdbError> {
+        self.ensure_open()?;
+        self.autocommit.store(value, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// The connection, configured for sending a statement.
+    async fn statement_connection(&self) -> Result<InRuntime<Connection>, PyHdbError> {
+        let connection = self.connection()?;
+        connection.set_auto_commit(self.autocommit()).await;
+        Ok(connection)
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        *self.closed.borrow()
+    }
+
+    pub(crate) fn ensure_open(&self) -> Result<(), PyHdbError> {
+        if self.is_closed() {
+            Err(closed_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Signal that fires when the session is closed.
+    #[cfg(feature = "async")]
+    pub(crate) fn closed_signal(&self) -> watch::Receiver<bool> {
+        self.closed.subscribe()
+    }
+
+    /// Release every driver handle; the disconnect is sent once running calls finish.
+    ///
+    /// Waits for running sync fetches, so release the GIL around it.
+    pub(crate) fn close(&self) {
+        self.closed.send_replace(true);
+        let connection = self.connection.lock().take();
+        drop(connection);
+        self.clear_cache();
+        let slots = std::mem::take(&mut *self.slots.lock());
+        for slot in slots.iter().filter_map(Weak::upgrade) {
+            let open = slot.lock().take();
+            drop(open);
+        }
+    }
+
+    /// Keep unread results where [`Session::close`] can reach them.
+    pub(crate) fn open_result(
+        self: &Arc<Self>,
+        open: OpenResult,
+    ) -> Result<SlotHandle, PyHdbError> {
+        let slot = Arc::new(Mutex::new(Some(open)));
+        {
+            let mut slots = self.slots.lock();
+            slots.retain(|slot| slot.strong_count() > 0);
+            slots.push(Arc::downgrade(&slot));
+        }
+        let handle = SlotHandle {
+            session: Arc::clone(self),
+            slot,
+        };
+        self.ensure_open()?;
+        Ok(handle)
+    }
+
+    pub(crate) fn cache_stats(&self) -> CacheStatistics {
+        let stats = self.cache.lock().stats();
+        CacheStatistics {
+            capacity: self.cache_size,
+            ..stats
+        }
+    }
+
+    pub(crate) fn clear_cache(&self) {
+        let evicted = self.cache.lock().clear();
+        drop(evicted);
+    }
+
+    /// Cached statements were resolved against the old schema.
+    fn invalidate_cache(&self) {
+        let mut cache = self.cache.lock();
+        self.schema_generation.fetch_add(1, Ordering::SeqCst);
+        cache.invalidate();
+    }
+
+    fn schema_may_have_changed(&self) {
+        self.schema_dirty.store(true, Ordering::SeqCst);
+        self.invalidate_cache();
+    }
+
+    /// Evict statements prepared since a statement may have changed the current schema.
+    #[cfg(feature = "async")]
+    pub(crate) fn reset_schema_state(&self) {
+        if self.schema_dirty.swap(false, Ordering::SeqCst) {
+            self.invalidate_cache();
+        }
+    }
+
+    async fn check_out(
+        &self,
+        connection: &Connection,
+        sql: &str,
+    ) -> Result<CheckedOut, PyHdbError> {
+        let generation = self.schema_generation.load(Ordering::SeqCst);
+        let cached = (self.cache_size > 0)
+            .then(|| self.cache.lock().checkout(sql))
+            .flatten();
+        let statement = match cached {
+            Some(statement) => statement,
+            None => InRuntime::new(connection.prepare(sql).await?),
+        };
+        Ok(CheckedOut {
+            sql: sql.to_owned(),
+            statement,
+            generation,
+        })
+    }
+
+    pub(crate) fn check_in(&self, checked_out: CheckedOut) {
+        if self.cache_size == 0 {
+            return;
+        }
+        let CheckedOut {
+            sql,
+            statement,
+            generation,
+        } = checked_out;
+        let mut cache = self.cache.lock();
+        if generation != self.schema_generation.load(Ordering::SeqCst) || cache.contains(&sql) {
+            return;
+        }
+        let evicted = cache.insert(sql.clone(), statement);
+        let rejected = self.is_closed().then(|| cache.remove(&sql)).flatten();
+        drop(cache);
+        drop((evicted, rejected));
+    }
+
+    fn settle(&self, outcome: StatementOutcome, statement: CheckedOut) -> Executed {
+        if matches!(outcome, StatementOutcome::Success) {
+            self.schema_may_have_changed();
+        }
+        let statement = if outcome.has_result_set() {
+            Some(statement)
+        } else {
+            self.check_in(statement);
+            None
+        };
+        Executed { outcome, statement }
+    }
+
+    /// Execute a statement, preparing it (through the cache) if it has parameters.
+    pub(crate) async fn execute(
+        &self,
+        sql: &str,
+        parameters: Option<&ParameterRow>,
+    ) -> Result<Executed, PyHdbError> {
+        let connection = self.statement_connection().await?;
+        let Some(parameters) = parameters else {
+            let outcome = StatementOutcome::from(connection.statement(sql).await?);
+            if matches!(outcome, StatementOutcome::Success) {
+                self.schema_may_have_changed();
+            }
+            return Ok(Executed {
+                outcome,
+                statement: None,
+            });
+        };
+        let mut checked_out = self.check_out(&connection, sql).await?;
+        let response = checked_out.statement.execute(parameters).await?;
+        Ok(self.settle(response.into(), checked_out))
+    }
+
+    /// Execute one batch.
+    pub(crate) async fn execute_batch(
+        &self,
+        sql: &str,
+        batch: &ParameterBatch,
+    ) -> Result<Executed, PyHdbError> {
+        let connection = self.statement_connection().await?;
+        let mut checked_out = self.check_out(&connection, sql).await?;
+        for row in batch.rows() {
+            checked_out.statement.add_batch(row)?;
+        }
+        let response = checked_out.statement.execute_batch().await?;
+        Ok(self.settle(response.into(), checked_out))
+    }
+}
+
+pub fn closed_error() -> PyHdbError {
+    PyHdbError::operational("connection is closed")
+}
+
+/// Server memory used by the session, in bytes.
+pub async fn server_memory_usage(connection: &Connection) -> u64 {
+    *connection.server_usage().await.server_memory_usage()
+}
+
+/// Accumulated server processing time of the session, in microseconds.
+pub async fn server_processing_time(connection: &Connection) -> u64 {
+    let micros = connection
+        .server_usage()
+        .await
+        .accum_proc_time()
+        .as_micros();
+    u64::try_from(micros).unwrap_or(u64::MAX)
+}

@@ -10,6 +10,23 @@ use std::collections::hash_map::DefaultHasher;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 
+/// Identifier of the keys that stand for a whole list.
+const ALL: &str = "_all";
+
+/// Keep a caller's text within one `:` separated component of a key.
+fn component(text: &str) -> String {
+    text.replace('\\', "\\\\").replace(':', "\\:")
+}
+
+/// A schema, kept apart from [`ALL`] so that its position cannot be mistaken.
+fn schema_component(schema: &str) -> String {
+    if schema == ALL {
+        format!("\\{ALL}")
+    } else {
+        component(schema)
+    }
+}
+
 /// Cache key namespace for tool categorization
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CacheNamespace {
@@ -28,6 +45,7 @@ pub enum CacheNamespace {
 }
 
 impl CacheNamespace {
+    /// Prefix of the keys in this namespace.
     #[must_use]
     pub const fn as_str(&self) -> &'static str {
         match self {
@@ -70,8 +88,8 @@ impl CacheKey {
     pub fn table_schema(schema: Option<&str>, table: &str) -> Self {
         Self {
             namespace: CacheNamespace::TableSchema,
-            schema: schema.map(str::to_uppercase),
-            identifier: table.to_uppercase(),
+            schema: schema.map(str::to_string),
+            identifier: table.to_string(),
             variant: None,
             user_id: None,
         }
@@ -82,8 +100,8 @@ impl CacheKey {
     pub fn table_list(schema: Option<&str>) -> Self {
         Self {
             namespace: CacheNamespace::TableList,
-            schema: schema.map(str::to_uppercase),
-            identifier: "_all".to_string(),
+            schema: schema.map(str::to_string),
+            identifier: ALL.to_string(),
             variant: None,
             user_id: None,
         }
@@ -94,8 +112,8 @@ impl CacheKey {
     pub fn procedure_schema(schema: Option<&str>, procedure: &str) -> Self {
         Self {
             namespace: CacheNamespace::ProcedureSchema,
-            schema: schema.map(str::to_uppercase),
-            identifier: procedure.to_uppercase(),
+            schema: schema.map(str::to_string),
+            identifier: procedure.to_string(),
             variant: None,
             user_id: None,
         }
@@ -106,9 +124,9 @@ impl CacheKey {
     pub fn procedure_list(schema: Option<&str>, pattern: Option<&str>) -> Self {
         Self {
             namespace: CacheNamespace::ProcedureList,
-            schema: schema.map(str::to_uppercase),
-            identifier: "_all".to_string(),
-            variant: pattern.map(str::to_uppercase),
+            schema: schema.map(str::to_string),
+            identifier: ALL.to_string(),
+            variant: pattern.map(str::to_string),
             user_id: None,
         }
     }
@@ -178,7 +196,7 @@ impl CacheKey {
     pub fn namespace_prefix(&self) -> String {
         self.schema.as_ref().map_or_else(
             || self.namespace.as_str().to_string(),
-            |s| format!("{}:{}", self.namespace.as_str(), s),
+            |s| format!("{}:{}", self.namespace.as_str(), schema_component(s)),
         )
     }
 
@@ -188,17 +206,23 @@ impl CacheKey {
         let mut parts = vec![self.namespace.as_str().to_string()];
 
         if let Some(ref schema) = self.schema {
-            parts.push(schema.clone());
+            parts.push(schema_component(schema));
         }
 
-        parts.push(self.identifier.clone());
+        // The query identifier is generated here and holds its own separator.
+        if self.namespace == CacheNamespace::QueryResult {
+            parts.push(self.identifier.clone());
+        } else {
+            parts.push(component(&self.identifier));
+        }
 
         if let Some(ref variant) = self.variant {
-            parts.push(variant.clone());
+            parts.push(component(variant));
         }
 
+        // No component can produce a lone backslash, so the marker cannot be forged.
         if let Some(ref user) = self.user_id {
-            parts.push(format!("u:{user}"));
+            parts.push(format!("\\u:{}", component(user)));
         }
 
         parts.join(":")
@@ -216,22 +240,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn different_components_never_share_a_key() {
+        let keys = [
+            CacheKey::table_schema(Some("a:b"), "c"),
+            CacheKey::table_schema(Some("a"), "b:c"),
+            CacheKey::table_schema(Some("a\\"), "b:c"),
+            CacheKey::table_schema(Some("a\\:b"), "c"),
+            CacheKey::procedure_list(Some("_all"), None),
+            CacheKey::procedure_list(None, Some("_all")),
+            CacheKey::procedure_list(Some("s"), Some("p:u:x")),
+            CacheKey::procedure_list(Some("s"), Some("p")).with_user(Some("x")),
+        ];
+        let strings: std::collections::HashSet<_> =
+            keys.iter().map(CacheKey::to_key_string).collect();
+        assert_eq!(strings.len(), keys.len(), "{strings:?}");
+    }
+
+    #[test]
     fn test_table_schema_key() {
         let key = CacheKey::table_schema(Some("myschema"), "users");
         assert_eq!(key.namespace(), CacheNamespace::TableSchema);
-        assert_eq!(key.to_key_string(), "tbl_schema:MYSCHEMA:USERS");
+        assert_eq!(key.to_key_string(), "tbl_schema:myschema:users");
     }
 
     #[test]
     fn test_table_schema_key_no_schema() {
         let key = CacheKey::table_schema(None, "users");
-        assert_eq!(key.to_key_string(), "tbl_schema:USERS");
+        assert_eq!(key.to_key_string(), "tbl_schema:users");
     }
 
     #[test]
     fn test_table_list_key() {
         let key = CacheKey::table_list(Some("myschema"));
-        assert_eq!(key.to_key_string(), "tbl_list:MYSCHEMA:_all");
+        assert_eq!(key.to_key_string(), "tbl_list:myschema:_all");
     }
 
     #[test]
@@ -243,19 +284,19 @@ mod tests {
     #[test]
     fn test_procedure_schema_key() {
         let key = CacheKey::procedure_schema(Some("app"), "my_proc");
-        assert_eq!(key.to_key_string(), "proc_schema:APP:MY_PROC");
+        assert_eq!(key.to_key_string(), "proc_schema:app:my_proc");
     }
 
     #[test]
     fn test_procedure_list_key() {
         let key = CacheKey::procedure_list(Some("app"), None);
-        assert_eq!(key.to_key_string(), "proc_list:APP:_all");
+        assert_eq!(key.to_key_string(), "proc_list:app:_all");
     }
 
     #[test]
     fn test_procedure_list_key_with_pattern() {
         let key = CacheKey::procedure_list(Some("app"), Some("get%"));
-        assert_eq!(key.to_key_string(), "proc_list:APP:_all:GET%");
+        assert_eq!(key.to_key_string(), "proc_list:app:_all:get%");
     }
 
     #[test]
@@ -347,7 +388,7 @@ mod tests {
     #[test]
     fn test_namespace_prefix_with_schema() {
         let key = CacheKey::table_schema(Some("myschema"), "users");
-        assert_eq!(key.namespace_prefix(), "tbl_schema:MYSCHEMA");
+        assert_eq!(key.namespace_prefix(), "tbl_schema:myschema");
     }
 
     #[test]
@@ -359,14 +400,15 @@ mod tests {
     #[test]
     fn test_display_impl() {
         let key = CacheKey::table_schema(Some("test"), "users");
-        assert_eq!(format!("{key}"), "tbl_schema:TEST:USERS");
+        assert_eq!(format!("{key}"), "tbl_schema:test:users");
     }
 
     #[test]
-    fn test_key_equality() {
-        let key1 = CacheKey::table_schema(Some("test"), "users");
-        let key2 = CacheKey::table_schema(Some("TEST"), "USERS");
-        assert_eq!(key1, key2);
+    fn names_differing_in_case_have_their_own_entries() {
+        let key = CacheKey::table_schema(Some("test"), "users");
+        assert_eq!(key, CacheKey::table_schema(Some("test"), "users"));
+        assert_ne!(key, CacheKey::table_schema(Some("test"), "USERS"));
+        assert_ne!(key, CacheKey::table_schema(Some("TEST"), "users"));
     }
 
     #[test]

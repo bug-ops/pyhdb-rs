@@ -3,11 +3,14 @@
 //! Provides OIDC discovery and token validation using `openidconnect` types directly.
 //! Custom claims are implemented via `AdditionalClaims` trait.
 
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use openidconnect::core::CoreProviderMetadata;
-use openidconnect::{ClientId, ClientSecret, IssuerUrl};
+use openidconnect::{
+    AsyncHttpClient, ClientId, ClientSecret, HttpRequest, HttpResponse, IssuerUrl,
+};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -16,13 +19,16 @@ use super::claims::AuthenticatedUser;
 use super::config::JwtConfig;
 use super::error::{AuthError, Result};
 use super::jwt::JwtValidator;
+use crate::Cause;
 
 /// Custom claims for tenant and role information.
 /// Standard claims (sub, iss, aud, exp, etc.) are accessed via `CoreIdTokenClaims` methods.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TenantClaims {
+    /// Tenant the user belongs to.
     #[serde(default)]
     pub tenant_id: Option<String>,
+    /// Roles of the user.
     #[serde(default)]
     pub roles: Option<Vec<String>>,
 }
@@ -51,9 +57,13 @@ pub struct OidcConfig {
 }
 
 impl OidcConfig {
+    /// Settings for the provider at `issuer`.
     pub fn new(issuer: &str, client_id: &str) -> Result<Self> {
-        let issuer_url = IssuerUrl::new(issuer.to_string())
-            .map_err(|e| AuthError::Config(format!("Invalid issuer URL: {e}")))?;
+        let issuer_url =
+            IssuerUrl::new(issuer.to_string()).map_err(|e| AuthError::InvalidSetting {
+                setting: "issuer URL",
+                cause: Cause::new(e),
+            })?;
 
         Ok(Self {
             issuer_url,
@@ -65,18 +75,21 @@ impl OidcConfig {
         })
     }
 
+    /// Authenticate to the provider with this client secret.
     #[must_use]
     pub fn with_client_secret(mut self, secret: String) -> Self {
         self.client_secret = Some(ClientSecret::new(secret));
         self
     }
 
+    /// Accept tokens for these audiences.
     #[must_use]
     pub fn with_audience(mut self, audience: Vec<String>) -> Self {
         self.audience = audience;
         self
     }
 
+    /// Require or skip the nonce check of ID tokens.
     #[must_use]
     pub const fn with_nonce_verification(mut self, verify: bool) -> Self {
         self.verify_nonce = verify;
@@ -86,8 +99,7 @@ impl OidcConfig {
     /// Convert to `JwtConfig` for use with `JwtValidator`
     #[must_use]
     pub fn to_jwt_config(&self) -> JwtConfig {
-        let issuer = url::Url::parse(self.issuer_url.as_str())
-            .unwrap_or_else(|_| url::Url::parse("https://example.com").unwrap());
+        let issuer = self.issuer_url.url().clone();
 
         JwtConfig {
             issuer,
@@ -101,8 +113,55 @@ impl OidcConfig {
     }
 }
 
+/// Failure of an HTTP exchange with the OIDC provider.
+#[derive(Debug, thiserror::Error)]
+enum OidcHttpError {
+    #[error(transparent)]
+    Transport(#[from] reqwest::Error),
+    #[error(transparent)]
+    Response(#[from] openidconnect::http::Error),
+}
+
+/// Adapts the workspace `reqwest` client to `openidconnect`, whose bundled client needs `ring`.
+struct OidcHttpClient(reqwest::Client);
+
+impl OidcHttpClient {
+    fn new() -> Result<Self> {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            // Following redirects would expose discovery to SSRF.
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map(Self)
+            .map_err(|e| AuthError::InvalidSetting {
+                setting: "HTTP client",
+                cause: Cause::new(e),
+            })
+    }
+
+    async fn send(&self, request: HttpRequest) -> std::result::Result<HttpResponse, OidcHttpError> {
+        let response = self.0.execute(request.try_into()?).await?;
+        let mut builder = openidconnect::http::Response::builder()
+            .status(response.status())
+            .version(response.version());
+        for (name, value) in response.headers() {
+            builder = builder.header(name, value);
+        }
+        Ok(builder.body(response.bytes().await?.to_vec())?)
+    }
+}
+
+impl<'c> AsyncHttpClient<'c> for OidcHttpClient {
+    type Error = OidcHttpError;
+    type Future =
+        Pin<Box<dyn Future<Output = std::result::Result<HttpResponse, Self::Error>> + Send + 'c>>;
+
+    fn call(&'c self, request: HttpRequest) -> Self::Future {
+        Box::pin(self.send(request))
+    }
+}
+
 /// OIDC client wrapper providing JWKS discovery.
-/// Uses `openidconnect::reqwest::Client` internally (re-exported reqwest 0.12.x).
 pub struct OidcClient {
     config: OidcConfig,
     jwt_validator: JwtValidator,
@@ -122,22 +181,20 @@ impl OidcClient {
     pub async fn discover(config: OidcConfig) -> Result<Self> {
         tracing::info!(issuer = %config.issuer_url, "Discovering OIDC provider");
 
-        // Use the reqwest client that openidconnect re-exports to avoid version conflicts
-        let http_client = openidconnect::reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .redirect(openidconnect::reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| AuthError::Config(format!("Failed to create HTTP client: {e}")))?;
+        let http_client = OidcHttpClient::new()?;
 
         let provider_metadata =
             CoreProviderMetadata::discover_async(config.issuer_url.clone(), &http_client)
                 .await
-                .map_err(|e| AuthError::DiscoveryFailed(e.to_string()))?;
+                .map_err(|e| AuthError::DiscoveryFailed(Cause::new(e)))?;
 
         // Get JWKS URI from provider metadata
         let jwks_endpoint = provider_metadata.jwks_uri().clone();
-        let jwks_endpoint_url = url::Url::parse(jwks_endpoint.as_str())
-            .map_err(|e| AuthError::Config(format!("Invalid JWKS URI: {e}")))?;
+        let jwks_endpoint_url =
+            url::Url::parse(jwks_endpoint.as_str()).map_err(|e| AuthError::InvalidSetting {
+                setting: "JWKS URI",
+                cause: Cause::new(e),
+            })?;
 
         // Create JWT config with discovered JWKS URI
         let mut jwt_config = config.to_jwt_config();
@@ -218,8 +275,12 @@ impl std::fmt::Debug for CachedOidcClient {
 }
 
 impl CachedOidcClient {
+    /// A client that rediscovers the provider every `refresh_interval`.
     #[must_use]
-    #[allow(clippy::missing_const_for_fn)]
+    #[expect(
+        clippy::missing_const_for_fn,
+        reason = "const is not part of the public contract"
+    )]
     pub fn new(config: OidcConfig, refresh_interval: Duration) -> Self {
         Self {
             client: RwLock::new(None),
@@ -305,14 +366,39 @@ impl From<&IdTokenClaims> for AuthenticatedUser {
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     use super::*;
+
+    #[tokio::test]
+    async fn http_client_returns_redirects_unfollowed() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _read = socket.read(&mut [0; 1024]).await.unwrap();
+            socket
+                .write_all(b"HTTP/1.1 302 Found\r\nlocation: /x\r\ncontent-length: 2\r\n\r\nhi")
+                .await
+                .unwrap();
+        });
+        let request = openidconnect::http::Request::get(format!("http://{address}/"))
+            .body(Vec::new())
+            .unwrap();
+
+        let response = OidcHttpClient::new().unwrap().call(request).await.unwrap();
+
+        assert_eq!(response.status(), 302);
+        assert_eq!(response.headers()["location"], "/x");
+        assert_eq!(response.body(), b"hi");
+    }
 
     #[test]
     fn test_oidc_config_new() {
         let config = OidcConfig::new("https://auth.example.com", "my-client-id").unwrap();
         assert_eq!(config.issuer_url.as_str(), "https://auth.example.com");
         assert!(config.client_secret.is_none());
-        assert!(config.audience.is_empty());
+        assert_eq!(config.audience, [] as [String; 0]);
     }
 
     #[test]
@@ -357,7 +443,7 @@ mod tests {
 
     #[test]
     fn test_tenant_claims_deserialize_minimal() {
-        let json = r#"{}"#;
+        let json = r"{}";
         let claims: TenantClaims = serde_json::from_str(json).unwrap();
         assert!(claims.tenant_id.is_none());
         assert!(claims.roles.is_none());

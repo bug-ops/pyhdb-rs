@@ -4,15 +4,15 @@ use pyo3::prelude::*;
 use pyo3::types::{PyByteArray, PyBytes, PyFloat, PyInt, PySequence, PyString};
 use serde::{Serialize, Serializer};
 
+use super::cache::{get_date_cls, get_datetime_cls, get_decimal_cls, get_time_cls};
 use crate::error::PyHdbError;
-use crate::types::{get_date_cls, get_datetime_cls, get_decimal_cls, get_time_cls};
 
 /// One bound SQL parameter.
 ///
 /// `Serialize` is implemented by hand: a derived `Vec<u8>` serializes as a
 /// sequence, which the driver flattens into one parameter per byte.
 #[derive(Debug, Clone)]
-pub enum SerializableValue {
+pub enum SqlValue {
     Null,
     Bool(bool),
     Int(i64),
@@ -21,7 +21,7 @@ pub enum SerializableValue {
     Bytes(Vec<u8>),
 }
 
-impl Serialize for SerializableValue {
+impl Serialize for SqlValue {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
             Self::Null => serializer.serialize_none(),
@@ -34,22 +34,47 @@ impl Serialize for SerializableValue {
     }
 }
 
-/// Convert Python parameters (tuple/list) to serializable values.
-pub fn convert_to_serializable(params: &Bound<'_, PyAny>) -> PyResult<Vec<SerializableValue>> {
-    let sequence = params.cast::<PySequence>()?;
-    (0..sequence.len()?)
-        .map(|i| python_to_serializable(&sequence.get_item(i)?))
-        .collect()
+/// The values of one execution, in placeholder order.
+#[derive(Debug, Clone)]
+pub struct ParameterRow(Vec<SqlValue>);
+
+impl Serialize for ParameterRow {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
 }
 
-/// Convert a sequence of parameter tuples/lists for batch execution.
-pub fn convert_to_serializable_batch(
-    seq: &Bound<'_, PyAny>,
-) -> PyResult<Vec<Vec<SerializableValue>>> {
-    let sequence = seq.cast::<PySequence>()?;
-    (0..sequence.len()?)
-        .map(|i| convert_to_serializable(&sequence.get_item(i)?))
-        .collect()
+impl ParameterRow {
+    /// Convert a Python sequence; nothing has been sent to the server if this fails.
+    pub(crate) fn from_python(params: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let sequence = params.cast::<PySequence>()?;
+        (0..sequence.len()?)
+            .map(|i| python_to_sql(&sequence.get_item(i)?))
+            .collect::<PyResult<_>>()
+            .map(Self)
+    }
+
+    pub(crate) const fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+/// The rows of one `executemany`.
+#[derive(Debug, Clone)]
+pub struct ParameterBatch(Vec<ParameterRow>);
+
+impl ParameterBatch {
+    pub(crate) fn from_python(rows: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let sequence = rows.cast::<PySequence>()?;
+        (0..sequence.len()?)
+            .map(|i| ParameterRow::from_python(&sequence.get_item(i)?))
+            .collect::<PyResult<_>>()
+            .map(Self)
+    }
+
+    pub(crate) fn rows(&self) -> &[ParameterRow] {
+        &self.0
+    }
 }
 
 /// Format a `datetime.datetime`; aware values are converted to UTC.
@@ -100,46 +125,47 @@ fn format_time(obj: &Bound<'_, PyAny>) -> PyResult<String> {
     Ok(format!("{hour:02}:{minute:02}:{second:02}"))
 }
 
-/// Convert a single Python value to a serializable value.
-fn python_to_serializable(obj: &Bound<'_, PyAny>) -> PyResult<SerializableValue> {
+/// Convert a single Python value.
+fn python_to_sql(obj: &Bound<'_, PyAny>) -> PyResult<SqlValue> {
     if obj.is_none() {
-        return Ok(SerializableValue::Null);
+        return Ok(SqlValue::Null);
     }
     let py = obj.py();
 
     // datetime before date: datetime is a subclass of date
     if obj.is_instance(get_datetime_cls(py)?.as_any())? {
-        return Ok(SerializableValue::String(format_datetime(obj)?));
+        return Ok(SqlValue::String(format_datetime(obj)?));
     }
     if obj.is_instance(get_date_cls(py)?.as_any())? {
         let year: i32 = obj.getattr("year")?.extract()?;
         let month: u32 = obj.getattr("month")?.extract()?;
         let day: u32 = obj.getattr("day")?.extract()?;
-        return Ok(SerializableValue::String(format!(
-            "{year:04}-{month:02}-{day:02}"
-        )));
+        return Ok(SqlValue::String(format!("{year:04}-{month:02}-{day:02}")));
     }
     if obj.is_instance(get_time_cls(py)?.as_any())? {
-        return Ok(SerializableValue::String(format_time(obj)?));
+        return Ok(SqlValue::String(format_time(obj)?));
     }
     if obj.is_instance(get_decimal_cls(py)?.as_any())? {
-        return Ok(SerializableValue::String(obj.str()?.extract()?));
+        return Ok(SqlValue::String(obj.str()?.extract()?));
     }
     // bool before int: bool is a subclass of int
     if let Ok(b) = obj.extract::<bool>() {
-        return Ok(SerializableValue::Bool(b));
+        return Ok(SqlValue::Bool(b));
     }
     if obj.is_instance_of::<PyInt>() {
-        return Ok(SerializableValue::Int(obj.extract()?));
+        return obj
+            .extract()
+            .map(SqlValue::Int)
+            .map_err(|_| PyHdbError::data("integer is outside the 64-bit range").into());
     }
     if obj.is_instance_of::<PyFloat>() {
-        return Ok(SerializableValue::Float(obj.extract()?));
+        return Ok(SqlValue::Float(obj.extract()?));
     }
     if obj.is_instance_of::<PyString>() {
-        return Ok(SerializableValue::String(obj.extract()?));
+        return Ok(SqlValue::String(obj.extract()?));
     }
     if obj.is_instance_of::<PyBytes>() || obj.is_instance_of::<PyByteArray>() {
-        return Ok(SerializableValue::Bytes(obj.extract()?));
+        return Ok(SqlValue::Bytes(obj.extract()?));
     }
 
     Err(PyHdbError::data(format!(

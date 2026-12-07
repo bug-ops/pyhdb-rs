@@ -6,7 +6,7 @@ tags:
   - tasks
   - python/async
 created: 2026-12-07
-status: draft
+status: permanent
 related:
   - "[[001-async-cursor-parameter-binding/spec|spec]]"
   - "[[001-async-cursor-parameter-binding/plan|plan]]"
@@ -15,15 +15,15 @@ related:
 # Implementation Tasks: Async parameter binding (#267)
 
 > [!note]
-> The sync defects #260, #261 and #265 are fixed (#336). The converter now lives in `cursor/params.rs`; async parameter binding itself is not implemented.
+> Implemented in the backlog sweep and verified with the HANA stand-in. Live HANA verification is pending (#354).
 
 ## Progress
 
-- [ ] T001: shared parameter converter
-- [ ] T002: async execute and executemany
-- [ ] T003: callproc
-- [ ] T004: execute_arrow parameters
-- [ ] T005: stubs, docs, changelog
+- [x] T001: shared parameter converter
+- [x] T002: async execute and executemany
+- [x] T003: callproc
+- [x] T004: execute_arrow parameters
+- [x] T005: stubs, docs, changelog
 
 ```mermaid
 graph TD
@@ -37,7 +37,7 @@ graph TD
 
 **Spec reference**: FR-005, FR-006 (#265)
 **Acceptance criteria**:
-- [ ] Converter and `CALL` builder shared by sync and async, with `ParameterRow` and `ParameterBatch`
+- [x] Converter and `CALL` builder shared by sync and async, with `ParameterRow` and `ParameterBatch`
 - [x] `bytes` serializes as one binary value
 **Dependencies**: #260, #261
 **Files**: `crates/hdbconnect-py/src/types/params.rs`, `cursor/wrapper.rs`, `utils/`
@@ -47,8 +47,8 @@ graph TD
 
 **Spec reference**: FR-001, FR-002, FR-007
 **Acceptance criteria**:
-- [ ] Works on direct and pooled connections
-- [ ] `rowcount` and `description` update together and reset on failure
+- [x] Works on direct and pooled connections
+- [x] `rowcount` and `description` update together and reset on failure
 **Dependencies**: T001
 **Files**: `async_support/common.rs`, `async_support/cursor.rs`
 **Complexity**: medium
@@ -57,7 +57,7 @@ graph TD
 
 **Spec reference**: FR-003
 **Acceptance criteria**:
-- [ ] Inputs bound and returned unchanged
+- [x] Inputs bound and returned unchanged
 **Dependencies**: T002
 **Files**: `async_support/cursor.rs`
 **Complexity**: low
@@ -66,7 +66,7 @@ graph TD
 
 **Spec reference**: FR-004, NFR-COM-001
 **Acceptance criteria**:
-- [ ] Keyword-only `parameters` on both connection kinds; positional `config` unchanged
+- [x] Keyword-only `parameters` on both connection kinds; positional `config` unchanged
 **Dependencies**: T001
 **Files**: `async_support/connection.rs`, `async_support/pool.rs`
 **Complexity**: low
@@ -75,8 +75,8 @@ graph TD
 
 **Spec reference**: FR-008, SC-004
 **Acceptance criteria**:
-- [ ] `mypy` accepts the new signatures
-- [ ] CHANGELOG updated
+- [x] `mypy` accepts the new signatures
+- [x] CHANGELOG updated
 **Dependencies**: T003, T004
 **Complexity**: low
 

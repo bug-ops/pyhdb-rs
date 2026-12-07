@@ -1,18 +1,25 @@
 //! Pool of HANA sessions shared by all tool calls.
 
+use std::borrow::Cow;
 use std::future::Future;
+use std::num::NonZeroUsize;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use deadpool::managed::{self, Metrics, RecycleError, RecycleResult};
-use hdbconnect_async::{Connection, HdbError};
+use hdbconnect_async::{ConnectParamsBuilder, Connection, HdbError, IntoConnectParamsBuilder};
+use percent_encoding::percent_decode_str;
+use url::Url;
 
-use crate::Error;
+use crate::trust::ConnectTarget;
+use crate::{ConfigError, Error};
 
 const DISCONNECT_GRACE: Duration = Duration::from_secs(1);
 
+/// Pool of HANA sessions.
 pub type Pool = managed::Pool<ConnectionManager>;
+/// A session borrowed from the [`Pool`].
 pub type PooledConnection = managed::Object<ConnectionManager>;
 
 /// A checked out connection that knows whether it may be reused.
@@ -103,15 +110,10 @@ async fn track<T>(
     result
 }
 
+/// Opens the pooled connections.
 #[derive(Debug)]
 pub struct ConnectionManager {
-    url: String,
-}
-
-impl ConnectionManager {
-    pub const fn new(url: String) -> Self {
-        Self { url }
-    }
+    target: ConnectTarget,
 }
 
 impl managed::Manager for ConnectionManager {
@@ -119,7 +121,10 @@ impl managed::Manager for ConnectionManager {
     type Error = HdbError;
 
     async fn create(&self) -> Result<Connection, HdbError> {
-        Connection::new(self.url.clone()).await
+        let url = self.target.url().map_err(|e| HdbError::ConnParams {
+            source: Box::new(e),
+        })?;
+        Connection::new(connect_params(&url)?).await
     }
 
     async fn recycle(&self, connection: &mut Connection, _: &Metrics) -> RecycleResult<HdbError> {
@@ -128,6 +133,34 @@ impl managed::Manager for ConnectionManager {
         }
         Ok(())
     }
+}
+
+/// Parameters for `url`; the driver would pass user and password on still percent-encoded.
+fn connect_params(url: &str) -> Result<ConnectParamsBuilder, HdbError> {
+    fn invalid(e: impl std::error::Error + Send + Sync + 'static) -> HdbError {
+        HdbError::ConnParams {
+            source: Box::new(e),
+        }
+    }
+    let url = Url::parse(url).map_err(invalid)?;
+    let user = percent_decode_str(url.username())
+        .decode_utf8()
+        .map_err(invalid)?
+        .into_owned();
+    let password = url
+        .password()
+        .map(|password| percent_decode_str(password).decode_utf8())
+        .transpose()
+        .map_err(invalid)?
+        .map(Cow::into_owned);
+    let mut params = url.into_connect_params_builder()?;
+    if !user.is_empty() {
+        params.dbuser(user);
+    }
+    if let Some(password) = password {
+        params.password(password);
+    }
+    Ok(params)
 }
 
 /// Make `aws-lc-rs` the process-wide rustls provider, with post-quantum key exchange.
@@ -151,16 +184,38 @@ pub fn install_crypto_provider() {
     }
 }
 
-pub fn create_pool(url: String, max_size: usize) -> Pool {
+/// Create the connection pool. No connection is opened yet.
+///
+/// Certificates named by `tls_certificate_dir` or `tls_certificate_env` may be PEM or
+/// DER; they are read now.
+///
+/// # Errors
+///
+/// [`Error::Config`] if a certificate source cannot be read or holds no certificate.
+///
+/// # Examples
+///
+/// ```
+/// use std::num::NonZeroUsize;
+///
+/// let url = "hdbsql://user:password@localhost:30015";
+/// let pool = hdbconnect_mcp::create_pool(url, NonZeroUsize::MIN)?;
+/// assert_eq!(pool.status().max_size, 1);
+/// # Ok::<(), hdbconnect_mcp::Error>(())
+/// ```
+pub fn create_pool(url: &str, max_size: NonZeroUsize) -> crate::Result<Pool> {
     install_crypto_provider();
-    Pool::builder(ConnectionManager::new(url))
-        .max_size(max_size)
+    let manager = ConnectionManager {
+        target: ConnectTarget::new(url)?,
+    };
+    Pool::builder(manager)
+        .max_size(max_size.get())
         .wait_timeout(Some(Duration::from_secs(10)))
         .create_timeout(Some(Duration::from_secs(30)))
         .recycle_timeout(Some(Duration::from_secs(5)))
         .runtime(deadpool::Runtime::Tokio1)
         .build()
-        .expect("Failed to create connection pool")
+        .map_err(|e| ConfigError::unusable("cannot create the connection pool", e).into())
 }
 
 /// Close the pool and give the driver time to send its disconnect requests.
@@ -174,7 +229,8 @@ pub fn create_pool(url: String, max_size: usize) -> Pool {
 /// ```
 /// # let runtime = tokio::runtime::Runtime::new().unwrap();
 /// # runtime.block_on(async {
-/// let pool = hdbconnect_mcp::create_pool("hdbsql://user:password@localhost:30015".into(), 2);
+/// let url = "hdbsql://user:password@localhost:30015";
+/// let pool = hdbconnect_mcp::create_pool(url, std::num::NonZeroUsize::MIN).unwrap();
 /// hdbconnect_mcp::close_pool(&pool).await;
 /// assert!(pool.is_closed());
 /// # });
@@ -201,11 +257,27 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn credentials_reach_the_driver_unencoded() {
+        for password in ["p@ss:w/rd #?", "100%1", "a%41b", "ключ"] {
+            let config = crate::ConfigBuilder::new()
+                .connection_url("hdbsql://old@localhost:30015".parse().unwrap())
+                .credential_overrides(Some("us@%41r".into()), Some(password.into()))
+                .build()
+                .unwrap();
+            let params = connect_params(config.connection_url.as_str()).unwrap();
+            assert_eq!(params.get_dbuser(), Some("us@%41r"));
+            assert_eq!(params.get_password().unwrap().unsecure(), password);
+        }
+        let params = connect_params("hdbsql://u:p%40ss@localhost:30015").unwrap();
+        assert_eq!(params.get_password().unwrap().unsecure(), "p@ss");
+    }
+
     #[tokio::test]
     async fn only_completed_requests_leave_the_session_reusable() {
         let abandoned = AtomicBool::new(false);
         track(&abandoned, async { Ok(()) }).await.unwrap();
-        let failed = track::<()>(&abandoned, async { Err(Error::PoolExhausted) }).await;
+        let failed = track::<()>(&abandoned, async { Err(Error::DmlCancelled) }).await;
         assert!(failed.is_err() && !abandoned.load(Ordering::Relaxed));
 
         let hanging = track::<()>(&abandoned, std::future::pending());
@@ -229,5 +301,17 @@ mod tests {
         install_crypto_provider();
         let provider = rustls::crypto::CryptoProvider::get_default().unwrap();
         assert_eq!(provider.kx_groups[0].name(), NamedGroup::X25519MLKEM768);
+    }
+}
+
+#[cfg(test)]
+mod debug_tests {
+    use super::*;
+
+    #[test]
+    fn connection_manager_debug_hides_the_password() {
+        let target = ConnectTarget::new("hdbsql://user:s3cr3t@host:30015").unwrap();
+        let text = format!("{:?}", ConnectionManager { target });
+        assert!(!text.contains("s3cr3t"), "{text}");
     }
 }

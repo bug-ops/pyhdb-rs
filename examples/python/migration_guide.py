@@ -8,7 +8,7 @@ import asyncio
 
 import pyhdb_rs
 from pyhdb_rs import ConnectionBuilder, CursorHoldability, TlsConfig
-from pyhdb_rs.aio import AsyncConnectionBuilder, ConnectionPoolBuilder, connect, create_pool
+from pyhdb_rs.aio import AsyncConnectionBuilder, ConnectionPoolBuilder, connect
 
 
 def old_vs_new_connection():
@@ -168,13 +168,8 @@ async def pool_builder_new():
     print("\n6. NEW: Connection Pool Builder")
     print("-" * 50)
 
-    # OLD STYLE (still works)
-    print("Old style (v0.2.x - still works):")
-    pool_old = create_pool("hdbsql://user:pass@host:30015", max_size=10)
-    print("  pool = create_pool('hdbsql://user:pass@host:30015', max_size=10)")
-
     # NEW STYLE (recommended)
-    print("\nNew style (v0.3.0 - recommended):")
+    print("v0.3.0 builds pools with ConnectionPoolBuilder:")
     pool_new = (
         ConnectionPoolBuilder()
         .url("hdbsql://user:pass@host:30015")
@@ -255,7 +250,7 @@ async def main():
 
     print("\n" + "=" * 50)
     print("Summary:")
-    print("  - Old APIs still work (backwards compatible)")
+    print("  - Old connection APIs still work")
     print("  - New builder APIs provide more flexibility")
     print("  - TLS, cursor holdability, and network groups are new features")
     print("  - statement_cache_size removed from async connect()")

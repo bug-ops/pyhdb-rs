@@ -18,7 +18,7 @@ related:
 > [!info] Metadata
 > **Baseline**: version 0.5.0, commit bc9eea8
 > **Nature**: requirements state intended behavior. Implementation status is not asserted except where section 7 lists a gap.
-> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA.
+> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA. The backlog sweep delta (`changes/archive/2026-12-07-p0-p3-backlog-sweep.md`) is applied with the same level of evidence.
 
 ## 1. Overview
 
@@ -60,7 +60,7 @@ THE SYSTEM SHALL provide the tools listed in section 5 with typed input schemas,
 
 ### FR-002
 
-WHILE read-only mode is on (default) THE SYSTEM SHALL execute only operations positively established not to change database state, permissions or server resources.
+WHILE read-only mode is on (default) THE SYSTEM SHALL execute only operations positively established not to change database state, permissions or server resources. Only query statements are accepted.
 
 **Priority**: must
 
@@ -108,7 +108,7 @@ WHEN a result value is returned THE SYSTEM SHALL encode it as JSON that preserve
 
 ### FR-010
 
-WHEN a procedure is called THE SYSTEM SHALL bind parameters by declared name, return result sets and OUT values, and end with the connection in its original transaction state on success, failure and cancellation.
+WHEN a procedure is called THE SYSTEM SHALL bind parameters by declared name, require a value (possibly null) for every INOUT parameter, resolve procedure synonyms, return result sets and OUT values, and end with the connection in its original transaction state on success, failure and cancellation.
 
 **Priority**: must
 
@@ -145,11 +145,12 @@ WHEN a request is cancelled or times out during a database exchange THE SYSTEM S
 | Tool | Inputs | Result |
 |------|--------|--------|
 | `ping` | none | status, latency |
-| `list_tables` | schema? | tables with type |
+| `list_schemas` | none | `schemas`, `truncated` |
+| `list_tables` | schema? | `tables` (tables and views with `kind`), `truncated` |
 | `describe_table` | table, schema? | columns |
 | `execute_sql` | sql, limit? | columns, rows, row_count, truncated |
 | `execute_dml` | sql, schema?, force? | operation, affected rows, status |
-| `list_procedures` | schema?, name_pattern? | procedures |
+| `list_procedures` | schema?, name_pattern? | `procedures`, `truncated` |
 | `describe_procedure` | procedure, schema? | parameters |
 | `call_procedure` | procedure, parameters?, schema?, explicit_transaction?, force? | result sets, output parameters |
 
@@ -169,15 +170,10 @@ WHEN a request is cancelled or times out during a database exchange THE SYSTEM S
 
 | Gap | Requirement | Evidence | Reference |
 |-----|-------------|----------|-----------|
-| Server reports the SDK name and version | FR-001 | observed | #270 |
-| Valid statements rejected by SQL checks | FR-008 | observed with mock | #284 |
-| `execute_sql` buffers whole results; caller limit raises the cap | FR-007 | code reading | #253 |
-| Named parameters bound in alphabetical order; no OUT values | FR-010 | code reading | #257, #285 |
-| Database errors hidden | FR-011 | observed with mock | #282 |
-| Missing table described as empty | FR-012 | observed with mock | #292 |
-| `name_pattern` ignored without schema | FR-001 | observed with mock | #291 |
-| No annotations or output schema | FR-013 | observed | #271 |
-| Raw identifier strings validated per handler; no fuzz tests | FR-008 | code reading | #301, #255 |
+| `call_procedure` without `explicit_transaction` may commit a call reported as failed | FR-010 | code reading | #346 |
+| The row limit does not bound rows fetched per network round trip | FR-007 | code reading | #350 |
+| Named-argument `CALL` unconfirmed against a real server | FR-010 | stand-in only | #355 |
+| Schema listing is not cached | [[003-mcp-view-and-schema-discovery/spec\|003]] FR-008 | code reading | #356 |
 
 ## 8. Success Criteria
 

@@ -3,13 +3,11 @@
 //! This module contains conversion utilities between HANA values and
 //! Rust/Arrow types.
 
-use arrow_schema::DataType;
 use hdbconnect_async::TypeId;
 
 /// Classification of HANA types into logical categories.
 ///
-/// Provides a single source of truth for type classification,
-/// replacing scattered `is_xxx()` functions.
+/// The single source of truth for type classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TypeCategory {
     /// Integer and floating-point types (TINYINT, SMALLINT, INT, BIGINT, REAL, DOUBLE)
@@ -121,53 +119,6 @@ impl TypeCategory {
     pub const fn requires_streaming(&self) -> bool {
         matches!(self, Self::Lob)
     }
-}
-
-/// Get the Arrow `DataType` for a given HANA `TypeId` with optional precision/scale.
-///
-/// This is a convenience function that delegates to [`super::arrow::hana_type_to_arrow`].
-#[inline]
-#[must_use]
-pub fn arrow_type_for(type_id: TypeId, precision: Option<u8>, scale: Option<i8>) -> DataType {
-    super::arrow::hana_type_to_arrow(type_id, precision, scale)
-}
-
-// Keep existing helper functions for backward compatibility but delegate to TypeCategory
-
-/// Check if a HANA type is numeric (integer or float).
-#[must_use]
-pub const fn is_numeric(type_id: TypeId) -> bool {
-    TypeCategory::from_type_id(type_id).is_numeric()
-}
-
-/// Check if a HANA type is a decimal type.
-#[must_use]
-pub const fn is_decimal(type_id: TypeId) -> bool {
-    TypeCategory::from_type_id(type_id).is_decimal()
-}
-
-/// Check if a HANA type is a string type.
-#[must_use]
-pub const fn is_string(type_id: TypeId) -> bool {
-    TypeCategory::from_type_id(type_id).is_string()
-}
-
-/// Check if a HANA type is a LOB (Large Object) type.
-#[must_use]
-pub const fn is_lob(type_id: TypeId) -> bool {
-    TypeCategory::from_type_id(type_id).is_lob()
-}
-
-/// Check if a HANA type is a temporal type.
-#[must_use]
-pub const fn is_temporal(type_id: TypeId) -> bool {
-    TypeCategory::from_type_id(type_id).is_temporal()
-}
-
-/// Check if a HANA type requires LOB streaming (potentially large).
-#[must_use]
-pub const fn requires_streaming(type_id: TypeId) -> bool {
-    TypeCategory::from_type_id(type_id).requires_streaming()
 }
 
 #[cfg(test)]
@@ -349,52 +300,5 @@ mod tests {
         assert!(TypeCategory::Lob.requires_streaming());
         assert!(!TypeCategory::String.requires_streaming());
         assert!(!TypeCategory::Binary.requires_streaming());
-    }
-
-    // ═══════════════════════════════════════════════════════════════════════════
-    // Backward-Compatible Function Tests
-    // ═══════════════════════════════════════════════════════════════════════════
-
-    #[test]
-    fn test_is_numeric() {
-        assert!(is_numeric(TypeId::INT));
-        assert!(is_numeric(TypeId::BIGINT));
-        assert!(is_numeric(TypeId::DOUBLE));
-        assert!(!is_numeric(TypeId::VARCHAR));
-        assert!(!is_numeric(TypeId::DECIMAL));
-    }
-
-    #[test]
-    fn test_is_decimal() {
-        assert!(is_decimal(TypeId::DECIMAL));
-        assert!(!is_decimal(TypeId::INT));
-    }
-
-    #[test]
-    fn test_is_string() {
-        assert!(is_string(TypeId::VARCHAR));
-        assert!(is_string(TypeId::NVARCHAR));
-        assert!(!is_string(TypeId::CLOB)); // CLOB is LOB, not string
-    }
-
-    #[test]
-    fn test_is_lob() {
-        assert!(is_lob(TypeId::CLOB));
-        assert!(is_lob(TypeId::BLOB));
-        assert!(!is_lob(TypeId::VARCHAR));
-    }
-
-    #[test]
-    fn test_is_temporal() {
-        assert!(is_temporal(TypeId::DAYDATE));
-        assert!(is_temporal(TypeId::LONGDATE));
-        assert!(!is_temporal(TypeId::VARCHAR));
-    }
-
-    #[test]
-    fn test_requires_streaming() {
-        assert!(requires_streaming(TypeId::BLOB));
-        assert!(requires_streaming(TypeId::CLOB));
-        assert!(!requires_streaming(TypeId::VARCHAR));
     }
 }

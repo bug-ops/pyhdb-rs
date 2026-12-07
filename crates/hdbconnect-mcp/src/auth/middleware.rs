@@ -17,8 +17,11 @@ use super::tenant::TenantResolver;
 /// Authentication state for middleware
 #[derive(Clone)]
 pub struct AuthState {
+    /// Authentication settings.
     pub config: Arc<AuthConfig>,
+    /// Validator for bearer tokens, in JWT mode.
     pub jwt_validator: Option<Arc<JwtValidator>>,
+    /// Maps tokens to tenant schemas, if multi-tenancy is on.
     pub tenant_resolver: Option<Arc<TenantResolver>>,
 }
 
@@ -33,6 +36,7 @@ impl std::fmt::Debug for AuthState {
 }
 
 impl AuthState {
+    /// State without validator and tenant resolver.
     #[must_use]
     pub fn new(config: AuthConfig) -> Self {
         Self {
@@ -42,12 +46,14 @@ impl AuthState {
         }
     }
 
+    /// Validate bearer tokens with `validator`.
     #[must_use]
     pub fn with_jwt_validator(mut self, validator: Arc<JwtValidator>) -> Self {
         self.jwt_validator = Some(validator);
         self
     }
 
+    /// Resolve tenants with `resolver`.
     #[must_use]
     pub fn with_tenant_resolver(mut self, resolver: Arc<TenantResolver>) -> Self {
         self.tenant_resolver = Some(resolver);
@@ -56,7 +62,7 @@ impl AuthState {
 }
 
 /// JWT authentication middleware
-#[allow(clippy::future_not_send)]
+#[expect(clippy::future_not_send, reason = "the axum request body is not Sync")]
 pub async fn jwt_auth_middleware(
     axum::extract::State(state): axum::extract::State<AuthState>,
     mut request: Request,
@@ -101,7 +107,7 @@ fn validate_bearer_token(request: &Request, expected: &str) -> Result<(), Status
     }
 }
 
-#[allow(clippy::future_not_send)]
+#[expect(clippy::future_not_send, reason = "the axum request body is not Sync")]
 async fn validate_jwt_token(
     request: &Request,
     state: &AuthState,

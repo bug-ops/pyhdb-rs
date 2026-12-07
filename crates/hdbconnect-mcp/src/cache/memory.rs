@@ -16,8 +16,6 @@ use super::provider::{CacheEntryMeta, CacheProvider, CacheStats};
 struct CacheEntry {
     value: Vec<u8>,
     expires_at: Option<Instant>,
-    #[allow(dead_code)]
-    created_at: Instant,
 }
 
 impl CacheEntry {
@@ -78,6 +76,7 @@ impl std::fmt::Debug for InMemoryCache {
 }
 
 impl InMemoryCache {
+    /// An unbounded cache without default expiry.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -89,18 +88,21 @@ impl InMemoryCache {
         }
     }
 
+    /// Evict entries beyond `max`.
     #[must_use]
     pub const fn with_max_entries(mut self, max: usize) -> Self {
         self.max_entries = Some(max);
         self
     }
 
+    /// Reject values larger than `max` bytes.
     #[must_use]
     pub const fn with_max_value_size(mut self, max: usize) -> Self {
         self.max_value_size = max;
         self
     }
 
+    /// Expire entries without their own TTL after `ttl`.
     #[must_use]
     pub const fn with_default_ttl(mut self, ttl: Duration) -> Self {
         self.default_ttl = Some(ttl);
@@ -158,7 +160,6 @@ impl CacheProvider for InMemoryCache {
         let entry = CacheEntry {
             value: value.to_vec(),
             expires_at: effective_ttl.map(|d| Instant::now() + d),
-            created_at: Instant::now(),
         };
 
         let mut store = self.store.write();
@@ -507,7 +508,7 @@ mod tests {
                 assert_eq!(size, 200);
                 assert_eq!(max, 100);
             }
-            e => panic!("Expected ValueTooLarge error, got: {e:?}"),
+            e @ CacheError::Connection(_) => panic!("Expected ValueTooLarge error, got: {e:?}"),
         }
     }
 

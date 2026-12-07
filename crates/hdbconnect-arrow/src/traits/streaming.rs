@@ -138,9 +138,9 @@ pub struct BatchConfig {
 
 impl Default for BatchConfig {
     fn default() -> Self {
+        const DEFAULT_BATCH_SIZE: NonZeroUsize = NonZeroUsize::new(65_536).unwrap();
         Self {
-            // SAFETY: 65536 is non-zero
-            batch_size: NonZeroUsize::new(65536).unwrap(),
+            batch_size: DEFAULT_BATCH_SIZE,
             string_capacity: 1024 * 1024, // 1MB
             binary_capacity: 1024 * 1024, // 1MB
             coerce_types: false,
@@ -156,6 +156,10 @@ impl BatchConfig {
     ///
     /// Panics if `batch_size` is zero. Use `try_with_batch_size` for fallible construction.
     #[must_use]
+    #[expect(
+        clippy::expect_used,
+        reason = "documented panic; try_with_batch_size is the fallible form"
+    )]
     pub fn with_batch_size(batch_size: usize) -> Self {
         Self {
             batch_size: NonZeroUsize::new(batch_size).expect("batch_size must be non-zero"),
@@ -387,7 +391,7 @@ mod tests {
         assert!(small.max_lob_bytes.is_none());
 
         let large = BatchConfig::large();
-        assert_eq!(large.batch_size.get(), 131072);
+        assert_eq!(large.batch_size.get(), 131_072);
         assert!(large.max_lob_bytes.is_none());
     }
 
@@ -481,7 +485,7 @@ mod tests {
     #[test]
     fn test_batch_config_debug() {
         let config = BatchConfig::default();
-        let debug_str = format!("{:?}", config);
+        let debug_str = format!("{config:?}");
         assert!(debug_str.contains("BatchConfig"));
         assert!(debug_str.contains("batch_size"));
         assert!(debug_str.contains("max_lob_bytes"));

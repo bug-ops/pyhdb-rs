@@ -1,5 +1,6 @@
 //! Configuration builder
 
+use std::borrow::Cow;
 use std::net::IpAddr;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::str::FromStr;
@@ -9,65 +10,130 @@ use url::Url;
 
 use super::dml::{AllowedOperations, DmlConfig};
 use super::procedure::ProcedureConfig;
-use crate::Error;
-#[cfg(feature = "cache")]
 use crate::cache::{CacheBackend, CacheConfig, CacheTtlConfig};
 use crate::security::SchemaFilter;
+use crate::{ConfigError, Error};
+
+/// A connection URL with its password masked, for `Debug` output.
+pub struct Redacted<'a>(pub &'a str);
+
+impl std::fmt::Debug for Redacted<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let masked = Url::parse(self.0).ok().and_then(|mut url| {
+            if url.password().is_some() {
+                url.set_password(Some("***")).ok()?;
+            }
+            Some(url)
+        });
+        match masked {
+            Some(url) => write!(f, "{}", url.as_str()),
+            None => f.write_str("<redacted>"),
+        }
+    }
+}
 
 /// Server configuration
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Config {
+    /// HANA connection URL, including credentials.
     pub connection_url: Url,
+    /// Maximum number of pooled sessions.
     pub pool_size: NonZeroUsize,
+    /// Whether statements that write are rejected.
     pub read_only: bool,
+    /// Maximum rows a query returns.
     pub row_limit: Option<NonZeroU32>,
+    /// Time after which a database request is abandoned.
     pub query_timeout: Duration,
+    /// Schemas that tools may access.
     pub schema_filter: SchemaFilter,
+    /// How clients reach the server.
     pub transport: TransportConfig,
+    /// Logging and tracing.
     pub telemetry: TelemetryConfig,
+    /// Rules for data changes.
     pub dml: DmlConfig,
+    /// Rules for stored procedures.
     pub procedure: ProcedureConfig,
-    #[cfg(feature = "cache")]
+    /// Metadata and result caching.
     pub cache: CacheConfig,
 }
 
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            connection_url,
+            pool_size,
+            read_only,
+            row_limit,
+            query_timeout,
+            schema_filter,
+            transport,
+            telemetry,
+            dml,
+            procedure,
+            cache,
+        } = self;
+        f.debug_struct("Config")
+            .field("connection_url", &Redacted(connection_url.as_str()))
+            .field("pool_size", pool_size)
+            .field("read_only", read_only)
+            .field("row_limit", row_limit)
+            .field("query_timeout", query_timeout)
+            .field("schema_filter", schema_filter)
+            .field("transport", transport)
+            .field("telemetry", telemetry)
+            .field("dml", dml)
+            .field("procedure", procedure)
+            .field("cache", cache)
+            .finish()
+    }
+}
+
 impl Config {
+    /// Start building a configuration.
     #[must_use]
     pub const fn builder() -> ConfigBuilder {
         ConfigBuilder::new()
     }
 
+    /// Whether statements that write are rejected.
     #[must_use]
     pub const fn read_only(&self) -> bool {
         self.read_only
     }
 
+    /// Maximum rows a query returns.
     #[must_use]
     pub const fn row_limit(&self) -> Option<NonZeroU32> {
         self.row_limit
     }
 
+    /// Time after which a database request is abandoned.
     #[must_use]
     pub const fn query_timeout(&self) -> Duration {
         self.query_timeout
     }
 
+    /// Schemas that tools may access.
     #[must_use]
     pub const fn schema_filter(&self) -> &SchemaFilter {
         &self.schema_filter
     }
 
+    /// Rules for data changes.
     #[must_use]
     pub const fn dml(&self) -> &DmlConfig {
         &self.dml
     }
 
+    /// Rules for stored procedures.
     #[must_use]
     pub const fn procedure(&self) -> &ProcedureConfig {
         &self.procedure
     }
 
-    #[cfg(feature = "cache")]
+    /// Metadata and result caching.
     #[must_use]
     pub const fn cache(&self) -> &CacheConfig {
         &self.cache
@@ -77,8 +143,11 @@ impl Config {
 /// Transport mode configuration
 #[derive(Debug, Clone)]
 pub struct TransportConfig {
+    /// Transport protocol.
     pub mode: TransportMode,
+    /// Listen address of the HTTP transport.
     pub http_host: IpAddr,
+    /// Listen port of the HTTP transport.
     pub http_port: u16,
 }
 
@@ -93,35 +162,84 @@ impl Default for TransportConfig {
 }
 
 /// Transport mode
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum TransportMode {
+    /// Standard input and output.
     #[default]
     Stdio,
+    /// Streamable HTTP.
+    #[value(alias = "sse")]
     Http,
 }
 
 impl FromStr for TransportMode {
-    type Err = std::convert::Infallible;
+    type Err = Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Ok(match s.to_lowercase().as_str() {
-            "http" | "sse" => Self::Http,
-            _ => Self::Stdio,
+        <Self as clap::ValueEnum>::from_str(s, true).map_err(|_| {
+            ConfigError::UnknownValue {
+                option: "transport",
+                value: s.to_string(),
+                expected: "stdio or http",
+            }
+            .into()
         })
+    }
+}
+
+/// A validated `tracing` filter such as `info` or `warn,hdbconnect_mcp=debug`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogFilter(Cow<'static, str>);
+
+impl LogFilter {
+    /// The default filter.
+    pub const INFO: Self = Self(Cow::Borrowed("info"));
+    /// Everything at `debug` level, as selected by `--verbose`.
+    pub const DEBUG: Self = Self(Cow::Borrowed("debug"));
+
+    /// The filter directives.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Default for LogFilter {
+    fn default() -> Self {
+        Self::INFO
+    }
+}
+
+impl FromStr for LogFilter {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        tracing_subscriber::EnvFilter::try_new(s)
+            .map_err(|e| ConfigError::unusable(format!("Invalid log filter '{s}'"), e))?;
+        Ok(Self(Cow::Owned(s.to_string())))
+    }
+}
+
+impl std::fmt::Display for LogFilter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
     }
 }
 
 /// Telemetry configuration
 #[derive(Debug, Clone, Default)]
 pub struct TelemetryConfig {
+    /// OTLP endpoint that receives traces.
     pub otlp_endpoint: Option<String>,
+    /// Service name reported with traces.
     pub service_name: String,
-    pub log_level: String,
+    /// Which events are logged.
+    pub log_level: LogFilter,
+    /// Whether logs are written as JSON.
     pub json_logs: bool,
 }
 
 /// Configuration builder with fluent API
-#[derive(Debug)]
 pub struct ConfigBuilder {
     connection_url: Option<Url>,
     pool_size: NonZeroUsize,
@@ -135,13 +253,82 @@ pub struct ConfigBuilder {
     telemetry: TelemetryConfig,
     dml: DmlConfig,
     procedure: ProcedureConfig,
-    #[cfg(feature = "cache")]
     cache: CacheConfig,
+    credentials: CredentialOverrides,
+}
+
+impl std::fmt::Debug for ConfigBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            connection_url,
+            pool_size,
+            read_only,
+            row_limit,
+            query_timeout,
+            schema_filter,
+            transport,
+            telemetry,
+            dml,
+            procedure,
+            cache,
+            schema_filter_mode,
+            schema_filter_schemas,
+            credentials,
+        } = self;
+        f.debug_struct("ConfigBuilder")
+            .field(
+                "connection_url",
+                &connection_url.as_ref().map(|url| Redacted(url.as_str())),
+            )
+            .field("pool_size", pool_size)
+            .field("read_only", read_only)
+            .field("row_limit", row_limit)
+            .field("query_timeout", query_timeout)
+            .field("schema_filter", schema_filter)
+            .field("transport", transport)
+            .field("telemetry", telemetry)
+            .field("dml", dml)
+            .field("procedure", procedure)
+            .field("cache", cache)
+            .field("schema_filter_mode", schema_filter_mode)
+            .field("schema_filter_schemas", schema_filter_schemas)
+            .field("credentials", credentials)
+            .finish()
+    }
+}
+
+/// User and password that replace those of the connection URL.
+#[derive(Default)]
+struct CredentialOverrides {
+    user: Option<String>,
+    password: Option<String>,
+}
+
+impl std::fmt::Debug for CredentialOverrides {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CredentialOverrides(..)")
+    }
+}
+
+impl CredentialOverrides {
+    fn apply(self, mut url: Url) -> crate::Result<Url> {
+        let refused = |()| ConfigError::CredentialsNotApplicable;
+        // `Url` keeps `%` as it is, but credentials are percent-decoded when connecting.
+        let escape = |text: String| text.replace('%', "%25");
+        if let Some(user) = self.user {
+            url.set_username(&escape(user)).map_err(refused)?;
+        }
+        if let Some(password) = self.password {
+            url.set_password(Some(&escape(password))).map_err(refused)?;
+        }
+        Ok(url)
+    }
 }
 
 impl ConfigBuilder {
     const DEFAULT_POOL_SIZE: NonZeroUsize = NonZeroUsize::MIN.saturating_add(3); // 4
 
+    /// A builder holding the defaults.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -161,46 +348,92 @@ impl ConfigBuilder {
             telemetry: TelemetryConfig {
                 otlp_endpoint: None,
                 service_name: String::new(),
-                log_level: String::new(),
+                log_level: LogFilter::INFO,
                 json_logs: false,
             },
             dml: DmlConfig::new(),
             procedure: ProcedureConfig::new(),
-            #[cfg(feature = "cache")]
             cache: CacheConfig::new(),
+            credentials: CredentialOverrides {
+                user: None,
+                password: None,
+            },
         }
     }
 
+    /// Set the HANA connection URL.
     #[must_use]
     pub fn connection_url(mut self, url: Url) -> Self {
         self.connection_url = Some(url);
         self
     }
 
+    /// Set a connection URL whose own user and password win over earlier overrides.
+    ///
+    /// An override stays in effect for the part that the URL does not contain.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hdbconnect_mcp::ConfigBuilder;
+    ///
+    /// let config = ConfigBuilder::new()
+    ///     .credential_overrides(Some("env".into()), Some("secret".into()))
+    ///     .explicit_connection_url("hdbsql://cli@host:30015".parse()?)
+    ///     .build()?;
+    /// assert_eq!(config.connection_url.username(), "cli");
+    /// assert_eq!(config.connection_url.password(), Some("secret"));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn explicit_connection_url(mut self, url: Url) -> Self {
+        if !url.username().is_empty() {
+            self.credentials.user = None;
+        }
+        if url.password().is_some() {
+            self.credentials.password = None;
+        }
+        self.connection_url(url)
+    }
+
+    /// Replace the user and password of whichever connection URL is used.
+    ///
+    /// `None` keeps the part of the URL, and clears an earlier override.
+    #[must_use]
+    pub fn credential_overrides(mut self, user: Option<String>, password: Option<String>) -> Self {
+        self.credentials = CredentialOverrides { user, password };
+        self
+    }
+
+    /// Set the maximum number of pooled sessions.
     #[must_use]
     pub const fn pool_size(mut self, size: NonZeroUsize) -> Self {
         self.pool_size = size;
         self
     }
 
+    /// Allow or reject statements that write.
     #[must_use]
     pub const fn read_only(mut self, read_only: bool) -> Self {
         self.read_only = read_only;
         self
     }
 
+    /// Set the maximum rows a query returns.
     #[must_use]
     pub const fn row_limit(mut self, limit: Option<NonZeroU32>) -> Self {
         self.row_limit = limit;
         self
     }
 
+    /// Set the database request timeout.
     #[must_use]
     pub const fn query_timeout(mut self, timeout: Duration) -> Self {
         self.query_timeout = timeout;
         self
     }
 
+    /// Restrict the accessible schemas.
     #[must_use]
     pub fn schema_filter(mut self, filter: SchemaFilter) -> Self {
         self.schema_filter = filter;
@@ -236,42 +469,49 @@ impl ConfigBuilder {
         self
     }
 
+    /// Choose the transport protocol.
     #[must_use]
     pub const fn transport_mode(mut self, mode: TransportMode) -> Self {
         self.transport.mode = mode;
         self
     }
 
+    /// Set the HTTP listen address.
     #[must_use]
     pub const fn http_host(mut self, host: IpAddr) -> Self {
         self.transport.http_host = host;
         self
     }
 
+    /// Set the HTTP listen port.
     #[must_use]
     pub const fn http_port(mut self, port: u16) -> Self {
         self.transport.http_port = port;
         self
     }
 
+    /// Export traces to this OTLP endpoint.
     #[must_use]
     pub fn otlp_endpoint(mut self, endpoint: Option<String>) -> Self {
         self.telemetry.otlp_endpoint = endpoint;
         self
     }
 
+    /// Set the service name reported with traces.
     #[must_use]
     pub fn service_name(mut self, name: String) -> Self {
         self.telemetry.service_name = name;
         self
     }
 
+    /// Set which events are logged.
     #[must_use]
-    pub fn log_level(mut self, level: String) -> Self {
+    pub fn log_level(mut self, level: LogFilter) -> Self {
         self.telemetry.log_level = level;
         self
     }
 
+    /// Write logs as JSON.
     #[must_use]
     pub const fn json_logs(mut self, enabled: bool) -> Self {
         self.telemetry.json_logs = enabled;
@@ -348,7 +588,6 @@ impl ConfigBuilder {
     // Cache configuration methods (only available with cache feature)
 
     /// Enable caching (disabled by default)
-    #[cfg(feature = "cache")]
     #[must_use]
     pub const fn cache_enabled(mut self, enabled: bool) -> Self {
         self.cache.enabled = enabled;
@@ -356,7 +595,6 @@ impl ConfigBuilder {
     }
 
     /// Set cache backend type
-    #[cfg(feature = "cache")]
     #[must_use]
     pub const fn cache_backend(mut self, backend: CacheBackend) -> Self {
         self.cache.backend = backend;
@@ -364,7 +602,6 @@ impl ConfigBuilder {
     }
 
     /// Set cache TTL configuration
-    #[cfg(feature = "cache")]
     #[must_use]
     pub const fn cache_ttl(mut self, ttl: CacheTtlConfig) -> Self {
         self.cache.ttl = ttl;
@@ -372,7 +609,6 @@ impl ConfigBuilder {
     }
 
     /// Set default cache TTL
-    #[cfg(feature = "cache")]
     #[must_use]
     pub const fn cache_default_ttl(mut self, ttl: Duration) -> Self {
         self.cache.ttl.default = ttl;
@@ -380,7 +616,6 @@ impl ConfigBuilder {
     }
 
     /// Set schema metadata cache TTL
-    #[cfg(feature = "cache")]
     #[must_use]
     pub const fn cache_schema_ttl(mut self, ttl: Duration) -> Self {
         self.cache.ttl.schema = ttl;
@@ -388,7 +623,6 @@ impl ConfigBuilder {
     }
 
     /// Set query results cache TTL
-    #[cfg(feature = "cache")]
     #[must_use]
     pub const fn cache_query_ttl(mut self, ttl: Duration) -> Self {
         self.cache.ttl.query = ttl;
@@ -396,7 +630,6 @@ impl ConfigBuilder {
     }
 
     /// Set maximum cache entries
-    #[cfg(feature = "cache")]
     #[must_use]
     pub const fn cache_max_entries(mut self, max: Option<usize>) -> Self {
         self.cache.max_entries = max;
@@ -404,7 +637,6 @@ impl ConfigBuilder {
     }
 
     /// Set maximum value size for cache entries (default: 1MB)
-    #[cfg(feature = "cache")]
     #[must_use]
     pub const fn cache_max_value_size(mut self, max: usize) -> Self {
         self.cache.max_value_size = max;
@@ -415,7 +647,8 @@ impl ConfigBuilder {
     pub fn build(self) -> crate::Result<Config> {
         let connection_url = self
             .connection_url
-            .ok_or_else(|| Error::Config("connection_url is required".into()))?;
+            .ok_or(ConfigError::MissingConnectionUrl)?;
+        let connection_url = self.credentials.apply(connection_url)?;
 
         let schema_filter = resolve_schema_filter(
             self.schema_filter_mode.as_deref(),
@@ -431,12 +664,6 @@ impl ConfigBuilder {
             "hdbconnect-mcp".to_string()
         } else {
             self.telemetry.service_name
-        };
-
-        let log_level = if self.telemetry.log_level.is_empty() {
-            "info".to_string()
-        } else {
-            self.telemetry.log_level
         };
 
         // Apply default for DML max_affected_rows
@@ -466,12 +693,11 @@ impl ConfigBuilder {
             telemetry: TelemetryConfig {
                 otlp_endpoint: self.telemetry.otlp_endpoint,
                 service_name,
-                log_level,
+                log_level: self.telemetry.log_level,
                 json_logs: self.telemetry.json_logs,
             },
             dml,
             procedure,
-            #[cfg(feature = "cache")]
             cache: self.cache,
         })
     }
@@ -486,15 +712,13 @@ fn resolve_schema_filter(
     let Some(mode) = mode else {
         return match schemas {
             None => Ok(preset),
-            Some(_) => Err(Error::Config(
-                "Schema filter schemas are set without a mode".into(),
-            )),
+            Some(_) => Err(ConfigError::SchemaFilterWithoutMode.into()),
         };
     };
     match SchemaFilter::from_config(mode, schemas.unwrap_or_default())? {
-        SchemaFilter::Blacklist(denied) if denied.is_empty() => Err(Error::Config(
-            "Blacklist mode requires at least one schema".into(),
-        )),
+        SchemaFilter::Blacklist(denied) if denied.is_empty() => {
+            Err(ConfigError::EmptySchemaFilter("Blacklist").into())
+        }
         filter => Ok(filter),
     }
 }
@@ -511,7 +735,6 @@ mod tests {
     use std::collections::HashSet;
 
     use super::*;
-    #[cfg(feature = "cache")]
     use crate::cache::DEFAULT_MAX_VALUE_SIZE;
 
     #[test]
@@ -526,12 +749,11 @@ mod tests {
         assert!(builder.procedure.require_confirmation);
     }
 
-    #[cfg(feature = "cache")]
     #[test]
     fn test_builder_cache_defaults() {
         let builder = ConfigBuilder::new();
         assert!(!builder.cache.enabled);
-        assert_eq!(builder.cache.backend, CacheBackend::Noop);
+        assert_eq!(builder.cache.backend, CacheBackend::Memory);
         assert_eq!(builder.cache.max_value_size, DEFAULT_MAX_VALUE_SIZE);
     }
 
@@ -616,10 +838,7 @@ mod tests {
             "HTTP".parse::<TransportMode>().unwrap(),
             TransportMode::Http
         );
-        assert_eq!(
-            "unknown".parse::<TransportMode>().unwrap(),
-            TransportMode::Stdio
-        );
+        assert!("unknown".parse::<TransportMode>().is_err());
     }
 
     #[test]
@@ -700,7 +919,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "cache")]
     #[test]
     fn test_builder_cache_config() {
         let url = Url::parse("hdbsql://user:pass@localhost:30015").unwrap();
@@ -725,14 +943,13 @@ mod tests {
         assert_eq!(config.cache.max_value_size, 2_000_000);
     }
 
-    #[cfg(feature = "cache")]
     #[test]
     fn test_builder_cache_defaults_in_config() {
         let url = Url::parse("hdbsql://user:pass@localhost:30015").unwrap();
         let config = ConfigBuilder::new().connection_url(url).build().unwrap();
 
         assert!(!config.cache.enabled);
-        assert_eq!(config.cache.backend, CacheBackend::Noop);
+        assert_eq!(config.cache.backend, CacheBackend::Memory);
         assert_eq!(config.cache.ttl.default, Duration::from_secs(300));
         assert_eq!(config.cache.ttl.schema, Duration::from_secs(3600));
         assert_eq!(config.cache.ttl.query, Duration::from_secs(60));
@@ -740,7 +957,6 @@ mod tests {
         assert_eq!(config.cache.max_value_size, DEFAULT_MAX_VALUE_SIZE);
     }
 
-    #[cfg(feature = "cache")]
     #[test]
     fn test_config_cache_accessor() {
         let url = Url::parse("hdbsql://user:pass@localhost:30015").unwrap();
@@ -874,14 +1090,14 @@ mod tests {
         let url = Url::parse("hdbsql://user:pass@localhost:30015").unwrap();
         let config = ConfigBuilder::new()
             .connection_url(url)
-            .http_host(IpAddr::V4(std::net::Ipv4Addr::new(0, 0, 0, 0)))
+            .http_host(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
             .http_port(9000)
             .build()
             .unwrap();
 
         assert_eq!(
             config.transport.http_host,
-            IpAddr::V4(std::net::Ipv4Addr::new(0, 0, 0, 0))
+            IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
         );
         assert_eq!(config.transport.http_port, 9000);
     }
@@ -893,7 +1109,7 @@ mod tests {
             .connection_url(url)
             .otlp_endpoint(Some("http://localhost:4317".to_string()))
             .service_name("test-service".to_string())
-            .log_level("debug".to_string())
+            .log_level(LogFilter::DEBUG)
             .json_logs(true)
             .build()
             .unwrap();
@@ -903,7 +1119,7 @@ mod tests {
             Some("http://localhost:4317".to_string())
         );
         assert_eq!(config.telemetry.service_name, "test-service");
-        assert_eq!(config.telemetry.log_level, "debug");
+        assert_eq!(config.telemetry.log_level, LogFilter::DEBUG);
         assert!(config.telemetry.json_logs);
     }
 
@@ -914,7 +1130,7 @@ mod tests {
 
         assert!(config.telemetry.otlp_endpoint.is_none());
         assert_eq!(config.telemetry.service_name, "hdbconnect-mcp");
-        assert_eq!(config.telemetry.log_level, "info");
+        assert_eq!(config.telemetry.log_level, LogFilter::INFO);
         assert!(!config.telemetry.json_logs);
     }
 
@@ -922,8 +1138,9 @@ mod tests {
     fn test_telemetry_config_default() {
         let telemetry = TelemetryConfig::default();
         assert!(telemetry.otlp_endpoint.is_none());
-        assert!(telemetry.service_name.is_empty());
-        assert!(telemetry.log_level.is_empty());
+        assert_eq!(telemetry.service_name, "");
+        assert_eq!(telemetry.log_level, LogFilter::INFO);
+        assert!(LogFilter::from_str("info,=[").is_err());
         assert!(!telemetry.json_logs);
     }
 
@@ -965,7 +1182,6 @@ mod tests {
         assert!(debug_str.contains("ConfigBuilder"));
     }
 
-    #[cfg(feature = "cache")]
     #[test]
     fn test_builder_cache_ttl() {
         let url = Url::parse("hdbsql://user:pass@localhost:30015").unwrap();
@@ -983,5 +1199,17 @@ mod tests {
         assert_eq!(config.cache.ttl.default, Duration::from_secs(100));
         assert_eq!(config.cache.ttl.schema, Duration::from_secs(200));
         assert_eq!(config.cache.ttl.query, Duration::from_secs(300));
+    }
+
+    #[test]
+    fn debug_output_hides_the_password() {
+        let url = Url::parse("hdbsql://user:s3cr3t@host:30015").unwrap();
+        let builder = ConfigBuilder::new().connection_url(url);
+        let in_builder = format!("{builder:?}");
+        let in_config = format!("{:?}", builder.build().unwrap());
+        for text in [in_builder, in_config] {
+            assert!(!text.contains("s3cr3t"), "{text}");
+            assert!(text.contains("user:***@host"), "{text}");
+        }
     }
 }

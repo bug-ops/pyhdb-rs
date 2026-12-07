@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use crate::Error;
+use crate::{ConfigError, Error};
 
 /// Schema access filter configuration
 #[derive(Debug, Clone, Default)]
@@ -43,17 +43,18 @@ impl SchemaFilter {
         match mode.to_lowercase().as_str() {
             "whitelist" | "allow" => {
                 if schemas_set.is_empty() {
-                    return Err(Error::Config(
-                        "Whitelist mode requires at least one schema".into(),
-                    ));
+                    return Err(ConfigError::EmptySchemaFilter("Whitelist").into());
                 }
                 Ok(Self::Whitelist(schemas_set))
             }
             "blacklist" | "deny" => Ok(Self::Blacklist(schemas_set)),
             "none" | "all" | "" => Ok(Self::AllowAll),
-            _ => Err(Error::Config(format!(
-                "Invalid schema filter mode: {mode}. Use 'whitelist', 'blacklist', or 'none'"
-            ))),
+            _ => Err(ConfigError::UnknownValue {
+                option: "schema filter mode",
+                value: mode.to_string(),
+                expected: "whitelist, blacklist or none",
+            }
+            .into()),
         }
     }
 }
@@ -136,7 +137,7 @@ mod tests {
 
     #[test]
     fn test_validate() {
-        let denied: HashSet<String> = ["SYS"].iter().map(|s| (*s).to_string()).collect();
+        let denied: HashSet<String> = std::iter::once("SYS".to_string()).collect();
         let filter = SchemaFilter::Blacklist(denied);
 
         assert!(filter.validate("APP").is_ok());

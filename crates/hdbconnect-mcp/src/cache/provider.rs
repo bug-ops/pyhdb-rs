@@ -21,12 +21,19 @@ pub struct CacheEntryMeta {
 /// Cache statistics for metrics
 #[derive(Debug, Clone, Default)]
 pub struct CacheStats {
+    /// Lookups that found a value.
     pub hits: u64,
+    /// Lookups that found nothing.
     pub misses: u64,
+    /// Values stored.
     pub sets: u64,
+    /// Values removed.
     pub deletes: u64,
+    /// Failed operations.
     pub errors: u64,
+    /// Bytes held, if the backend knows.
     pub size_bytes: Option<u64>,
+    /// Entries held, if the backend knows.
     pub entry_count: Option<u64>,
 }
 

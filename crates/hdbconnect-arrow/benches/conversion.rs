@@ -14,6 +14,16 @@
 //! - Wide table performance (many columns)
 //! - Bulk read simulation (1M+ rows)
 
+#![expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    clippy::unwrap_used,
+    clippy::significant_drop_tightening,
+    missing_docs,
+    reason = "benchmark data from small indices; criterion macros generate undocumented items"
+)]
+
 use std::hint::black_box;
 use std::sync::Arc;
 
@@ -78,14 +88,14 @@ fn create_decimal_rows_high_precision(count: usize) -> Vec<MockRow> {
                 .decimal_str(&format!(
                     "{}.{:08}",
                     i % 1_000_000_000,
-                    (i * 12345678) % 100_000_000
+                    (i * 12_345_678) % 100_000_000
                 ))
                 .build()
         })
         .collect()
 }
 
-/// Create decimal rows with large values (stress test BigDecimal -> i128).
+/// Create decimal rows with large values (stress test `BigDecimal` -> i128).
 fn create_decimal_rows_large_values(count: usize) -> Vec<MockRow> {
     (0..count)
         .map(|i| {
@@ -223,7 +233,7 @@ fn binary_schema() -> Arc<Schema> {
     )]))
 }
 
-/// Create schema for LargeBinary column (LOB).
+/// Create schema for `LargeBinary` column (LOB).
 fn large_binary_schema() -> Arc<Schema> {
     Arc::new(Schema::new(vec![Field::new(
         "value",
@@ -232,7 +242,7 @@ fn large_binary_schema() -> Arc<Schema> {
     )]))
 }
 
-/// Create schema for LargeUtf8 column (CLOB).
+/// Create schema for `LargeUtf8` column (CLOB).
 fn large_utf8_schema() -> Arc<Schema> {
     Arc::new(Schema::new(vec![Field::new(
         "value",
@@ -338,7 +348,7 @@ fn bench_int32_conversion(c: &mut Criterion) {
         group.bench_with_input(BenchmarkId::from_parameter(size), &rows, |b, rows| {
             b.iter(|| {
                 let config = BatchConfig::with_batch_size(8192);
-                let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config);
+                let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config).unwrap();
                 black_box(process_rows(&mut processor, rows))
             });
         });
@@ -362,7 +372,7 @@ fn bench_int64_conversion(c: &mut Criterion) {
         group.bench_with_input(BenchmarkId::from_parameter(size), &rows, |b, rows| {
             b.iter(|| {
                 let config = BatchConfig::with_batch_size(8192);
-                let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config);
+                let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config).unwrap();
                 black_box(process_rows(&mut processor, rows))
             });
         });
@@ -386,7 +396,7 @@ fn bench_float64_conversion(c: &mut Criterion) {
     group.bench_function("10k_rows", |b| {
         b.iter(|| {
             let config = BatchConfig::with_batch_size(8192);
-            let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config);
+            let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config).unwrap();
             black_box(process_rows(&mut processor, &rows))
         });
     });
@@ -409,7 +419,7 @@ fn bench_boolean_conversion(c: &mut Criterion) {
     group.bench_function("10k_rows", |b| {
         b.iter(|| {
             let config = BatchConfig::with_batch_size(8192);
-            let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config);
+            let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config).unwrap();
             black_box(process_rows(&mut processor, &rows))
         });
     });
@@ -435,7 +445,7 @@ fn bench_string_conversion(c: &mut Criterion) {
         group.bench_with_input(BenchmarkId::new("len", string_len), &rows, |b, rows| {
             b.iter(|| {
                 let config = BatchConfig::with_batch_size(8192);
-                let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config);
+                let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config).unwrap();
                 black_box(process_rows(&mut processor, rows))
             });
         });
@@ -459,7 +469,7 @@ fn bench_decimal_conversion(c: &mut Criterion) {
         group.bench_with_input(BenchmarkId::from_parameter(size), &rows, |b, rows| {
             b.iter(|| {
                 let config = BatchConfig::with_batch_size(8192);
-                let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config);
+                let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config).unwrap();
                 black_box(process_rows(&mut processor, rows))
             });
         });
@@ -486,7 +496,8 @@ fn bench_decimal_precision_scale(c: &mut Criterion) {
             |b, rows| {
                 b.iter(|| {
                     let config = BatchConfig::with_batch_size(8192);
-                    let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config);
+                    let mut processor =
+                        HanaBatchProcessor::new(Arc::clone(&schema), config).unwrap();
                     black_box(process_rows(&mut processor, rows))
                 });
             },
@@ -496,7 +507,7 @@ fn bench_decimal_precision_scale(c: &mut Criterion) {
     group.finish();
 }
 
-/// Benchmark decimal conversion with large values (stress BigDecimal -> i128).
+/// Benchmark decimal conversion with large values (stress `BigDecimal` -> i128).
 fn bench_decimal_large_values(c: &mut Criterion) {
     let mut group = c.benchmark_group("decimal_large_values");
 
@@ -508,7 +519,7 @@ fn bench_decimal_large_values(c: &mut Criterion) {
         group.bench_with_input(BenchmarkId::from_parameter(size), &rows, |b, rows| {
             b.iter(|| {
                 let config = BatchConfig::with_batch_size(8192);
-                let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config);
+                let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config).unwrap();
                 black_box(process_rows(&mut processor, rows))
             });
         });
@@ -534,7 +545,7 @@ fn bench_temporal_null_handling(c: &mut Criterion) {
         group.bench_function("date32_nulls", |b| {
             b.iter(|| {
                 let config = BatchConfig::with_batch_size(8192);
-                let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config);
+                let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config).unwrap();
                 black_box(process_rows(&mut processor, &null_rows))
             });
         });
@@ -547,7 +558,7 @@ fn bench_temporal_null_handling(c: &mut Criterion) {
         group.bench_function("time64_nulls", |b| {
             b.iter(|| {
                 let config = BatchConfig::with_batch_size(8192);
-                let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config);
+                let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config).unwrap();
                 black_box(process_rows(&mut processor, &null_rows))
             });
         });
@@ -560,7 +571,7 @@ fn bench_temporal_null_handling(c: &mut Criterion) {
         group.bench_function("timestamp_nulls", |b| {
             b.iter(|| {
                 let config = BatchConfig::with_batch_size(8192);
-                let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config);
+                let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config).unwrap();
                 black_box(process_rows(&mut processor, &null_rows))
             });
         });
@@ -590,7 +601,8 @@ fn bench_binary_conversion(c: &mut Criterion) {
             |b, rows| {
                 b.iter(|| {
                     let config = BatchConfig::with_batch_size(8192);
-                    let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config);
+                    let mut processor =
+                        HanaBatchProcessor::new(Arc::clone(&schema), config).unwrap();
                     black_box(process_rows(&mut processor, rows))
                 });
             },
@@ -618,7 +630,8 @@ fn bench_large_binary_lob(c: &mut Criterion) {
             |b, rows| {
                 b.iter(|| {
                     let config = BatchConfig::with_batch_size(1024);
-                    let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config);
+                    let mut processor =
+                        HanaBatchProcessor::new(Arc::clone(&schema), config).unwrap();
                     black_box(process_rows(&mut processor, rows))
                 });
             },
@@ -628,7 +641,7 @@ fn bench_large_binary_lob(c: &mut Criterion) {
     group.finish();
 }
 
-/// Benchmark CLOB (LargeUtf8) with varying text sizes.
+/// Benchmark CLOB (`LargeUtf8`) with varying text sizes.
 fn bench_large_utf8_clob(c: &mut Criterion) {
     let mut group = c.benchmark_group("large_utf8_clob");
 
@@ -647,7 +660,8 @@ fn bench_large_utf8_clob(c: &mut Criterion) {
             |b, rows| {
                 b.iter(|| {
                     let config = BatchConfig::with_batch_size(1024);
-                    let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config);
+                    let mut processor =
+                        HanaBatchProcessor::new(Arc::clone(&schema), config).unwrap();
                     black_box(process_rows(&mut processor, rows))
                 });
             },
@@ -672,7 +686,7 @@ fn bench_mixed_schema(c: &mut Criterion) {
     group.bench_function("5_columns_100k_rows", |b| {
         b.iter(|| {
             let config = BatchConfig::with_batch_size(8192);
-            let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config);
+            let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config).unwrap();
             black_box(process_rows(&mut processor, &rows))
         });
     });
@@ -700,7 +714,8 @@ fn bench_wide_table(c: &mut Criterion) {
             |b, rows| {
                 b.iter(|| {
                     let config = BatchConfig::with_batch_size(8192);
-                    let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config);
+                    let mut processor =
+                        HanaBatchProcessor::new(Arc::clone(&schema), config).unwrap();
                     black_box(process_rows(&mut processor, rows))
                 });
             },
@@ -725,7 +740,7 @@ fn bench_analytics_workload(c: &mut Criterion) {
         group.bench_with_input(BenchmarkId::from_parameter(size), &rows, |b, rows| {
             b.iter(|| {
                 let config = BatchConfig::with_batch_size(8192);
-                let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config);
+                let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config).unwrap();
                 black_box(process_rows(&mut processor, rows))
             });
         });
@@ -750,7 +765,7 @@ fn bench_bulk_read_1m(c: &mut Criterion) {
     group.bench_function("int64_1m_rows", |b| {
         b.iter(|| {
             let config = BatchConfig::with_batch_size(65536);
-            let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config);
+            let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config).unwrap();
             black_box(process_rows(&mut processor, &rows))
         });
     });
@@ -771,7 +786,7 @@ fn bench_bulk_read_analytics(c: &mut Criterion) {
     group.bench_function("analytics_1m_rows", |b| {
         b.iter(|| {
             let config = BatchConfig::with_batch_size(65536);
-            let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config);
+            let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config).unwrap();
             black_box(process_rows(&mut processor, &rows))
         });
     });
@@ -792,11 +807,11 @@ fn bench_batch_sizes(c: &mut Criterion) {
 
     group.throughput(Throughput::Elements(size as u64));
 
-    for batch_size in [1024, 8192, 65536, 131072] {
+    for batch_size in [1024, 8192, 65_536, 131_072] {
         group.bench_with_input(BenchmarkId::from_parameter(batch_size), &rows, |b, rows| {
             b.iter(|| {
                 let config = BatchConfig::with_batch_size(batch_size);
-                let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config);
+                let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config).unwrap();
                 black_box(process_rows(&mut processor, rows))
             });
         });
@@ -816,47 +831,47 @@ fn bench_builder_creation(c: &mut Criterion) {
     let factory = BuilderFactory::new(8192);
 
     group.bench_function("factory_create_builders", |b| {
-        b.iter(|| black_box(factory.create_builders_for_schema(&schema)));
+        b.iter(|| black_box(factory.create_builders_enum_for_schema(&schema)));
     });
 
     group.bench_function("factory_single_builder_int32", |b| {
-        b.iter(|| black_box(factory.create_builder(&DataType::Int32)));
+        b.iter(|| black_box(factory.create_builder_enum(&DataType::Int32)));
     });
 
     group.bench_function("factory_single_builder_utf8", |b| {
-        b.iter(|| black_box(factory.create_builder(&DataType::Utf8)));
+        b.iter(|| black_box(factory.create_builder_enum(&DataType::Utf8)));
     });
 
     group.bench_function("factory_single_builder_decimal128", |b| {
-        b.iter(|| black_box(factory.create_builder(&DataType::Decimal128(18, 2))));
+        b.iter(|| black_box(factory.create_builder_enum(&DataType::Decimal128(18, 2))));
     });
 
     group.bench_function("factory_single_builder_timestamp", |b| {
         b.iter(|| {
-            black_box(factory.create_builder(&DataType::Timestamp(TimeUnit::Nanosecond, None)))
+            black_box(factory.create_builder_enum(&DataType::Timestamp(TimeUnit::Nanosecond, None)))
         });
     });
 
     group.bench_function("factory_single_builder_date32", |b| {
-        b.iter(|| black_box(factory.create_builder(&DataType::Date32)));
+        b.iter(|| black_box(factory.create_builder_enum(&DataType::Date32)));
     });
 
     group.bench_function("factory_single_builder_time64", |b| {
-        b.iter(|| black_box(factory.create_builder(&DataType::Time64(TimeUnit::Nanosecond))));
+        b.iter(|| black_box(factory.create_builder_enum(&DataType::Time64(TimeUnit::Nanosecond))));
     });
 
     group.bench_function("factory_single_builder_large_binary", |b| {
-        b.iter(|| black_box(factory.create_builder(&DataType::LargeBinary)));
+        b.iter(|| black_box(factory.create_builder_enum(&DataType::LargeBinary)));
     });
 
     group.bench_function("factory_single_builder_large_utf8", |b| {
-        b.iter(|| black_box(factory.create_builder(&DataType::LargeUtf8)));
+        b.iter(|| black_box(factory.create_builder_enum(&DataType::LargeUtf8)));
     });
 
     group.bench_function("processor_creation", |b| {
         b.iter(|| {
             let config = BatchConfig::with_batch_size(8192);
-            black_box(HanaBatchProcessor::new(Arc::clone(&schema), config))
+            black_box(HanaBatchProcessor::new(Arc::clone(&schema), config).unwrap())
         });
     });
 
@@ -864,7 +879,7 @@ fn bench_builder_creation(c: &mut Criterion) {
         let analytics = analytics_schema();
         b.iter(|| {
             let config = BatchConfig::with_batch_size(8192);
-            black_box(HanaBatchProcessor::new(Arc::clone(&analytics), config))
+            black_box(HanaBatchProcessor::new(Arc::clone(&analytics), config).unwrap())
         });
     });
 
@@ -887,7 +902,7 @@ fn bench_null_handling(c: &mut Criterion) {
     group.bench_function("all_nulls_5_columns", |b| {
         b.iter(|| {
             let config = BatchConfig::with_batch_size(8192);
-            let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config);
+            let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config).unwrap();
             black_box(process_rows(&mut processor, &rows))
         });
     });

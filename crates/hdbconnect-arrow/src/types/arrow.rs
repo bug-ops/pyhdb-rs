@@ -14,8 +14,12 @@
 //! | REAL | Float32 | |
 //! | DOUBLE | Float64 | |
 //! | DECIMAL(p,s), FIXED8/12/16 | Decimal128(p,s) | Full precision |
+//! | DECIMAL, SMALLDECIMAL (floating) | Decimal256(76,38) | No declared scale |
 //! | CHAR/VARCHAR | Utf8 | |
 //! | NCHAR/NVARCHAR | Utf8 | Unicode strings |
+//! | NSTRING | Utf8 | |
+//! | BSTRING | Binary | |
+//! | BINTEXT | LargeBinary | Delivered as a binary LOB |
 //! | CLOB/NCLOB | LargeUtf8 | Large strings |
 //! | BLOB | LargeBinary | Large binary |
 //! | DAYDATE | Date32 | Days since epoch |
@@ -29,6 +33,8 @@ use std::collections::HashMap;
 use arrow_schema::{DataType, Field, TimeUnit};
 use hdbconnect_async::TypeId;
 
+use crate::builders::decimal::{FLOATING_DECIMAL_PRECISION, FLOATING_DECIMAL_SCALE};
+
 /// Convert HANA `TypeId` to Arrow `DataType`.
 ///
 /// This is the authoritative mapping between HANA SQL types and Arrow types.
@@ -41,13 +47,16 @@ use hdbconnect_async::TypeId;
 ///
 /// * `type_id` - The HANA type identifier
 /// * `precision` - Optional precision for DECIMAL types
-/// * `scale` - Optional scale for DECIMAL types
+/// * `scale` - Scale for DECIMAL types; `None` means floating-point
 ///
 /// # Returns
 ///
 /// The corresponding Arrow `DataType`.
 #[must_use]
-#[allow(clippy::match_same_arms)] // Intentional: semantic separation of GEOMETRY vs BINARY
+#[expect(
+    clippy::match_same_arms,
+    reason = "arms are grouped by HANA type family"
+)]
 pub fn hana_type_to_arrow(type_id: TypeId, precision: Option<u8>, scale: Option<i8>) -> DataType {
     match type_id {
         // Integer types
@@ -63,11 +72,10 @@ pub fn hana_type_to_arrow(type_id: TypeId, precision: Option<u8>, scale: Option<
         // Decimal types - preserve precision and scale
         // Note: SMALLDECIMAL is mapped to DECIMAL in hdbconnect 0.32+
         // FIXED8/12/16 are the wire formats of DECIMAL columns; the driver yields decimals
-        TypeId::DECIMAL | TypeId::FIXED8 | TypeId::FIXED12 | TypeId::FIXED16 => {
-            let p = precision.unwrap_or(38).min(38);
-            let s = scale.unwrap_or(0);
-            DataType::Decimal128(p, s)
-        }
+        TypeId::DECIMAL | TypeId::FIXED8 | TypeId::FIXED12 | TypeId::FIXED16 => scale.map_or(
+            DataType::Decimal256(FLOATING_DECIMAL_PRECISION, FLOATING_DECIMAL_SCALE),
+            |s| DataType::Decimal128(precision.unwrap_or(38).min(38), s),
+        ),
 
         // String types - all map to UTF-8
         TypeId::CHAR
@@ -76,14 +84,15 @@ pub fn hana_type_to_arrow(type_id: TypeId, precision: Option<u8>, scale: Option<
         | TypeId::NVARCHAR
         | TypeId::SHORTTEXT
         | TypeId::ALPHANUM
-        | TypeId::STRING => DataType::Utf8,
+        | TypeId::STRING
+        | TypeId::NSTRING => DataType::Utf8,
 
         // Binary types
-        TypeId::BINARY | TypeId::VARBINARY => DataType::Binary,
+        TypeId::BINARY | TypeId::VARBINARY | TypeId::BSTRING => DataType::Binary,
 
         // LOB types - use Large variants for potentially huge data
         TypeId::CLOB | TypeId::NCLOB | TypeId::TEXT => DataType::LargeUtf8,
-        TypeId::BLOB => DataType::LargeBinary,
+        TypeId::BLOB | TypeId::BINTEXT => DataType::LargeBinary,
 
         // Temporal types
         // Note: DATE/TIME/TIMESTAMP are deprecated in hdbconnect 0.32+
@@ -98,8 +107,8 @@ pub fn hana_type_to_arrow(type_id: TypeId, precision: Option<u8>, scale: Option<
         // Spatial types - serialize as WKB binary
         TypeId::GEOMETRY | TypeId::POINT => DataType::Binary,
 
-        // Unknown/unsupported - fallback to string representation
-        _ => DataType::Utf8,
+        // No driver value exists for it, so the column errors on its first value
+        TypeId::BLOCATOR => DataType::Utf8,
     }
 }
 
@@ -158,15 +167,9 @@ macro_rules! impl_field_metadata_ext {
                 let precision = self.precision();
                 let scale = self.scale();
 
-                // Convert i16 precision to Option<u8> safely
-                #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-                let precision_u8 = (0..=255_i16)
-                    .contains(&precision)
-                    .then_some(precision as u8);
+                let precision_u8 = u8::try_from(precision).ok();
 
-                // Convert i16 scale to Option<i8> safely
-                #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-                let scale_i8 = (0..=127_i16).contains(&scale).then_some(scale as i8);
+                let scale_i8 = i8::try_from(scale).ok().filter(|scale| *scale >= 0);
 
                 // Build field metadata for capacity hints
                 let mut metadata = HashMap::new();
@@ -193,13 +196,9 @@ macro_rules! impl_field_metadata_ext {
                 let precision = self.precision();
                 let scale = self.scale();
 
-                #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-                let precision_u8 = (0..=255_i16)
-                    .contains(&precision)
-                    .then_some(precision as u8);
+                let precision_u8 = u8::try_from(precision).ok();
 
-                #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-                let scale_i8 = (0..=127_i16).contains(&scale).then_some(scale as i8);
+                let scale_i8 = i8::try_from(scale).ok().filter(|scale| *scale >= 0);
 
                 hana_type_to_arrow(self.type_id(), precision_u8, scale_i8)
             }
@@ -208,14 +207,6 @@ macro_rules! impl_field_metadata_ext {
 }
 
 impl_field_metadata_ext!(FieldMetadataExt for hdbconnect_async::FieldMetadata);
-
-/// Get the HANA type category for a `TypeId`.
-///
-/// Returns the category name as a static string.
-#[must_use]
-pub const fn type_category(type_id: TypeId) -> &'static str {
-    super::conversion::TypeCategory::from_type_id(type_id).as_str()
-}
 
 #[cfg(test)]
 mod tests {
@@ -293,15 +284,11 @@ mod tests {
     }
 
     #[test]
-    fn test_decimal_defaults() {
-        let dt = hana_type_to_arrow(TypeId::DECIMAL, None, None);
-        assert_eq!(dt, DataType::Decimal128(38, 0));
-    }
-
-    #[test]
-    fn test_decimal_with_only_precision() {
-        let dt = hana_type_to_arrow(TypeId::DECIMAL, Some(10), None);
-        assert_eq!(dt, DataType::Decimal128(10, 0));
+    fn test_floating_decimal_mapping() {
+        for precision in [None, Some(16), Some(34)] {
+            let dt = hana_type_to_arrow(TypeId::DECIMAL, precision, None);
+            assert_eq!(dt, DataType::Decimal256(76, 38));
+        }
     }
 
     #[test]
@@ -404,6 +391,22 @@ mod tests {
         assert_eq!(
             hana_type_to_arrow(TypeId::VARBINARY, None, None),
             DataType::Binary
+        );
+    }
+
+    #[test]
+    fn test_driver_string_type_mappings() {
+        assert_eq!(
+            hana_type_to_arrow(TypeId::NSTRING, None, None),
+            DataType::Utf8
+        );
+        assert_eq!(
+            hana_type_to_arrow(TypeId::BSTRING, None, None),
+            DataType::Binary
+        );
+        assert_eq!(
+            hana_type_to_arrow(TypeId::BINTEXT, None, None),
+            DataType::LargeBinary
         );
     }
 
@@ -538,72 +541,5 @@ mod tests {
         let field = hana_field_to_arrow("列名", TypeId::VARCHAR, true, None, None);
         assert_eq!(field.name(), "列名");
         assert_eq!(field.data_type(), &DataType::Utf8);
-    }
-
-    // ═══════════════════════════════════════════════════════════════════════════
-    // Type Category Tests
-    // ═══════════════════════════════════════════════════════════════════════════
-
-    #[test]
-    fn test_type_category() {
-        assert_eq!(type_category(TypeId::INT), "Numeric");
-        assert_eq!(type_category(TypeId::DECIMAL), "Decimal");
-        assert_eq!(type_category(TypeId::VARCHAR), "String");
-        assert_eq!(type_category(TypeId::BLOB), "LOB");
-        assert_eq!(type_category(TypeId::DAYDATE), "Temporal");
-    }
-
-    #[test]
-    fn test_type_category_all_numeric() {
-        assert_eq!(type_category(TypeId::TINYINT), "Numeric");
-        assert_eq!(type_category(TypeId::SMALLINT), "Numeric");
-        assert_eq!(type_category(TypeId::INT), "Numeric");
-        assert_eq!(type_category(TypeId::BIGINT), "Numeric");
-        assert_eq!(type_category(TypeId::REAL), "Numeric");
-        assert_eq!(type_category(TypeId::DOUBLE), "Numeric");
-    }
-
-    #[test]
-    fn test_type_category_all_string() {
-        assert_eq!(type_category(TypeId::CHAR), "String");
-        assert_eq!(type_category(TypeId::VARCHAR), "String");
-        assert_eq!(type_category(TypeId::NCHAR), "String");
-        assert_eq!(type_category(TypeId::NVARCHAR), "String");
-        assert_eq!(type_category(TypeId::SHORTTEXT), "String");
-        assert_eq!(type_category(TypeId::ALPHANUM), "String");
-        assert_eq!(type_category(TypeId::STRING), "String");
-    }
-
-    #[test]
-    fn test_type_category_all_binary() {
-        assert_eq!(type_category(TypeId::BINARY), "Binary");
-        assert_eq!(type_category(TypeId::VARBINARY), "Binary");
-    }
-
-    #[test]
-    fn test_type_category_all_lob() {
-        assert_eq!(type_category(TypeId::CLOB), "LOB");
-        assert_eq!(type_category(TypeId::NCLOB), "LOB");
-        assert_eq!(type_category(TypeId::BLOB), "LOB");
-        assert_eq!(type_category(TypeId::TEXT), "LOB");
-    }
-
-    #[test]
-    fn test_type_category_all_temporal() {
-        assert_eq!(type_category(TypeId::DAYDATE), "Temporal");
-        assert_eq!(type_category(TypeId::SECONDTIME), "Temporal");
-        assert_eq!(type_category(TypeId::SECONDDATE), "Temporal");
-        assert_eq!(type_category(TypeId::LONGDATE), "Temporal");
-    }
-
-    #[test]
-    fn test_type_category_spatial() {
-        assert_eq!(type_category(TypeId::GEOMETRY), "Spatial");
-        assert_eq!(type_category(TypeId::POINT), "Spatial");
-    }
-
-    #[test]
-    fn test_type_category_boolean() {
-        assert_eq!(type_category(TypeId::BOOLEAN), "Boolean");
     }
 }

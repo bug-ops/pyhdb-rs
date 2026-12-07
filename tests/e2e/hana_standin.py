@@ -12,19 +12,26 @@ Statements are answered by the case-insensitive markers they contain:
 ``LOBS``            one CLOB, NCLOB and BLOB column
 ``BIGLOB``          like ``LOBS``, with values that need further reads of the locator
 ``HUGELOB``         like ``BIGLOB``, with values above 1 MiB
+``FLOATDEC``        ``AMOUNT`` floating DECIMAL in the 16 byte wire format
 ``FARDATE``         TIMESTAMP and SECONDDATE in the year 9999
 ``SELECT_TYPES``    one row covering the common column types
 ``BIGCOL``          three rows with a 5000 character string
 ``FAIL_QUERY``      server error instead of an answer
 ``FAILPROC``        same, readable as a procedure name
+``FAIL_SYNTAX42``   server error 257 with SQLSTATE 42000 (the others report HY000)
 ``DROP_CONN``       the connection is closed instead of answering
 ``DROPFETCH``       the connection is closed on the first fetch
 ``FAILFETCH``       server error on the first fetch
+``SLOWFETCH``       every fetch is answered after 100 ms
 ``SLEEP_<ms>``      delayed answer
 ``AFFECT_<n>``      DML reports ``n`` affected rows
 ``BINPARAM``        placeholders are described as VARBINARY instead of INTEGER
 ``TSPARAM``         placeholders are described as TIMESTAMP instead of INTEGER
 ==================  ============================================================
+
+Statements naming ``SYS.`` views are answered from a small catalog, with their placeholders
+described as NVARCHAR. Procedure ``MOVE`` has IN parameters and the OUT parameter ``TOTAL``,
+which a named-argument ``CALL`` returns as the sum of the IN values.
 
 A command holding two statements is rejected like on a real server. Every request is
 appended to the log as one JSON object per line.
@@ -35,6 +42,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import datetime
+import decimal
 import json
 import re
 import signal
@@ -49,6 +57,7 @@ from typing import TextIO
 FIRST_CHUNK = 32
 FIRST_LOB_CHUNK = 1000
 BIG_LOBS = ("clob-" * 2000, "nclöb" * 2000, bytes(range(256)) * 40)
+FLOATING_SCALE = 32767
 HUGE_LOBS = ("c" * ((1 << 20) + 10), "é" * 600_000, bytes((1 << 20) + 10))
 
 
@@ -57,6 +66,7 @@ class TypeId(IntEnum):
     SMALLINT = 2
     INT = 3
     BIGINT = 4
+    DECIMAL = 5
     DOUBLE = 7
     NVARCHAR = 11
     VARBINARY = 13
@@ -100,6 +110,7 @@ class PartKind(IntEnum):
     PARAMETERS = 32
     AUTHENTICATION = 33
     CONNECT_OPTIONS = 42
+    OUTPUT_PARAMETERS = 41
     FETCH_SIZE = 45
     PARAMETER_METADATA = 47
     RESULTSET_METADATA = 48
@@ -122,6 +133,7 @@ class FunctionCode(IntEnum):
 
 
 Value = int | float | str | bytes | None
+Parameters = list[int | str | None]
 
 
 @dataclass(frozen=True)
@@ -138,6 +150,7 @@ class Cursor:
     rows: list[list[Value]]
     drop_on_fetch: bool = False
     fail_on_fetch: bool = False
+    slow_fetch: bool = False
 
 
 @dataclass(frozen=True)
@@ -156,10 +169,11 @@ class CloseSession(Exception):
 
 
 class ServerError(Exception):
-    def __init__(self, code: int, message: str) -> None:
+    def __init__(self, code: int, message: str, sqlstate: bytes = b"HY000") -> None:
         super().__init__(message)
         self.code = code
         self.message = message
+        self.sqlstate = sqlstate
 
 
 def _padding(length: int) -> int:
@@ -189,7 +203,11 @@ def _reply(
     error: bool = False,
 ) -> bytes:
     # The driver does not consume the padding of these kinds when they end a message.
-    unpadded = (PartKind.RESULTSET, PartKind.RESULTSET_ID, PartKind.READ_LOB_REPLY)
+    unpadded = (
+        PartKind.RESULTSET,
+        PartKind.RESULTSET_ID,
+        PartKind.READ_LOB_REPLY,
+    )
     if parts and parts[-1][0] in unpadded:
         parts = [*parts[:-1], parts[-1][: 16 + struct.unpack_from("<i", parts[-1], 8)[0]]]
     body = b"".join(parts)
@@ -201,7 +219,7 @@ def _reply(
 
 def _error_part(error: ServerError) -> bytes:
     text = error.message.encode()
-    body = struct.pack("<iiib", error.code, 0, len(text), 1) + b"HY000" + text
+    body = struct.pack("<iiib", error.code, 0, len(text), 1) + error.sqlstate + text
     return _part(PartKind.ERROR, body + b"\0" * (8 - (18 + len(text)) % 8))
 
 
@@ -305,7 +323,21 @@ class LobStore:
         return struct.pack("<QBi3x", locator, options, len(chunk)) + chunk
 
 
+def _wire_decimal(value: Value) -> bytes:
+    """HANA DECIMAL: 113 bit mantissa, 14 bit exponent biased by 6176, sign bit."""
+    if value is None:
+        return bytes(15) + b"\x70"
+    assert isinstance(value, str)
+    sign, digits, exponent = decimal.Decimal(value).as_tuple()
+    assert isinstance(exponent, int)
+    mantissa = int("".join(map(str, digits)))
+    bits = mantissa | (exponent + 6176) << 113 | sign << 127
+    return bits.to_bytes(16, "little")
+
+
 def _encode(type_id: TypeId, value: Value, lobs: LobStore) -> bytes:
+    if type_id is TypeId.DECIMAL:
+        return _wire_decimal(value)
     if type_id in _LOB_KINDS:
         return lobs.encode(type_id, value)
     if type_id in _TEMPORAL_NULLS:
@@ -419,28 +451,127 @@ def _select_types() -> tuple[list[Column], list[list[Value]]]:
     return columns, [row]
 
 
-def _catalog(sql: str) -> tuple[list[Column], list[list[Value]]] | None:
-    def text(*names: str) -> list[Column]:
-        return [Column(name, TypeId.NVARCHAR, 127) for name in names]
+def _text(*names: str) -> list[Column]:
+    return [Column(name, TypeId.NVARCHAR, 127) for name in names]
 
-    if "SYS.TABLE_COLUMNS" in sql:
-        columns = text("COLUMN_NAME", "DATA_TYPE_NAME", "IS_NULLABLE")
-        if "NOSUCH" in sql:
-            return columns, []
-        return columns, [["ID", "INTEGER", "FALSE"], ["NAME", "NVARCHAR", "TRUE"]]
+
+def _like(pattern: str, value: str) -> bool:
+    wildcards = {"%": ".*", "_": "."}
+    regex = "".join(wildcards.get(c, re.escape(c)) for c in pattern)
+    return re.fullmatch(regex, value) is not None
+
+
+PROCEDURES = {("SYSTEM", "MOVE"), ("SYSTEM", "FAILPROC"), ("APP", "P1")}
+SYNONYMS = {("SYSTEM", "MY_MOVE"): ("SYSTEM", "MOVE"), ("PUBLIC", "PUB_MOVE"): ("SYSTEM", "MOVE")}
+
+
+def _synonyms(parameters: Parameters) -> tuple[list[Column], list[list[Value]]]:
+    # Bound as (owner, other owner, name, NAME).
+    columns = _text("SCHEMA_NAME", "SYNONYM_NAME", "OBJECT_SCHEMA", "OBJECT_NAME")
+    return columns, [
+        [owner, name, *target]
+        for (owner, name), target in SYNONYMS.items()
+        if owner in parameters[:2] and name in parameters[2:]
+    ]
+
+
+def _relation_columns(parameters: Parameters) -> tuple[list[Column], list[list[Value]]]:
+    columns = [
+        *_text("SCHEMA_NAME", "TABLE_NAME", "COLUMN_NAME", "DATA_TYPE_NAME", "IS_NULLABLE"),
+        Column("POSITION", TypeId.INT, 10),
+    ]
+    # Bound as (schema, SCHEMA, name, NAME), once per UNION branch.
+    relations = {
+        "ORDERS": [("ID", "INTEGER", "FALSE"), ("NAME", "NVARCHAR", "TRUE")],
+        "V_ORDERS": [("ID", "INTEGER", "FALSE")],
+    }
+    for name, fields in relations.items():
+        if name in parameters[2:4]:
+            schema = parameters[1]
+            return columns, [[schema, name, *f, i] for i, f in enumerate(fields, 1)]
+    return columns, []
+
+
+def _procedure_parameters(parameters: Parameters) -> tuple[list[Column], list[list[Value]]]:
+    columns = [
+        Column("PARAMETER_NAME", TypeId.NVARCHAR, 127),
+        Column("POSITION", TypeId.INT, 10),
+        *_text("DATA_TYPE_NAME", "PARAMETER_TYPE"),
+        Column("LENGTH", TypeId.INT, 10),
+        Column("PRECISION", TypeId.INT, 10),
+        Column("SCALE", TypeId.INT, 10),
+        Column("HAS_DEFAULT_VALUE", TypeId.NVARCHAR, 5),
+    ]
+    if parameters[1:2] != ["MOVE"]:
+        return columns, []
+    declared = [
+        ("B_AMOUNT", "IN", "FALSE"),
+        ("A_ACCOUNT", "IN", "FALSE"),
+        ("NOTE", "IN", "TRUE"),
+        ("TOTAL", "OUT", "FALSE"),
+    ]
+    return columns, [
+        [name, position, "INTEGER", direction, 10, 10, 0, default]
+        for position, (name, direction, default) in enumerate(declared, 1)
+    ]
+
+
+def _catalog(sql: str, parameters: Parameters) -> tuple[list[Column], list[list[Value]]] | None:
+    if "SYS.TABLE_COLUMNS" in sql or "SYS.VIEW_COLUMNS" in sql:
+        return _relation_columns(parameters)
+    if "SYS.VIEWS" in sql:
+        return _text("NAME", "KIND", "TABLE_TYPE"), [
+            ["ORDERS", "TABLE", "COLUMN"],
+            ["CUSTOMERS", "TABLE", "ROW"],
+            ["V_ORDERS", "VIEW", "ROW"],
+        ]
     if "SYS.TABLES" in sql:
-        return text("TABLE_NAME", "TABLE_TYPE"), [["ORDERS", "COLUMN"], ["CUSTOMERS", "ROW"]]
+        return _text("TABLE_NAME", "TABLE_TYPE"), [["ORDERS", "COLUMN"], ["CUSTOMERS", "ROW"]]
+    if "SYS.SCHEMAS" in sql:
+        return _text("SCHEMA_NAME"), [["APP"], ["SYSTEM"]]
+    if "SYS.PROCEDURE_PARAMETERS" in sql:
+        return _procedure_parameters(parameters)
+    if "SYS.SYNONYMS" in sql:
+        return _synonyms(parameters)
+    if "PROCEDURE_NAME IN" in sql:
+        schema, *names = parameters
+        return _text("PROCEDURE_NAME"), [[n] for n in set(names) if (schema, n) in PROCEDURES]
     if "SYS.PROCEDURES" in sql:
-        columns = text("PROCEDURE_NAME", "SCHEMA_NAME", "PROCEDURE_TYPE", "IS_READ_ONLY")
-        return columns, [["P1", "APP", "SQLSCRIPT", "FALSE"]]
+        columns = _text("PROCEDURE_NAME", "SCHEMA_NAME", "PROCEDURE_TYPE", "IS_READ_ONLY")
+        rows: list[list[Value]] = [["P1", "APP", "SQLSCRIPT", "FALSE"]]
+        if "LIKE ?" in sql and len(parameters) > 1:
+            rows = [row for row in rows if _like(str(parameters[1]), str(row[0]))]
+        return columns, rows
     if "CURRENT_SCHEMA" in sql and sql.lstrip().startswith("SELECT"):
-        return text("CURRENT_SCHEMA"), [["SYSTEM"]]
+        return _text("CURRENT_SCHEMA"), [["SYSTEM"]]
     return None
 
 
-def _query(sql: str) -> tuple[list[Column], list[list[Value]]]:
+def _parameter_metadata(sql: str) -> bytes:
+    """Describe the placeholders; named arguments carry their name and direction."""
     upper = sql.upper()
-    catalog = _catalog(upper)
+    type_id, length = TypeId.INT, 5000
+    if "BINPARAM" in upper:
+        type_id = TypeId.VARBINARY
+    elif "TSPARAM" in upper:
+        type_id = TypeId.LONGDATE
+    elif "SYS." in upper:
+        type_id = TypeId.NVARCHAR
+    named = re.findall(r'"([^"]+)"\s*=>\s*\?', sql)
+    entries = names = b""
+    for index in range(sql.count("?")):
+        name = named[index].encode() if index < len(named) else None
+        direction = 4 if name == b"TOTAL" else 1
+        offset = 0xFFFFFFFF if name is None else len(names)
+        entries += struct.pack("<BBBBIhhI", 2, type_id, direction, 0, offset, length, 0, 0)
+        if name is not None:
+            names += _length_prefixed(name)
+    return entries + names
+
+
+def _query(sql: str, parameters: Parameters) -> tuple[list[Column], list[list[Value]]]:
+    upper = sql.upper()
+    catalog = _catalog(upper, parameters)
     if catalog is not None:
         return catalog
     if "SELECT_TYPES" in upper:
@@ -468,6 +599,9 @@ def _query(sql: str) -> tuple[list[Column], list[list[Value]]]:
             else ["clob content", "nclob content", b"blob-bytes"]
         )
         return columns, [values, [None, None, None]]
+    if "FLOATDEC" in upper:
+        column = Column("AMOUNT", TypeId.DECIMAL, 34, FLOATING_SCALE)
+        return [column], [["123.45"], ["0.5"], ["-7"], [None]]
     if "FARDATE" in upper:
         days = _ticks(9999, 12, 31)
         columns = [Column("TS", TypeId.LONGDATE, 27, 7), Column("SD", TypeId.SECONDDATE, 19)]
@@ -518,6 +652,9 @@ class Session:
             case MessageType.DROP_STATEMENT:
                 return FunctionCode.NIL, []
             case MessageType.FETCH_NEXT:
+                cursor_id = struct.unpack("<Q", request.body(PartKind.RESULTSET_ID))[0]
+                if self.cursors[cursor_id].slow_fetch:
+                    await asyncio.sleep(0.1)
                 return self._fetch(request)
             case MessageType.READ_LOB:
                 chunk = self.lobs.read(request.body(PartKind.READ_LOB_REQUEST))
@@ -568,42 +705,48 @@ class Session:
         self.statements[statement_id] = sql
         parts = [_part(PartKind.STATEMENT_ID, struct.pack("<Q", statement_id))]
         upper = sql.upper()
-        if count := upper.count("?"):
-            type_id = TypeId.INT
-            if "BINPARAM" in upper:
-                type_id = TypeId.VARBINARY
-            elif "TSPARAM" in upper:
-                type_id = TypeId.LONGDATE
-            descriptor = struct.pack("<BBBBIhhI", 2, type_id, 1, 0, 0xFFFFFFFF, 5000, 0, 0)
-            parts.append(_part(PartKind.PARAMETER_METADATA, descriptor * count, count))
+        if count := sql.count("?"):
+            parts.append(_part(PartKind.PARAMETER_METADATA, _parameter_metadata(sql), count))
         if upper.lstrip().startswith(("SELECT", "WITH")):
-            columns, _ = _query(sql)
+            # Only the columns matter here, and they do not depend on the bound values.
+            columns, _ = _query(sql, [None] * sql.count("?"))
             parts.append(_part(PartKind.RESULTSET_METADATA, _metadata(columns), len(columns)))
             return FunctionCode.SELECT, parts
+        if upper.lstrip().startswith("CALL"):
+            return FunctionCode.PROCEDURE_CALL, parts
         return FunctionCode.INSERT, parts
 
     async def _execute_prepared(self, request: Request) -> tuple[FunctionCode, list[bytes]]:
         statement_id = struct.unpack("<Q", request.body(PartKind.STATEMENT_ID))[0]
         sql = self.statements[statement_id]
         rows, data = request.parts.get(PartKind.PARAMETERS, (1, b""))
+        parameters = _decode_parameters(data)
         self.log.write(
             session=self.session_id,
             event="execute",
             sql=sql,
             parameter_rows=rows,
-            parameters=_decode_parameters(data),
+            parameters=parameters,
         )
-        return await self._execute(sql, parameter_rows=rows)
+        return await self._execute(sql, parameter_rows=rows, parameters=parameters)
 
     @staticmethod
     def _check_statement(sql: str) -> None:
         upper = sql.upper()
+        if "FAIL_SYNTAX42" in upper:
+            raise ServerError(257, "sql syntax error: stand-in failure", b"42000")
         if "FAIL_QUERY" in upper or "FAILPROC" in upper:
             raise ServerError(257, "sql syntax error: stand-in failure")
         if ";" in upper.strip().rstrip(";") and "';'" not in upper:
             raise ServerError(257, 'sql syntax error: incorrect syntax near ";"')
 
-    async def _execute(self, sql: str, *, parameter_rows: int) -> tuple[FunctionCode, list[bytes]]:
+    async def _execute(
+        self,
+        sql: str,
+        *,
+        parameter_rows: int,
+        parameters: Parameters | None = None,
+    ) -> tuple[FunctionCode, list[bytes]]:
         upper = sql.upper()
         if match := re.search(r"SLEEP_(\d+)", upper):
             await asyncio.sleep(int(match.group(1)) / 1000)
@@ -624,13 +767,17 @@ class Session:
             case "SET" | "CREATE" | "DROP" | "ALTER" | "TRUNCATE":
                 return FunctionCode.DDL, [_part(PartKind.ROWS_AFFECTED, struct.pack("<i", 0))]
             case "CALL":
-                return FunctionCode.PROCEDURE_CALL, []
+                if '"TOTAL" => ?' not in upper:
+                    return FunctionCode.PROCEDURE_CALL, []
+                total = sum(v for v in parameters or [] if isinstance(v, int))
+                body = _encode(TypeId.INT, total, self.lobs)
+                return FunctionCode.PROCEDURE_CALL, [_part(PartKind.OUTPUT_PARAMETERS, body)]
             case _:
-                return self._select(sql)
+                return self._select(sql, parameters or [])
 
-    def _select(self, sql: str) -> tuple[FunctionCode, list[bytes]]:
+    def _select(self, sql: str, parameters: Parameters) -> tuple[FunctionCode, list[bytes]]:
         upper = sql.upper()
-        columns, rows = _query(sql)
+        columns, rows = _query(sql, parameters)
         cursor_id = self._new_id()
         first, rest = rows[:FIRST_CHUNK], rows[FIRST_CHUNK:]
         self.cursors[cursor_id] = Cursor(
@@ -638,6 +785,7 @@ class Session:
             rest,
             drop_on_fetch="DROPFETCH" in upper,
             fail_on_fetch="FAILFETCH" in upper,
+            slow_fetch="SLOWFETCH" in upper,
         )
         return FunctionCode.SELECT, [
             _part(PartKind.RESULTSET_METADATA, _metadata(columns), len(columns)),

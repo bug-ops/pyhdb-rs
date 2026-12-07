@@ -104,13 +104,13 @@ mod tests {
     #[test]
     fn test_schema_mapper_new() {
         let mapper = SchemaMapper::new();
-        assert!(size_of_val(&mapper) == 0);
+        assert_eq!(size_of_val(&mapper), 0);
     }
 
     #[test]
     fn test_schema_mapper_default() {
-        let mapper = SchemaMapper::default();
-        assert!(size_of_val(&mapper) == 0);
+        let mapper = <SchemaMapper as Default>::default();
+        assert_eq!(size_of_val(&mapper), 0);
     }
 
     #[test]
@@ -121,15 +121,14 @@ mod tests {
     #[test]
     fn test_schema_mapper_clone() {
         let mapper1 = SchemaMapper::new();
-        #[allow(clippy::clone_on_copy)]
-        let mapper2 = mapper1.clone();
-        assert!(size_of_val(&mapper2) == 0);
+        let mapper2 = Clone::clone(&mapper1);
+        assert_eq!(size_of_val(&mapper2), 0);
     }
 
     #[test]
     fn test_schema_mapper_debug() {
         let mapper = SchemaMapper::new();
-        let debug_str = format!("{:?}", mapper);
+        let debug_str = format!("{mapper:?}");
         assert!(debug_str.contains("SchemaMapper"));
     }
 
