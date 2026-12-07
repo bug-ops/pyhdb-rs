@@ -20,7 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Dependencies**: Fix `RUSTSEC-2026-0620` by moving to `curve25519-dalek` 5.1.0; drop the obsolete `RUSTSEC-2026-0387` ignore (#241)
 - **Dependencies**: Fix `RUSTSEC-2026-0649` and `RUSTSEC-2026-0650` by updating `serde_json` to 1.0.157; replace yanked `pin-project-lite` 0.2.17 (#277)
-- **`hdbconnect-py`**: Use the `aws-lc-rs` TLS provider with post-quantum key exchange instead of `ring` (`rustls` 0.23.48)
+- **`hdbconnect-py`**: Use the `aws-lc-rs` TLS provider with post-quantum key exchange instead of `ring` (`rustls` 0.23.48) (#323)
 
 ## [0.5.0] - 2026-11-16
 
