@@ -1,20 +1,15 @@
-# Build stage
-FROM rust:1.88-bookworm AS builder
+# Build stage (the toolchain must satisfy rust-version in Cargo.toml)
+FROM rust:1.96-bookworm@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663 AS builder
 WORKDIR /build
 
-# Cache dependencies
 COPY Cargo.toml Cargo.lock ./
-COPY crates/hdbconnect-mcp/Cargo.toml crates/hdbconnect-mcp/
-COPY crates/hdbconnect-arrow/Cargo.toml crates/hdbconnect-arrow/
-RUN mkdir -p crates/hdbconnect-mcp/src crates/hdbconnect-arrow/src && \
-    echo "fn main() {}" > crates/hdbconnect-mcp/src/main.rs && \
-    touch crates/hdbconnect-arrow/src/lib.rs && \
-    cargo build --release -p hdbconnect-mcp && \
-    rm -rf crates/*/src
-
-# Build actual binary
 COPY crates/ crates/
-RUN cargo build --release -p hdbconnect-mcp --features http,telemetry
+
+# Cache mounts keep dependencies between builds; the binary is copied out of the mount.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/build/target \
+    cargo build --locked --release -p hdbconnect-mcp --features http,telemetry && \
+    cp target/release/hdbconnect-mcp /usr/local/bin/
 
 # Runtime stage
 FROM debian:bookworm-slim
@@ -22,7 +17,7 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates curl && \
     rm -rf /var/lib/apt/lists/*
 
-COPY --from=builder /build/target/release/hdbconnect-mcp /usr/local/bin/
+COPY --from=builder /usr/local/bin/hdbconnect-mcp /usr/local/bin/
 
 # Create entrypoint script with security warnings
 RUN printf '#!/bin/sh\n\

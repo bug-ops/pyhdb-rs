@@ -129,6 +129,8 @@ pub struct ConfigBuilder {
     row_limit: Option<NonZeroU32>,
     query_timeout: Duration,
     schema_filter: SchemaFilter,
+    schema_filter_mode: Option<String>,
+    schema_filter_schemas: Option<Vec<String>>,
     transport: TransportConfig,
     telemetry: TelemetryConfig,
     dml: DmlConfig,
@@ -149,6 +151,8 @@ impl ConfigBuilder {
             row_limit: None,
             query_timeout: Duration::from_secs(30),
             schema_filter: SchemaFilter::AllowAll,
+            schema_filter_mode: None,
+            schema_filter_schemas: None,
             transport: TransportConfig {
                 mode: TransportMode::Stdio,
                 http_host: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
@@ -200,6 +204,35 @@ impl ConfigBuilder {
     #[must_use]
     pub fn schema_filter(mut self, filter: SchemaFilter) -> Self {
         self.schema_filter = filter;
+        self
+    }
+
+    /// Set the schema filter mode, independently of the schema list.
+    ///
+    /// Each configuration layer sets only what it specifies; [`Self::build`] combines them.
+    /// A blank mode changes nothing.
+    #[must_use]
+    pub fn schema_filter_mode(mut self, mode: String) -> Self {
+        if !mode.trim().is_empty() {
+            self.schema_filter_mode = Some(mode);
+        }
+        self
+    }
+
+    /// Set the schemas of the filter, independently of its mode.
+    ///
+    /// Blank names are dropped, and a list without any name changes nothing.
+    #[must_use]
+    pub fn schema_filter_schemas<'a>(mut self, schemas: impl IntoIterator<Item = &'a str>) -> Self {
+        let schemas: Vec<String> = schemas
+            .into_iter()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_uppercase)
+            .collect();
+        if !schemas.is_empty() {
+            self.schema_filter_schemas = Some(schemas);
+        }
         self
     }
 
@@ -384,6 +417,12 @@ impl ConfigBuilder {
             .connection_url
             .ok_or_else(|| Error::Config("connection_url is required".into()))?;
 
+        let schema_filter = resolve_schema_filter(
+            self.schema_filter_mode.as_deref(),
+            self.schema_filter_schemas.as_deref(),
+            self.schema_filter,
+        )?;
+
         // Apply defaults for row_limit
         let row_limit = self.row_limit.or(NonZeroU32::new(10000));
 
@@ -422,7 +461,7 @@ impl ConfigBuilder {
             read_only: self.read_only,
             row_limit,
             query_timeout: self.query_timeout,
-            schema_filter: self.schema_filter,
+            schema_filter,
             transport: self.transport,
             telemetry: TelemetryConfig {
                 otlp_endpoint: self.telemetry.otlp_endpoint,
@@ -435,6 +474,28 @@ impl ConfigBuilder {
             #[cfg(feature = "cache")]
             cache: self.cache,
         })
+    }
+}
+
+/// Combine mode and schemas, rejecting a filter that is only partly specified.
+fn resolve_schema_filter(
+    mode: Option<&str>,
+    schemas: Option<&[String]>,
+    preset: SchemaFilter,
+) -> crate::Result<SchemaFilter> {
+    let Some(mode) = mode else {
+        return match schemas {
+            None => Ok(preset),
+            Some(_) => Err(Error::Config(
+                "Schema filter schemas are set without a mode".into(),
+            )),
+        };
+    };
+    match SchemaFilter::from_config(mode, schemas.unwrap_or_default())? {
+        SchemaFilter::Blacklist(denied) if denied.is_empty() => Err(Error::Config(
+            "Blacklist mode requires at least one schema".into(),
+        )),
+        filter => Ok(filter),
     }
 }
 
@@ -472,6 +533,56 @@ mod tests {
         assert!(!builder.cache.enabled);
         assert_eq!(builder.cache.backend, CacheBackend::Noop);
         assert_eq!(builder.cache.max_value_size, DEFAULT_MAX_VALUE_SIZE);
+    }
+
+    fn filtered(builder: ConfigBuilder) -> crate::Result<SchemaFilter> {
+        let url = Url::parse("hdbsql://user:pass@localhost:30015").unwrap();
+        Ok(builder.connection_url(url).build()?.schema_filter)
+    }
+
+    #[test]
+    fn test_schema_filter_settings_combine_across_layers() {
+        let lower = || {
+            ConfigBuilder::new()
+                .schema_filter_mode("whitelist".to_string())
+                .schema_filter_schemas(["app", "other"])
+        };
+
+        let narrowed = filtered(lower().schema_filter_schemas(["app"])).unwrap();
+        assert!(narrowed.is_allowed("APP") && !narrowed.is_allowed("OTHER"));
+
+        let switched = filtered(lower().schema_filter_mode("blacklist".to_string())).unwrap();
+        assert!(!switched.is_allowed("OTHER") && switched.is_allowed("THIRD"));
+
+        let disabled = filtered(lower().schema_filter_mode("none".to_string())).unwrap();
+        assert_matches!(disabled, SchemaFilter::AllowAll);
+    }
+
+    #[test]
+    fn test_blank_schema_filter_mode_changes_nothing() {
+        let lower = ConfigBuilder::new()
+            .schema_filter_mode("whitelist".to_string())
+            .schema_filter_schemas(["app"]);
+        let kept = filtered(lower.schema_filter_mode(" ".to_string())).unwrap();
+        assert!(kept.is_allowed("APP") && !kept.is_allowed("OTHER"));
+
+        let only_schemas = ConfigBuilder::new()
+            .schema_filter_mode(String::new())
+            .schema_filter_schemas(["app"]);
+        assert!(filtered(only_schemas).is_err());
+    }
+
+    #[test]
+    fn test_partial_schema_filter_is_rejected() {
+        let only_schemas = ConfigBuilder::new().schema_filter_schemas(["app"]);
+        assert!(filtered(only_schemas).is_err());
+
+        for mode in ["whitelist", "blacklist"] {
+            let only_mode = ConfigBuilder::new()
+                .schema_filter_mode(mode.to_string())
+                .schema_filter_schemas([" "]);
+            assert!(filtered(only_mode).is_err(), "{mode}");
+        }
     }
 
     #[test]

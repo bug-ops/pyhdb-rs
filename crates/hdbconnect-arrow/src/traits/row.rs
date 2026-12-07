@@ -52,6 +52,16 @@ impl RowLike for hdbconnect_async::Row {
     }
 }
 
+impl RowLike for Vec<HdbValue<'static>> {
+    fn len(&self) -> usize {
+        self.len()
+    }
+
+    fn get(&self, index: usize) -> &HdbValue<'static> {
+        &self[index]
+    }
+}
+
 /// Mock row for unit testing without HANA connection.
 ///
 /// # Example

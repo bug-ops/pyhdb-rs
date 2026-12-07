@@ -2,30 +2,60 @@
 //!
 //! Note: fetch methods raise `NotSupportedError`. Use `execute_arrow()` on connection.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
+use parking_lot::Mutex;
 use pyo3::prelude::*;
 use pyo3::types::PyList;
 use tokio::sync::Mutex as TokioMutex;
 
-use super::common::{ConnectionState, execute_query_impl};
+use super::common::{ConnectionState, execute_statement_impl};
 use super::connection::{AsyncConnectionInner, SharedAsyncConnection};
 use super::pool::PooledObject;
 use crate::cursor::state::ColumnDescription;
 use crate::error::PyHdbError;
+use crate::statement::{StatementOutcome, build_description};
 
 enum CursorConnection {
     Direct(SharedAsyncConnection),
     Pooled(Arc<TokioMutex<Option<PooledObject>>>),
 }
 
+/// What the cursor remembers about the last executed statement.
+struct LastStatement {
+    description: Option<Vec<ColumnDescription>>,
+    rowcount: i64,
+}
+
+impl Default for LastStatement {
+    fn default() -> Self {
+        Self {
+            description: None,
+            rowcount: -1,
+        }
+    }
+}
+
+impl From<StatementOutcome> for LastStatement {
+    fn from(outcome: StatementOutcome) -> Self {
+        match outcome {
+            StatementOutcome::Rows(rs) => Self {
+                description: Some(build_description(&rs)),
+                ..Self::default()
+            },
+            StatementOutcome::RowCount(rowcount) => Self {
+                rowcount,
+                ..Self::default()
+            },
+            StatementOutcome::Multiple(_) => Self::default(),
+        }
+    }
+}
+
 #[pyclass(name = "AsyncCursor", module = "hdbconnect.aio")]
 pub struct AsyncPyCursor {
     connection: CursorConnection,
-    /// Column descriptions from the last executed query. Set by `execute()`.
-    last_description: Arc<Mutex<Option<Vec<ColumnDescription>>>>,
-    #[pyo3(get)]
-    rowcount: i64,
+    last: Arc<Mutex<LastStatement>>,
     #[pyo3(get, set)]
     arraysize: usize,
 }
@@ -33,7 +63,7 @@ pub struct AsyncPyCursor {
 impl std::fmt::Debug for AsyncPyCursor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AsyncPyCursor")
-            .field("rowcount", &self.rowcount)
+            .field("rowcount", &self.last.lock().rowcount)
             .field("arraysize", &self.arraysize)
             .finish_non_exhaustive()
     }
@@ -43,8 +73,7 @@ impl AsyncPyCursor {
     pub fn new(connection: SharedAsyncConnection) -> Self {
         Self {
             connection: CursorConnection::Direct(connection),
-            last_description: Arc::new(Mutex::new(None)),
-            rowcount: -1,
+            last: Arc::default(),
             arraysize: 1,
         }
     }
@@ -52,9 +81,43 @@ impl AsyncPyCursor {
     pub fn from_pooled(pooled: Arc<TokioMutex<Option<PooledObject>>>) -> Self {
         Self {
             connection: CursorConnection::Pooled(pooled),
-            last_description: Arc::new(Mutex::new(None)),
-            rowcount: -1,
+            last: Arc::default(),
             arraysize: 1,
+        }
+    }
+}
+
+impl AsyncPyCursor {
+    /// Execute a statement and remember its description and row count.
+    fn run<'py>(&self, py: Python<'py>, sql: String) -> PyResult<Bound<'py, PyAny>> {
+        let last = Arc::clone(&self.last);
+        match &self.connection {
+            CursorConnection::Direct(conn) => {
+                let connection = Arc::clone(conn);
+                pyo3_async_runtimes::tokio::future_into_py(py, async move {
+                    let mut conn_guard = connection.lock().await;
+                    match &mut *conn_guard {
+                        AsyncConnectionInner::Connected { connection } => {
+                            let outcome = execute_statement_impl(connection, &sql).await?;
+                            *last.lock() = outcome.into();
+                            Ok(())
+                        }
+                        AsyncConnectionInner::Disconnected => Err(ConnectionState::Closed.into()),
+                    }
+                })
+            }
+            CursorConnection::Pooled(pooled) => {
+                let pooled = Arc::clone(pooled);
+                pyo3_async_runtimes::tokio::future_into_py(py, async move {
+                    let mut guard = pooled.lock().await;
+                    let obj = guard
+                        .as_mut()
+                        .ok_or_else(|| ConnectionState::ReturnedToPool.into_error())?;
+                    let outcome = execute_statement_impl(&obj.connection, &sql).await?;
+                    *last.lock() = outcome.into();
+                    Ok(())
+                })
+            }
         }
     }
 }
@@ -86,8 +149,13 @@ fn validate_procedure_name(name: &str) -> PyResult<()> {
 #[pymethods]
 impl AsyncPyCursor {
     #[getter]
+    fn rowcount(&self) -> i64 {
+        self.last.lock().rowcount
+    }
+
+    #[getter]
     fn description<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        match self.last_description.lock().unwrap().as_deref() {
+        match self.last.lock().description.as_deref() {
             Some(descs) => {
                 let rows: Vec<_> = descs
                     .iter()
@@ -116,6 +184,7 @@ impl AsyncPyCursor {
         sql: String,
         parameters: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        *self.last.lock() = LastStatement::default();
         if parameters.is_some() {
             return Err(PyHdbError::not_supported(
                 "parameterized queries are not supported in async cursor; \
@@ -123,41 +192,7 @@ impl AsyncPyCursor {
             )
             .into());
         }
-
-        // Branches are structurally similar but handle different connection wrapper types:
-        // Direct uses SharedAsyncConnection with AsyncConnectionInner enum,
-        // Pooled uses Arc<TokioMutex<Option<PooledObject>>> with Option unwrapping.
-        // Unifying would require a trait abstraction that adds complexity without benefit.
-        match &self.connection {
-            CursorConnection::Direct(conn) => {
-                let connection = Arc::clone(conn);
-                let desc_slot = Arc::clone(&self.last_description);
-                pyo3_async_runtimes::tokio::future_into_py(py, async move {
-                    let mut conn_guard = connection.lock().await;
-                    match &mut *conn_guard {
-                        AsyncConnectionInner::Connected { connection, .. } => {
-                            let desc = execute_query_impl(connection, &sql).await?;
-                            *desc_slot.lock().unwrap() = Some(desc);
-                            Ok(())
-                        }
-                        AsyncConnectionInner::Disconnected => Err(ConnectionState::Closed.into()),
-                    }
-                })
-            }
-            CursorConnection::Pooled(pooled) => {
-                let pooled = Arc::clone(pooled);
-                let desc_slot = Arc::clone(&self.last_description);
-                pyo3_async_runtimes::tokio::future_into_py(py, async move {
-                    let mut guard = pooled.lock().await;
-                    let obj = guard
-                        .as_mut()
-                        .ok_or_else(|| ConnectionState::ReturnedToPool.into_error())?;
-                    let desc = execute_query_impl(&mut obj.connection, &sql).await?;
-                    *desc_slot.lock().unwrap() = Some(desc);
-                    Ok(())
-                })
-            }
-        }
+        self.run(py, sql)
     }
 
     /// Call a stored database procedure (async).
@@ -182,6 +217,7 @@ impl AsyncPyCursor {
         procname: &str,
         parameters: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        *self.last.lock() = LastStatement::default();
         if parameters.is_some() {
             return Err(PyHdbError::not_supported(
                 "parameterized procedures are not supported in async cursor; \
@@ -191,34 +227,7 @@ impl AsyncPyCursor {
         }
 
         validate_procedure_name(procname)?;
-        let call_sql = format!("CALL {procname}()");
-
-        match &self.connection {
-            CursorConnection::Direct(conn) => {
-                let connection = Arc::clone(conn);
-                pyo3_async_runtimes::tokio::future_into_py(py, async move {
-                    let mut conn_guard = connection.lock().await;
-                    match &mut *conn_guard {
-                        AsyncConnectionInner::Connected { connection, .. } => {
-                            execute_query_impl(connection, &call_sql).await?;
-                            Ok(())
-                        }
-                        AsyncConnectionInner::Disconnected => Err(ConnectionState::Closed.into()),
-                    }
-                })
-            }
-            CursorConnection::Pooled(pooled) => {
-                let pooled = Arc::clone(pooled);
-                pyo3_async_runtimes::tokio::future_into_py(py, async move {
-                    let mut guard = pooled.lock().await;
-                    let obj = guard
-                        .as_mut()
-                        .ok_or_else(|| ConnectionState::ReturnedToPool.into_error())?;
-                    execute_query_impl(&mut obj.connection, &call_sql).await?;
-                    Ok(())
-                })
-            }
-        }
+        self.run(py, format!("CALL {procname}()"))
     }
 
     /// Skip to next result set.
@@ -261,7 +270,7 @@ impl AsyncPyCursor {
     }
 
     fn close(&mut self) {
-        self.rowcount = -1;
+        *self.last.lock() = LastStatement::default();
     }
 
     // PyO3 requires &self for Python __aiter__ protocol binding.
@@ -296,7 +305,8 @@ impl AsyncPyCursor {
     fn __repr__(&self) -> String {
         format!(
             "AsyncCursor(rowcount={}, arraysize={})",
-            self.rowcount, self.arraysize
+            self.last.lock().rowcount,
+            self.arraysize
         )
     }
 }

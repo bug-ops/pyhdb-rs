@@ -13,7 +13,7 @@
 //! | BIGINT | Int64 | |
 //! | REAL | Float32 | |
 //! | DOUBLE | Float64 | |
-//! | DECIMAL(p,s) | Decimal128(p,s) | Full precision |
+//! | DECIMAL(p,s), FIXED8/12/16 | Decimal128(p,s) | Full precision |
 //! | CHAR/VARCHAR | Utf8 | |
 //! | NCHAR/NVARCHAR | Utf8 | Unicode strings |
 //! | CLOB/NCLOB | LargeUtf8 | Large strings |
@@ -62,7 +62,8 @@ pub fn hana_type_to_arrow(type_id: TypeId, precision: Option<u8>, scale: Option<
 
         // Decimal types - preserve precision and scale
         // Note: SMALLDECIMAL is mapped to DECIMAL in hdbconnect 0.32+
-        TypeId::DECIMAL => {
+        // FIXED8/12/16 are the wire formats of DECIMAL columns; the driver yields decimals
+        TypeId::DECIMAL | TypeId::FIXED8 | TypeId::FIXED12 | TypeId::FIXED16 => {
             let p = precision.unwrap_or(38).min(38);
             let s = scale.unwrap_or(0);
             DataType::Decimal128(p, s)
@@ -93,11 +94,6 @@ pub fn hana_type_to_arrow(type_id: TypeId, precision: Option<u8>, scale: Option<
 
         // Boolean
         TypeId::BOOLEAN => DataType::Boolean,
-
-        // Fixed-size binary types (HANA specific)
-        TypeId::FIXED8 => DataType::FixedSizeBinary(8),
-        TypeId::FIXED12 => DataType::FixedSizeBinary(12),
-        TypeId::FIXED16 => DataType::FixedSizeBinary(16),
 
         // Spatial types - serialize as WKB binary
         TypeId::GEOMETRY | TypeId::POINT => DataType::Binary,
@@ -420,19 +416,13 @@ mod tests {
     }
 
     #[test]
-    fn test_fixed_size_binary_mappings() {
-        assert_eq!(
-            hana_type_to_arrow(TypeId::FIXED8, None, None),
-            DataType::FixedSizeBinary(8)
-        );
-        assert_eq!(
-            hana_type_to_arrow(TypeId::FIXED12, None, None),
-            DataType::FixedSizeBinary(12)
-        );
-        assert_eq!(
-            hana_type_to_arrow(TypeId::FIXED16, None, None),
-            DataType::FixedSizeBinary(16)
-        );
+    fn test_fixed_decimal_mappings() {
+        for type_id in [TypeId::FIXED8, TypeId::FIXED12, TypeId::FIXED16] {
+            assert_eq!(
+                hana_type_to_arrow(type_id, Some(15), Some(2)),
+                DataType::Decimal128(15, 2)
+            );
+        }
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
@@ -588,9 +578,6 @@ mod tests {
     fn test_type_category_all_binary() {
         assert_eq!(type_category(TypeId::BINARY), "Binary");
         assert_eq!(type_category(TypeId::VARBINARY), "Binary");
-        assert_eq!(type_category(TypeId::FIXED8), "Binary");
-        assert_eq!(type_category(TypeId::FIXED12), "Binary");
-        assert_eq!(type_category(TypeId::FIXED16), "Binary");
     }
 
     #[test]

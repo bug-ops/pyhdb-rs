@@ -1,0 +1,760 @@
+"""SAP HANA stand-in speaking the wire protocol of hdbconnect 0.33, for end-to-end tests.
+
+Run ``python hana_standin.py [--port 0] [--log requests.jsonl] [--tls-cert C --tls-key K]``.
+The first line on stdout is ``listening <port>``. SIGUSR1 drops every open session.
+Any user name and password are accepted.
+
+Statements are answered by the case-insensitive markers they contain:
+
+==================  ============================================================
+``ROWS_<n>``        result set with column ``N`` and ``n`` rows
+``FIXEDDEC<w>``     ``ID`` and ``AMOUNT`` DECIMAL(15,2) sent as FIXED8/12/16 (``w`` = "", 12, 16)
+``LOBS``            one CLOB, NCLOB and BLOB column
+``BIGLOB``          like ``LOBS``, with values that need further reads of the locator
+``HUGELOB``         like ``BIGLOB``, with values above 1 MiB
+``FARDATE``         TIMESTAMP and SECONDDATE in the year 9999
+``SELECT_TYPES``    one row covering the common column types
+``BIGCOL``          three rows with a 5000 character string
+``FAIL_QUERY``      server error instead of an answer
+``FAILPROC``        same, readable as a procedure name
+``DROP_CONN``       the connection is closed instead of answering
+``DROPFETCH``       the connection is closed on the first fetch
+``FAILFETCH``       server error on the first fetch
+``SLEEP_<ms>``      delayed answer
+``AFFECT_<n>``      DML reports ``n`` affected rows
+``BINPARAM``        placeholders are described as VARBINARY instead of INTEGER
+``TSPARAM``         placeholders are described as TIMESTAMP instead of INTEGER
+==================  ============================================================
+
+A command holding two statements is rejected like on a real server. Every request is
+appended to the log as one JSON object per line.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import datetime
+import json
+import re
+import signal
+import ssl
+import struct
+import sys
+from dataclasses import dataclass, field
+from enum import IntEnum
+from pathlib import Path
+from typing import TextIO
+
+FIRST_CHUNK = 32
+FIRST_LOB_CHUNK = 1000
+BIG_LOBS = ("clob-" * 2000, "nclöb" * 2000, bytes(range(256)) * 40)
+HUGE_LOBS = ("c" * ((1 << 20) + 10), "é" * 600_000, bytes((1 << 20) + 10))
+
+
+class TypeId(IntEnum):
+    TINYINT = 1
+    SMALLINT = 2
+    INT = 3
+    BIGINT = 4
+    DOUBLE = 7
+    NVARCHAR = 11
+    VARBINARY = 13
+    CLOB = 25
+    NCLOB = 26
+    BLOB = 27
+    BOOLEAN = 28
+    LONGDATE = 61
+    SECONDDATE = 62
+    DAYDATE = 63
+    SECONDTIME = 64
+    FIXED16 = 76
+    FIXED8 = 81
+    FIXED12 = 82
+
+
+class MessageType(IntEnum):
+    EXECUTE_DIRECT = 2
+    PREPARE = 3
+    EXECUTE = 13
+    READ_LOB = 16
+    AUTHENTICATE = 65
+    CONNECT = 66
+    COMMIT = 67
+    ROLLBACK = 68
+    CLOSE_RESULTSET = 69
+    DROP_STATEMENT = 70
+    FETCH_NEXT = 71
+    DISCONNECT = 77
+
+
+class PartKind(IntEnum):
+    COMMAND = 3
+    RESULTSET = 5
+    ERROR = 6
+    STATEMENT_ID = 10
+    ROWS_AFFECTED = 12
+    RESULTSET_ID = 13
+    READ_LOB_REQUEST = 17
+    READ_LOB_REPLY = 18
+    PARAMETERS = 32
+    AUTHENTICATION = 33
+    CONNECT_OPTIONS = 42
+    FETCH_SIZE = 45
+    PARAMETER_METADATA = 47
+    RESULTSET_METADATA = 48
+
+
+class FunctionCode(IntEnum):
+    NIL = 0
+    DDL = 1
+    INSERT = 2
+    UPDATE = 3
+    DELETE = 4
+    SELECT = 5
+    PROCEDURE_CALL = 8
+    FETCH = 10
+    COMMIT = 11
+    ROLLBACK = 12
+    READ_LOB = 16
+    DISCONNECT = 18
+    CLOSE_CURSOR = 19
+
+
+Value = int | float | str | bytes | None
+
+
+@dataclass(frozen=True)
+class Column:
+    name: str
+    type_id: TypeId
+    precision: int = 0
+    scale: int = 0
+
+
+@dataclass
+class Cursor:
+    columns: list[Column]
+    rows: list[list[Value]]
+    drop_on_fetch: bool = False
+    fail_on_fetch: bool = False
+
+
+@dataclass(frozen=True)
+class Request:
+    sequence: int
+    message_type: int
+    autocommit: bool
+    parts: dict[int, tuple[int, bytes]]
+
+    def body(self, kind: PartKind) -> bytes:
+        return self.parts[kind][1]
+
+
+class CloseSession(Exception):
+    """The stand-in ends the TCP connection."""
+
+
+class ServerError(Exception):
+    def __init__(self, code: int, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def _padding(length: int) -> int:
+    return (8 - length % 8) % 8
+
+
+def _part(kind: PartKind, body: bytes, count: int = 1, attributes: int = 0) -> bytes:
+    small = count < 32767
+    head = struct.pack(
+        "<bBhiii",
+        kind,
+        attributes,
+        count if small else -1,
+        0 if small else count,
+        len(body),
+        0,
+    )
+    return head + body + b"\0" * _padding(len(body))
+
+
+def _reply(
+    session: int,
+    sequence: int,
+    function: FunctionCode,
+    parts: list[bytes],
+    *,
+    error: bool = False,
+) -> bytes:
+    # The driver does not consume the padding of these kinds when they end a message.
+    unpadded = (PartKind.RESULTSET, PartKind.RESULTSET_ID, PartKind.READ_LOB_REPLY)
+    if parts and parts[-1][0] in unpadded:
+        parts = [*parts[:-1], parts[-1][: 16 + struct.unpack_from("<i", parts[-1], 8)[0]]]
+    body = b"".join(parts)
+    size = len(body) + 24
+    message = struct.pack("<qiIIhBBII", session, sequence, size, size, 1, 0, 0, 0, 0)
+    segment = struct.pack("<iihhbbh8x", size, 0, len(parts), 1, 5 if error else 2, 0, function)
+    return message + segment + body
+
+
+def _error_part(error: ServerError) -> bytes:
+    text = error.message.encode()
+    body = struct.pack("<iiib", error.code, 0, len(text), 1) + b"HY000" + text
+    return _part(PartKind.ERROR, body + b"\0" * (8 - (18 + len(text)) % 8))
+
+
+def _length_prefixed(data: bytes) -> bytes:
+    if len(data) <= 245:
+        return bytes([len(data)]) + data
+    if len(data) <= 0xFFFF:
+        return b"\xf6" + struct.pack("<H", len(data)) + data
+    return b"\xf7" + struct.pack("<I", len(data)) + data
+
+
+def _read_length_prefixed(data: bytes, offset: int) -> tuple[bytes, int]:
+    marker = data[offset]
+    offset += 1
+    if marker == 0xF6:
+        length = struct.unpack_from("<H", data, offset)[0]
+        offset += 2
+    elif marker == 0xF7:
+        length = struct.unpack_from("<I", data, offset)[0]
+        offset += 4
+    else:
+        length = marker
+    return data[offset : offset + length], offset + length
+
+
+def _auth_fields(fields: list[bytes]) -> bytes:
+    return struct.pack("<H", len(fields)) + b"".join(_length_prefixed(f) for f in fields)
+
+
+def _metadata(columns: list[Column]) -> bytes:
+    offsets: dict[str, int] = {}
+    names = b""
+    for column in columns:
+        if column.name not in offsets:
+            offsets[column.name] = len(names)
+            names += _length_prefixed(column.name.encode())
+    entries = b"".join(
+        struct.pack(
+            "<BBhhhIIII",
+            2,
+            c.type_id,
+            c.scale,
+            c.precision,
+            0,
+            0xFFFFFFFF,
+            0xFFFFFFFF,
+            offsets[c.name],
+            offsets[c.name],
+        )
+        for c in columns
+    )
+    return entries + names
+
+
+_INTEGER_FORMATS = {
+    TypeId.TINYINT: "<B",
+    TypeId.SMALLINT: "<h",
+    TypeId.INT: "<i",
+    TypeId.BIGINT: "<q",
+}
+_FIXED_WIDTHS = {TypeId.FIXED8: 8, TypeId.FIXED12: 12, TypeId.FIXED16: 16}
+_TEMPORAL_NULLS = {
+    TypeId.LONGDATE: ("<q", 3_155_380_704_000_000_001),
+    TypeId.SECONDDATE: ("<q", 315_538_070_401),
+    TypeId.DAYDATE: ("<i", 3_652_062),
+    TypeId.SECONDTIME: ("<i", 86_402),
+}
+_LOB_KINDS = {TypeId.BLOB: 1, TypeId.CLOB: 2, TypeId.NCLOB: 3}
+
+
+def _lob_bytes(value: str | bytes) -> bytes:
+    return value if isinstance(value, bytes) else value.encode()
+
+
+@dataclass
+class LobStore:
+    """LOBs of one session whose content did not fit into the result row."""
+
+    values: dict[int, str | bytes] = field(default_factory=dict)
+
+    def encode(self, type_id: TypeId, value: Value) -> bytes:
+        kind = _LOB_KINDS[type_id]
+        if value is None:
+            return bytes([kind, 0b001])
+        assert isinstance(value, str | bytes)
+        locator = len(self.values) + 1
+        complete = len(value) <= FIRST_LOB_CHUNK
+        if not complete:
+            self.values[locator] = value
+        chunk = _lob_bytes(value[:FIRST_LOB_CHUNK])
+        header = struct.pack("<QQQI", len(value), len(_lob_bytes(value)), locator, len(chunk))
+        return bytes([kind, 0b110 if complete else 0b010, 0, 0]) + header + chunk
+
+    def read(self, request: bytes) -> bytes:
+        # The offset is 1-based and counts characters for text, bytes for BLOB.
+        locator, offset, length = struct.unpack_from("<QQI", request)
+        value = self.values[locator]
+        end = offset - 1 + length
+        chunk = _lob_bytes(value[offset - 1 : end])
+        options = 0b110 if end >= len(value) else 0b010
+        return struct.pack("<QBi3x", locator, options, len(chunk)) + chunk
+
+
+def _encode(type_id: TypeId, value: Value, lobs: LobStore) -> bytes:
+    if type_id in _LOB_KINDS:
+        return lobs.encode(type_id, value)
+    if type_id in _TEMPORAL_NULLS:
+        fmt, null = _TEMPORAL_NULLS[type_id]
+        return struct.pack(fmt, null if value is None else value)
+    if type_id is TypeId.DOUBLE:
+        return b"\xff" * 8 if value is None else struct.pack("<d", value)
+    if type_id is TypeId.BOOLEAN:
+        return bytes([1 if value is None else (2 if value else 0)])
+    if type_id in (TypeId.NVARCHAR, TypeId.VARBINARY):
+        if value is None:
+            return b"\xff"
+        assert isinstance(value, str | bytes)
+        return _length_prefixed(value.encode() if isinstance(value, str) else value)
+    if value is None:
+        return b"\0"
+    assert isinstance(value, int)
+    if type_id in _FIXED_WIDTHS:
+        return b"\1" + value.to_bytes(_FIXED_WIDTHS[type_id], "little", signed=True)
+    return b"\1" + struct.pack(_INTEGER_FORMATS[type_id], value)
+
+
+def _rows_part(
+    columns: list[Column],
+    rows: list[list[Value]],
+    lobs: LobStore,
+    *,
+    final: bool,
+) -> bytes:
+    body = b"".join(
+        _encode(column.type_id, value, lobs)
+        for row in rows
+        for column, value in zip(columns, row, strict=True)
+    )
+    return _part(PartKind.RESULTSET, body, len(rows), 0x11 if final else 0)
+
+
+def _decode_parameters(data: bytes) -> list[int | str | None]:
+    """Decode bound parameters; binary values as hex, timestamps in ISO 8601."""
+    values: list[int | str | None] = []
+    offset = 0
+    while offset < len(data):
+        type_code = data[offset]
+        offset += 1
+        if type_code & 0x80 or type_code == 0:
+            values.append(None)
+        elif type_code in (TypeId.TINYINT, TypeId.SMALLINT, TypeId.INT, TypeId.BIGINT):
+            fmt = _INTEGER_FORMATS[TypeId(type_code)]
+            values.append(struct.unpack_from(fmt, data, offset)[0])
+            offset += struct.calcsize(fmt)
+        elif type_code == TypeId.LONGDATE:
+            ticks = struct.unpack_from("<q", data, offset)[0] - 1
+            since_year_one = datetime.timedelta(microseconds=ticks // 10)
+            values.append((datetime.datetime.min + since_year_one).isoformat())
+            offset += 8
+        elif type_code in (12, TypeId.VARBINARY):
+            raw, offset = _read_length_prefixed(data, offset)
+            values.append(raw.hex())
+        elif type_code in (8, 9, 10, TypeId.NVARCHAR, 29, 30):
+            raw, offset = _read_length_prefixed(data, offset)
+            values.append(raw.decode("utf-8", "replace"))
+        else:
+            values.append(f"<undecoded type {type_code}>")
+            break
+    return values
+
+
+def _ticks(year: int, month: int, day: int) -> int:
+    return datetime.date(year, month, day).toordinal() - 1
+
+
+def _select_types() -> tuple[list[Column], list[list[Value]]]:
+    columns = [
+        Column("C_TINYINT", TypeId.TINYINT, 3),
+        Column("C_SMALLINT", TypeId.SMALLINT, 5),
+        Column("C_INT", TypeId.INT, 10),
+        Column("C_BIGINT", TypeId.BIGINT, 19),
+        Column("C_DECIMAL", TypeId.FIXED8, 10, 2),
+        Column("C_DOUBLE", TypeId.DOUBLE, 15),
+        Column("C_NVARCHAR", TypeId.NVARCHAR, 50),
+        Column("C_BOOL", TypeId.BOOLEAN, 1),
+        Column("C_DATE", TypeId.DAYDATE, 10),
+        Column("C_TIMESTAMP", TypeId.LONGDATE, 27, 7),
+        Column("C_SECONDDATE", TypeId.SECONDDATE, 19),
+        Column("C_TIME", TypeId.SECONDTIME, 8),
+        Column("C_VARBINARY", TypeId.VARBINARY, 16),
+        Column("C_NCLOB", TypeId.NCLOB),
+        Column("C_CLOB", TypeId.CLOB),
+        Column("C_BLOB", TypeId.BLOB),
+        Column("C_NULL", TypeId.NVARCHAR, 10),
+    ]
+    row: list[Value] = [
+        1,
+        2,
+        3,
+        9_007_199_254_740_993,
+        12_345,
+        1.5,
+        "héllo",
+        True,
+        738_886,
+        638_396_640_001_234_567,
+        63_839_664_001,
+        3_601,
+        b"\x01\x02\xff",
+        "nclob content",
+        "clob content",
+        b"blob-bytes",
+        None,
+    ]
+    return columns, [row]
+
+
+def _catalog(sql: str) -> tuple[list[Column], list[list[Value]]] | None:
+    def text(*names: str) -> list[Column]:
+        return [Column(name, TypeId.NVARCHAR, 127) for name in names]
+
+    if "SYS.TABLE_COLUMNS" in sql:
+        columns = text("COLUMN_NAME", "DATA_TYPE_NAME", "IS_NULLABLE")
+        if "NOSUCH" in sql:
+            return columns, []
+        return columns, [["ID", "INTEGER", "FALSE"], ["NAME", "NVARCHAR", "TRUE"]]
+    if "SYS.TABLES" in sql:
+        return text("TABLE_NAME", "TABLE_TYPE"), [["ORDERS", "COLUMN"], ["CUSTOMERS", "ROW"]]
+    if "SYS.PROCEDURES" in sql:
+        columns = text("PROCEDURE_NAME", "SCHEMA_NAME", "PROCEDURE_TYPE", "IS_READ_ONLY")
+        return columns, [["P1", "APP", "SQLSCRIPT", "FALSE"]]
+    if "CURRENT_SCHEMA" in sql and sql.lstrip().startswith("SELECT"):
+        return text("CURRENT_SCHEMA"), [["SYSTEM"]]
+    return None
+
+
+def _query(sql: str) -> tuple[list[Column], list[list[Value]]]:
+    upper = sql.upper()
+    catalog = _catalog(upper)
+    if catalog is not None:
+        return catalog
+    if "SELECT_TYPES" in upper:
+        return _select_types()
+    if match := re.search(r"FIXEDDEC(12|16)?", upper):
+        type_id = TypeId[f"FIXED{match.group(1) or 8}"]
+        columns = [Column("ID", TypeId.INT, 10), Column("AMOUNT", type_id, 15, 2)]
+        return columns, [[1, 100], [2, 250], [3, -999], [4, None]]
+    if "HUGELOB" in upper:
+        columns = [
+            Column("C_CLOB", TypeId.CLOB),
+            Column("C_NCLOB", TypeId.NCLOB),
+            Column("C_BLOB", TypeId.BLOB),
+        ]
+        return columns, [list(HUGE_LOBS)]
+    if "LOBS" in upper or "BIGLOB" in upper:
+        columns = [
+            Column("C_CLOB", TypeId.CLOB),
+            Column("C_NCLOB", TypeId.NCLOB),
+            Column("C_BLOB", TypeId.BLOB),
+        ]
+        values: list[Value] = (
+            list(BIG_LOBS)
+            if "BIGLOB" in upper
+            else ["clob content", "nclob content", b"blob-bytes"]
+        )
+        return columns, [values, [None, None, None]]
+    if "FARDATE" in upper:
+        days = _ticks(9999, 12, 31)
+        columns = [Column("TS", TypeId.LONGDATE, 27, 7), Column("SD", TypeId.SECONDDATE, 19)]
+        return columns, [[days * 86_400 * 10**7 + 1, days * 86_400 + 1]]
+    if match := re.search(r"ROWS_(\d+)", upper):
+        return [Column("N", TypeId.INT, 10)], [[i] for i in range(int(match.group(1)))]
+    if "BIGCOL" in upper:
+        return [Column("S", TypeId.NVARCHAR, 5000)], [["x" * 5000] for _ in range(3)]
+    return [Column("ONE", TypeId.INT, 10)], [[1]]
+
+
+@dataclass
+class RequestLog:
+    stream: TextIO
+
+    def write(self, **entry: object) -> None:
+        self.stream.write(json.dumps(entry) + "\n")
+        self.stream.flush()
+
+
+@dataclass
+class Session:
+    session_id: int
+    log: RequestLog
+    cursors: dict[int, Cursor] = field(default_factory=dict)
+    statements: dict[int, str] = field(default_factory=dict)
+    next_id: int = 100
+    lobs: LobStore = field(default_factory=LobStore)
+
+    def _new_id(self) -> int:
+        self.next_id += 1
+        return self.next_id
+
+    async def answer(self, request: Request) -> tuple[FunctionCode, list[bytes]]:
+        match request.message_type:
+            case MessageType.AUTHENTICATE:
+                return self._authenticate(request)
+            case MessageType.CONNECT:
+                return self._connect()
+            case MessageType.DISCONNECT:
+                return FunctionCode.DISCONNECT, []
+            case MessageType.COMMIT:
+                return FunctionCode.COMMIT, []
+            case MessageType.ROLLBACK:
+                return FunctionCode.ROLLBACK, []
+            case MessageType.CLOSE_RESULTSET:
+                return FunctionCode.CLOSE_CURSOR, []
+            case MessageType.DROP_STATEMENT:
+                return FunctionCode.NIL, []
+            case MessageType.FETCH_NEXT:
+                return self._fetch(request)
+            case MessageType.READ_LOB:
+                chunk = self.lobs.read(request.body(PartKind.READ_LOB_REQUEST))
+                return FunctionCode.READ_LOB, [_part(PartKind.READ_LOB_REPLY, chunk)]
+            case MessageType.PREPARE:
+                return self._prepare(request.body(PartKind.COMMAND).decode())
+            case MessageType.EXECUTE_DIRECT:
+                sql = request.body(PartKind.COMMAND).decode()
+                return await self._execute(sql, parameter_rows=1)
+            case MessageType.EXECUTE:
+                return await self._execute_prepared(request)
+            case other:
+                raise ServerError(1, f"stand-in: unhandled message type {other}")
+
+    def _authenticate(self, request: Request) -> tuple[FunctionCode, list[bytes]]:
+        data = request.body(PartKind.AUTHENTICATION)
+        user, _ = _read_length_prefixed(data, 2)
+        self.log.write(session=self.session_id, event="login", user=user.decode())
+        challenge = _auth_fields([b"S" * 16, b"N" * 48])
+        fields = _auth_fields([b"SCRAMSHA256", challenge])
+        return FunctionCode.NIL, [_part(PartKind.AUTHENTICATION, fields)]
+
+    def _connect(self) -> tuple[FunctionCode, list[bytes]]:
+        fields = _auth_fields([b"SCRAMSHA256", b""])
+        # Without any option the driver panics as soon as it logs the connection at DEBUG.
+        connection_id = struct.pack("<BBi", 1, TypeId.INT, self.session_id)
+        return FunctionCode.NIL, [
+            _part(PartKind.AUTHENTICATION, fields),
+            _part(PartKind.CONNECT_OPTIONS, connection_id),
+        ]
+
+    def _fetch(self, request: Request) -> tuple[FunctionCode, list[bytes]]:
+        cursor_id = struct.unpack("<Q", request.body(PartKind.RESULTSET_ID))[0]
+        size = struct.unpack("<I", request.body(PartKind.FETCH_SIZE))[0]
+        cursor = self.cursors[cursor_id]
+        if cursor.drop_on_fetch:
+            raise CloseSession
+        if cursor.fail_on_fetch:
+            raise ServerError(4, "stand-in: out of memory during fetch")
+        chunk, cursor.rows = cursor.rows[:size], cursor.rows[size:]
+        return FunctionCode.FETCH, [
+            _rows_part(cursor.columns, chunk, self.lobs, final=not cursor.rows)
+        ]
+
+    def _prepare(self, sql: str) -> tuple[FunctionCode, list[bytes]]:
+        self._check_statement(sql)
+        statement_id = self._new_id()
+        self.statements[statement_id] = sql
+        parts = [_part(PartKind.STATEMENT_ID, struct.pack("<Q", statement_id))]
+        upper = sql.upper()
+        if count := upper.count("?"):
+            type_id = TypeId.INT
+            if "BINPARAM" in upper:
+                type_id = TypeId.VARBINARY
+            elif "TSPARAM" in upper:
+                type_id = TypeId.LONGDATE
+            descriptor = struct.pack("<BBBBIhhI", 2, type_id, 1, 0, 0xFFFFFFFF, 5000, 0, 0)
+            parts.append(_part(PartKind.PARAMETER_METADATA, descriptor * count, count))
+        if upper.lstrip().startswith(("SELECT", "WITH")):
+            columns, _ = _query(sql)
+            parts.append(_part(PartKind.RESULTSET_METADATA, _metadata(columns), len(columns)))
+            return FunctionCode.SELECT, parts
+        return FunctionCode.INSERT, parts
+
+    async def _execute_prepared(self, request: Request) -> tuple[FunctionCode, list[bytes]]:
+        statement_id = struct.unpack("<Q", request.body(PartKind.STATEMENT_ID))[0]
+        sql = self.statements[statement_id]
+        rows, data = request.parts.get(PartKind.PARAMETERS, (1, b""))
+        self.log.write(
+            session=self.session_id,
+            event="execute",
+            sql=sql,
+            parameter_rows=rows,
+            parameters=_decode_parameters(data),
+        )
+        return await self._execute(sql, parameter_rows=rows)
+
+    @staticmethod
+    def _check_statement(sql: str) -> None:
+        upper = sql.upper()
+        if "FAIL_QUERY" in upper or "FAILPROC" in upper:
+            raise ServerError(257, "sql syntax error: stand-in failure")
+        if ";" in upper.strip().rstrip(";") and "';'" not in upper:
+            raise ServerError(257, 'sql syntax error: incorrect syntax near ";"')
+
+    async def _execute(self, sql: str, *, parameter_rows: int) -> tuple[FunctionCode, list[bytes]]:
+        upper = sql.upper()
+        if match := re.search(r"SLEEP_(\d+)", upper):
+            await asyncio.sleep(int(match.group(1)) / 1000)
+        if "DROP_CONN" in upper:
+            raise CloseSession
+        self._check_statement(sql)
+        words = upper.split(None, 1)
+        verb = words[0] if words else ""
+        match verb:
+            case "INSERT" | "UPSERT" | "UPDATE" | "DELETE":
+                affected = re.search(r"AFFECT_(\d+)", upper)
+                counts = [int(affected.group(1))] if affected else [1] * parameter_rows
+                body = struct.pack(f"<{len(counts)}i", *counts)
+                function = FunctionCode["INSERT" if verb == "UPSERT" else verb]
+                return function, [_part(PartKind.ROWS_AFFECTED, body, len(counts))]
+            case "COMMIT" | "ROLLBACK":
+                return FunctionCode[verb], [_part(PartKind.ROWS_AFFECTED, struct.pack("<i", 0))]
+            case "SET" | "CREATE" | "DROP" | "ALTER" | "TRUNCATE":
+                return FunctionCode.DDL, [_part(PartKind.ROWS_AFFECTED, struct.pack("<i", 0))]
+            case "CALL":
+                return FunctionCode.PROCEDURE_CALL, []
+            case _:
+                return self._select(sql)
+
+    def _select(self, sql: str) -> tuple[FunctionCode, list[bytes]]:
+        upper = sql.upper()
+        columns, rows = _query(sql)
+        cursor_id = self._new_id()
+        first, rest = rows[:FIRST_CHUNK], rows[FIRST_CHUNK:]
+        self.cursors[cursor_id] = Cursor(
+            columns,
+            rest,
+            drop_on_fetch="DROPFETCH" in upper,
+            fail_on_fetch="FAILFETCH" in upper,
+        )
+        return FunctionCode.SELECT, [
+            _part(PartKind.RESULTSET_METADATA, _metadata(columns), len(columns)),
+            _part(PartKind.RESULTSET_ID, struct.pack("<Q", cursor_id)),
+            _rows_part(columns, first, self.lobs, final=not rest),
+        ]
+
+
+async def _read_request(reader: asyncio.StreamReader) -> Request:
+    header = await reader.readexactly(56)
+    _session, sequence, variable_size = struct.unpack_from("<qiI", header, 0)
+    _, _, part_count, _, _, message_type, autocommit, _ = struct.unpack_from(
+        "<iihhbbbB", header, 32
+    )
+    data = await reader.readexactly(variable_size - 24)
+    parts: dict[int, tuple[int, bytes]] = {}
+    offset = 0
+    for _ in range(part_count):
+        kind, _, count, big_count, size, _ = struct.unpack_from("<bBhiii", data, offset)
+        offset += 16
+        parts[kind] = (max(count, big_count), data[offset : offset + size])
+        offset += size + _padding(size)
+    return Request(sequence, message_type, bool(autocommit), parts)
+
+
+class StandIn:
+    def __init__(self, log: RequestLog) -> None:
+        self.log = log
+        self.writers: set[asyncio.StreamWriter] = set()
+        self.session_count = 0
+
+    def drop_all(self) -> None:
+        self.log.write(event="drop_all", count=len(self.writers))
+        for writer in list(self.writers):
+            writer.transport.abort()
+
+    async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self.session_count += 1
+        session = Session(self.session_count, self.log)
+        self.writers.add(writer)
+        try:
+            await self._serve(session, reader, writer)
+        except (asyncio.IncompleteReadError, ConnectionError, CloseSession):
+            pass
+        except Exception as error:
+            self.log.write(session=session.session_id, event="standin-error", error=repr(error))
+            print(f"stand-in error: {error!r}", file=sys.stderr)
+        finally:
+            self.writers.discard(writer)
+            self.log.write(session=session.session_id, event="closed")
+            writer.close()
+
+    async def _serve(
+        self,
+        session: Session,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        await reader.readexactly(14)
+        writer.write(b"\x04\x20\x00\x04\x01\x00\x00\x00")
+        await writer.drain()
+        while True:
+            request = await _read_request(reader)
+            command = request.parts.get(PartKind.COMMAND)
+            self.log.write(
+                session=session.session_id,
+                event="request",
+                type=request.message_type,
+                autocommit=request.autocommit,
+                sql=command[1].decode("utf-8", "replace") if command else None,
+            )
+            anonymous = request.message_type == MessageType.AUTHENTICATE
+            session_id = 0 if anonymous else session.session_id
+            try:
+                function, parts = await session.answer(request)
+                reply = _reply(session_id, request.sequence, function, parts)
+            except ServerError as error:
+                reply = _reply(
+                    session_id,
+                    request.sequence,
+                    FunctionCode.NIL,
+                    [_error_part(error)],
+                    error=True,
+                )
+            writer.write(reply)
+            await writer.drain()
+            if request.message_type == MessageType.DISCONNECT:
+                return
+
+
+async def _serve_forever(args: argparse.Namespace, log: RequestLog) -> None:
+    standin = StandIn(log)
+    tls: ssl.SSLContext | None = None
+    if args.tls_cert is not None:
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(args.tls_cert, args.tls_key)
+    server = await asyncio.start_server(standin.handle, "127.0.0.1", args.port, ssl=tls)
+    if hasattr(signal, "SIGUSR1"):
+        asyncio.get_running_loop().add_signal_handler(signal.SIGUSR1, standin.drop_all)
+    print(f"listening {server.sockets[0].getsockname()[1]}", flush=True)
+    async with server:
+        await server.serve_forever()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="SAP HANA wire-protocol stand-in")
+    parser.add_argument("--port", type=int, default=39915)
+    parser.add_argument("--log", type=Path, help="request log (JSON lines), default stderr")
+    parser.add_argument("--tls-cert", type=Path)
+    parser.add_argument("--tls-key", type=Path)
+    args = parser.parse_args()
+    if args.log is None:
+        asyncio.run(_serve_forever(args, RequestLog(sys.stderr)))
+        return
+    with args.log.open("a") as stream:
+        asyncio.run(_serve_forever(args, RequestLog(stream)))
+
+
+if __name__ == "__main__":
+    main()

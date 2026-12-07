@@ -34,7 +34,7 @@ pub use config::{
     TelemetryConfig, TransportConfig, TransportMode,
 };
 pub use error::{Error, Result};
-pub use pool::{Pool, PooledConnection, create_pool};
+pub use pool::{Pool, PooledConnection, close_pool, create_pool, install_crypto_provider};
 pub use security::{QueryGuard, SchemaFilter};
 pub use server::ServerHandler;
 pub use types::*;

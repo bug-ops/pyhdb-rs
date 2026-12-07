@@ -1051,6 +1051,11 @@ class Connection:
         Returns:
             RecordBatchReader for streaming Arrow results
 
+        Rows are fetched while the reader is consumed, and errors are raised then.
+        The reader stays usable after close(); the session ends once the reader is
+        released. A rollback() before the reader is exhausted can close the server
+        cursor unless the cursor holdability includes rollback.
+
         Example::
 
             import polars as pl
@@ -1279,7 +1284,7 @@ class Cursor:
     def rowcount(self) -> int:
         """Number of rows affected by the last DML operation.
 
-        Returns -1 for SELECT statements.
+        Returns -1 for SELECT, DDL and procedure calls.
         """
         ...
 
@@ -1295,7 +1300,12 @@ class Cursor:
         sql: str,
         parameters: Sequence[Any] | dict[str, Any] | None = None,
     ) -> None:
-        """Execute a SQL query.
+        """Execute a SQL statement (query, DML or DDL).
+
+        The previous result is discarded, also when the statement fails.
+
+        Timezone-aware datetime parameters are converted to UTC. A time parameter
+        with microseconds or a time zone raises DataError.
 
         Args:
             sql: SQL statement with ? placeholders for parameters
@@ -1427,6 +1437,9 @@ class Cursor:
 
         Returns:
             Single row as tuple, or None if no more rows
+
+        Raises:
+            ProgrammingError: If there is no active result set
         """
         ...
 
@@ -1438,6 +1451,9 @@ class Cursor:
 
         Returns:
             List of rows as tuples
+
+        Raises:
+            ProgrammingError: If there is no active result set
         """
         ...
 
@@ -1446,6 +1462,9 @@ class Cursor:
 
         Returns:
             List of all remaining rows as tuples
+
+        Raises:
+            ProgrammingError: If there is no active result set
         """
         ...
 
@@ -1491,7 +1510,9 @@ class Cursor:
             config: Optional Arrow configuration (batch_size, etc.)
 
         Returns:
-            RecordBatchReader for streaming Arrow results
+            RecordBatchReader for streaming Arrow results; it has no columns and no
+            rows if the statement returns no result set (DML, DDL). Fetch and
+            conversion errors are raised while the reader is consumed.
 
         Example::
 

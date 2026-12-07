@@ -54,9 +54,10 @@ use super::common::{
 use crate::config::{PyArrowConfig, PyConnectionConfig};
 use crate::connection::PyCacheStats;
 use crate::error::PyHdbError;
+use crate::runtime::InRuntime;
 use crate::tls::{PyTlsConfig, TlsConfigInner};
 use crate::types::prepared_cache::{
-    CacheStatistics, DEFAULT_CACHE_CAPACITY, PreparedStatementCache,
+    CacheStatistics, DEFAULT_CACHE_CAPACITY, PreparedStatementCache, StatementCache,
 };
 use crate::utils::{ParsedConnectionUrl, apply_tls_to_async_builder};
 
@@ -92,8 +93,8 @@ impl Default for PoolConfig {
 /// statement caching or connection metadata without modifying the underlying
 /// [`hdbconnect_async::Connection`].
 pub struct PooledConnectionInner {
-    pub connection: hdbconnect_async::Connection,
-    pub statement_cache: PreparedStatementCache<hdbconnect_async::PreparedStatement>,
+    pub connection: InRuntime<hdbconnect_async::Connection>,
+    pub statement_cache: StatementCache,
 }
 
 impl std::fmt::Debug for PooledConnectionInner {
@@ -200,7 +201,7 @@ impl Manager for HanaConnectionManager {
         };
 
         Ok(PooledConnectionInner {
-            connection,
+            connection: InRuntime::new(connection),
             statement_cache: PreparedStatementCache::new(self.cache_size),
         })
     }
@@ -321,20 +322,6 @@ impl std::fmt::Debug for PyConnectionPool {
             .field("url", &self.url)
             .field("max_size", &self.pool.status().max_size)
             .finish()
-    }
-}
-
-impl Drop for PyConnectionPool {
-    fn drop(&mut self) {
-        // hdbconnect_async::Connection::drop() spawns a tokio task to send a
-        // close notification to the server.  When idle connections are evicted
-        // from the pool (via pool.close()), they must be dropped while an active
-        // tokio reactor is running.  Calling pool.close() inside block_on() ensures
-        // the current thread is a tokio worker for the duration of the drop.
-        let pool = self.pool.clone();
-        crate::runtime::block_on(async move {
-            pool.close();
-        });
     }
 }
 

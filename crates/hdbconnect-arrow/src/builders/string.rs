@@ -5,7 +5,7 @@
 //! - `LargeUtf8` (CLOB, NCLOB)
 //! - `Binary` (BINARY)
 //! - `LargeBinary` (BLOB)
-//! - `FixedSizeBinary` (FIXED8, FIXED12, FIXED16)
+//! - `FixedSizeBinary` (explicit Arrow schemas only)
 
 use std::sync::Arc;
 
@@ -17,6 +17,42 @@ use arrow_array::builder::{
 use crate::Result;
 use crate::traits::builder::HanaCompatibleBuilder;
 use crate::traits::sealed::private::Sealed;
+
+/// Fail when a LOB of `len` bytes exceeds the configured limit.
+pub(crate) fn check_lob_size(len: u64, max_lob_bytes: Option<usize>) -> Result<()> {
+    match max_lob_bytes {
+        Some(max) if len > max as u64 => Err(crate::ArrowConversionError::value_conversion(
+            "lob",
+            format!("LOB of {len} bytes exceeds max_lob_bytes ({max})"),
+        )),
+        _ => Ok(()),
+    }
+}
+
+pub(crate) const fn is_lob_locator(value: &hdbconnect_async::HdbValue) -> bool {
+    use hdbconnect_async::HdbValue;
+
+    matches!(
+        value,
+        HdbValue::ASYNC_CLOB(_) | HdbValue::ASYNC_NCLOB(_) | HdbValue::ASYNC_BLOB(_)
+    )
+}
+
+fn unsupported_lob_value(
+    column: &str,
+    value: &hdbconnect_async::HdbValue,
+    target: &str,
+) -> crate::ArrowConversionError {
+    let message = if is_lob_locator(value) {
+        "LOB content is not loaded, use HanaBatchProcessor::process_row_async".to_string()
+    } else {
+        format!(
+            "cannot convert {:?} to {target}",
+            std::mem::discriminant(value)
+        )
+    };
+    crate::ArrowConversionError::value_conversion(column, message)
+}
 
 // ═══════════════════════════════════════════════════════════════════════════
 // String Builders
@@ -98,8 +134,9 @@ impl HanaCompatibleBuilder for StringBuilderWrapper {
 
 /// Builder for Arrow `LargeUtf8` arrays (CLOB, NCLOB).
 ///
-/// Supports eager materialization of CLOB and NCLOB LOB values with optional
-/// size limits to prevent OOM conditions.
+/// Accepts loaded content only. LOB locators are loaded by
+/// [`HanaBatchProcessor::process_row_async`](crate::HanaBatchProcessor::process_row_async),
+/// because reading them needs the connection.
 #[derive(Debug)]
 pub struct LargeStringBuilderWrapper {
     builder: LargeStringBuilder,
@@ -138,18 +175,6 @@ impl LargeStringBuilderWrapper {
         self.max_lob_bytes = Some(max);
         self
     }
-
-    fn materialize_clob(_clob: hdbconnect_async::types::CLob) -> Result<String> {
-        Err(crate::ArrowConversionError::lob_streaming(
-            "CLOB materialization via async connection not yet supported",
-        ))
-    }
-
-    fn materialize_nclob(_nclob: hdbconnect_async::types::NCLob) -> Result<String> {
-        Err(crate::ArrowConversionError::lob_streaming(
-            "NCLOB materialization via async connection not yet supported",
-        ))
-    }
 }
 
 impl Sealed for LargeStringBuilderWrapper {}
@@ -160,25 +185,10 @@ impl HanaCompatibleBuilder for LargeStringBuilderWrapper {
 
         match value {
             HdbValue::STRING(s) => {
+                check_lob_size(s.len() as u64, self.max_lob_bytes)?;
                 self.builder.append_value(s);
             }
-            HdbValue::ASYNC_CLOB(clob) => {
-                let content = Self::materialize_clob(clob.clone())?;
-                self.builder.append_value(&content);
-            }
-            HdbValue::ASYNC_NCLOB(nclob) => {
-                let content = Self::materialize_nclob(nclob.clone())?;
-                self.builder.append_value(&content);
-            }
-            other => {
-                return Err(crate::ArrowConversionError::value_conversion(
-                    "large_string",
-                    format!(
-                        "cannot convert {:?} to LargeUtf8",
-                        std::mem::discriminant(other)
-                    ),
-                ));
-            }
+            other => return Err(unsupported_lob_value("large_string", other, "LargeUtf8")),
         }
         self.len += 1;
         Ok(())
@@ -274,8 +284,9 @@ impl HanaCompatibleBuilder for BinaryBuilderWrapper {
 
 /// Builder for Arrow `LargeBinary` arrays (BLOB).
 ///
-/// Supports eager materialization of BLOB LOB values with optional
-/// size limits to prevent OOM conditions.
+/// Accepts loaded content only. LOB locators are loaded by
+/// [`HanaBatchProcessor::process_row_async`](crate::HanaBatchProcessor::process_row_async),
+/// because reading them needs the connection.
 #[derive(Debug)]
 pub struct LargeBinaryBuilderWrapper {
     builder: LargeBinaryBuilder,
@@ -308,12 +319,6 @@ impl LargeBinaryBuilderWrapper {
         self.max_lob_bytes = Some(max);
         self
     }
-
-    fn materialize_blob(_blob: hdbconnect_async::types::BLob) -> Result<Vec<u8>> {
-        Err(crate::ArrowConversionError::lob_streaming(
-            "BLOB materialization via async connection not yet supported",
-        ))
-    }
 }
 
 impl Sealed for LargeBinaryBuilderWrapper {}
@@ -324,21 +329,10 @@ impl HanaCompatibleBuilder for LargeBinaryBuilderWrapper {
 
         match value {
             HdbValue::BINARY(bytes) => {
+                check_lob_size(bytes.len() as u64, self.max_lob_bytes)?;
                 self.builder.append_value(bytes);
             }
-            HdbValue::ASYNC_BLOB(blob) => {
-                let content = Self::materialize_blob(blob.clone())?;
-                self.builder.append_value(&content);
-            }
-            other => {
-                return Err(crate::ArrowConversionError::value_conversion(
-                    "large_binary",
-                    format!(
-                        "cannot convert {:?} to LargeBinary",
-                        std::mem::discriminant(other)
-                    ),
-                ));
-            }
+            other => return Err(unsupported_lob_value("large_binary", other, "LargeBinary")),
         }
         self.len += 1;
         Ok(())
@@ -363,7 +357,9 @@ impl HanaCompatibleBuilder for LargeBinaryBuilderWrapper {
     }
 }
 
-/// Builder for Arrow `FixedSizeBinary` arrays (FIXED8, FIXED12, FIXED16).
+/// Builder for Arrow `FixedSizeBinary` arrays.
+///
+/// No HANA type maps here by default; it serves caller-provided schemas.
 #[derive(Debug)]
 pub struct FixedSizeBinaryBuilderWrapper {
     builder: FixedSizeBinaryBuilder,
@@ -570,6 +566,30 @@ mod tests {
     fn test_large_string_builder_default_capacity() {
         let builder = LargeStringBuilderWrapper::default_capacity();
         assert_eq!(builder.len(), 0);
+    }
+
+    #[test]
+    fn test_large_builders_enforce_max_lob_bytes() {
+        use hdbconnect_async::HdbValue;
+
+        let mut text = LargeStringBuilderWrapper::new(2, 16).with_max_lob_bytes(3);
+        text.append_hana_value(&HdbValue::STRING("abc".to_string()))
+            .unwrap();
+        let err = text
+            .append_hana_value(&HdbValue::STRING("abcd".to_string()))
+            .unwrap_err();
+        assert!(err.to_string().contains("max_lob_bytes"), "{err}");
+        assert_eq!(text.len(), 1);
+
+        let mut binary = LargeBinaryBuilderWrapper::new(2, 16).with_max_lob_bytes(3);
+        binary
+            .append_hana_value(&HdbValue::BINARY(vec![0; 3]))
+            .unwrap();
+        let err = binary
+            .append_hana_value(&HdbValue::BINARY(vec![0; 4]))
+            .unwrap_err();
+        assert!(err.to_string().contains("max_lob_bytes"), "{err}");
+        assert_eq!(binary.len(), 1);
     }
 
     #[test]

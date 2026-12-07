@@ -41,6 +41,7 @@ pub mod error;
 mod private;
 pub mod reader;
 pub mod runtime;
+mod statement;
 pub mod tls;
 pub mod types;
 pub mod utils;

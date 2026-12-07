@@ -13,9 +13,10 @@ use crate::config::{DEFAULT_ARROW_BATCH_SIZE, PyArrowConfig, PyConnectionConfig}
 use crate::cursor::PyCursor;
 use crate::error::PyHdbError;
 use crate::reader::PyRecordBatchReader;
-use crate::runtime::block_on;
+use crate::runtime::{InRuntime, block_on};
+use crate::statement::StatementOutcome;
 use crate::types::prepared_cache::{
-    CacheStatistics, DEFAULT_CACHE_CAPACITY, PreparedStatementCache,
+    CacheStatistics, DEFAULT_CACHE_CAPACITY, PreparedStatementCache, StatementCache,
 };
 use crate::utils::{VALIDATION_QUERY, validate_non_negative_f64, validate_positive_u32};
 
@@ -26,7 +27,7 @@ pub type SharedConnection = Arc<Mutex<ConnectionInner>>;
 #[derive(Debug)]
 pub enum ConnectionInner {
     /// Active connection.
-    Connected(hdbconnect_async::Connection),
+    Connected(InRuntime<hdbconnect_async::Connection>),
     /// Disconnected state.
     Disconnected,
 }
@@ -101,7 +102,7 @@ pub struct PyConnection {
     /// Auto-commit mode.
     autocommit: bool,
     /// Prepared statement cache.
-    stmt_cache: Mutex<PreparedStatementCache<hdbconnect_async::PreparedStatement>>,
+    stmt_cache: Mutex<StatementCache>,
 }
 
 impl PyConnection {
@@ -113,7 +114,7 @@ impl PyConnection {
     pub fn from_parts(
         inner: SharedConnection,
         autocommit: bool,
-        stmt_cache: Mutex<PreparedStatementCache<hdbconnect_async::PreparedStatement>>,
+        stmt_cache: Mutex<StatementCache>,
     ) -> Self {
         Self {
             inner,
@@ -136,7 +137,7 @@ impl PyConnection {
         let cache_size = config.statement_cache_size();
 
         Ok(Self {
-            inner: Arc::new(Mutex::new(ConnectionInner::Connected(conn))),
+            inner: Arc::new(Mutex::new(ConnectionInner::Connected(InRuntime::new(conn)))),
             autocommit: true,
             stmt_cache: Mutex::new(PreparedStatementCache::new(cache_size)),
         })
@@ -148,9 +149,7 @@ impl PyConnection {
     }
 
     /// Get the statement cache reference (for cursor integration).
-    pub const fn statement_cache(
-        &self,
-    ) -> &Mutex<PreparedStatementCache<hdbconnect_async::PreparedStatement>> {
+    pub const fn statement_cache(&self) -> &Mutex<StatementCache> {
         &self.stmt_cache
     }
 }
@@ -176,7 +175,7 @@ impl PyConnection {
             .map_err(|e| PyHdbError::operational(e.to_string()))?;
 
         Ok(Self {
-            inner: Arc::new(Mutex::new(ConnectionInner::Connected(conn))),
+            inner: Arc::new(Mutex::new(ConnectionInner::Connected(InRuntime::new(conn)))),
             autocommit: true,
             stmt_cache: Mutex::new(PreparedStatementCache::new(DEFAULT_CACHE_CAPACITY)),
         })
@@ -197,10 +196,7 @@ impl PyConnection {
         drop(evicted);
         drop(cache);
 
-        let old = std::mem::replace(&mut *self.inner.lock(), ConnectionInner::Disconnected);
-        if let ConnectionInner::Connected(conn) = old {
-            block_on(async move { drop(conn) });
-        }
+        *self.inner.lock() = ConnectionInner::Disconnected;
     }
 
     /// Commit the current transaction.
@@ -260,7 +256,7 @@ impl PyConnection {
         match &mut *guard {
             ConnectionInner::Connected(conn) => {
                 if check_connection {
-                    block_on(conn.query(VALIDATION_QUERY)).is_ok()
+                    block_on(async { conn.query(VALIDATION_QUERY).await.map(drop) }).is_ok()
                 } else {
                     true
                 }
@@ -761,9 +757,12 @@ impl PyConnection {
         let mut guard = self.inner.lock();
         match &mut *guard {
             ConnectionInner::Connected(conn) => {
-                let rs = block_on(conn.query(sql)).map_err(PyHdbError::from)?;
+                let outcome =
+                    block_on(async { conn.statement(sql).await.map(StatementOutcome::from) })
+                        .map_err(PyHdbError::from)?;
                 drop(guard);
-                PyRecordBatchReader::from_resultset(rs, batch_size)
+                let rs = outcome.into_result_set()?;
+                Ok(PyRecordBatchReader::from_resultset(rs, batch_size))
             }
             ConnectionInner::Disconnected => {
                 Err(PyHdbError::operational("connection is closed").into())

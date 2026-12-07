@@ -23,14 +23,15 @@ use super::cursor::AsyncPyCursor;
 use crate::config::PyArrowConfig;
 use crate::connection::PyCacheStats;
 use crate::error::PyHdbError;
-use crate::types::prepared_cache::{CacheStatistics, PreparedStatementCache};
+use crate::runtime::InRuntime;
+use crate::types::prepared_cache::{CacheStatistics, StatementCache};
 
 pub type SharedAsyncConnection = Arc<TokioMutex<AsyncConnectionInner>>;
 
 #[derive(Debug)]
 pub enum AsyncConnectionInner {
     Connected {
-        connection: hdbconnect_async::Connection,
+        connection: InRuntime<hdbconnect_async::Connection>,
     },
     Disconnected,
 }
@@ -60,7 +61,7 @@ impl AsyncConnectionInner {
 pub struct AsyncPyConnection {
     inner: SharedAsyncConnection,
     autocommit: bool,
-    statement_cache: Arc<TokioMutex<PreparedStatementCache<hdbconnect_async::PreparedStatement>>>,
+    statement_cache: Arc<TokioMutex<StatementCache>>,
 }
 
 impl AsyncPyConnection {
@@ -71,9 +72,7 @@ impl AsyncPyConnection {
     pub fn from_parts(
         inner: SharedAsyncConnection,
         autocommit: bool,
-        statement_cache: Arc<
-            TokioMutex<PreparedStatementCache<hdbconnect_async::PreparedStatement>>,
-        >,
+        statement_cache: Arc<TokioMutex<StatementCache>>,
     ) -> Self {
         Self {
             inner,
@@ -86,9 +85,7 @@ impl AsyncPyConnection {
         Arc::clone(&self.inner)
     }
 
-    pub fn statement_cache(
-        &self,
-    ) -> Arc<TokioMutex<PreparedStatementCache<hdbconnect_async::PreparedStatement>>> {
+    pub fn statement_cache(&self) -> Arc<TokioMutex<StatementCache>> {
         Arc::clone(&self.statement_cache)
     }
 }

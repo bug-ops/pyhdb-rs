@@ -67,6 +67,9 @@ pub struct QueryResult {
     /// Number of rows returned
     #[schemars(description = "Number of rows returned")]
     pub row_count: usize,
+    /// Whether rows were left out because of the row limit or the response size budget
+    #[schemars(description = "True if rows were omitted due to the row limit or response size")]
+    pub truncated: bool,
 }
 
 /// Schema name for elicitation
@@ -331,9 +334,9 @@ pub struct ProcedureResultSet {
     /// Number of rows in this result set
     #[schemars(description = "Number of rows returned")]
     pub row_count: usize,
-    /// Whether rows were truncated due to limit
+    /// Whether rows were left out because of the row limit or the response size budget
     #[serde(default)]
-    #[schemars(description = "Whether result was truncated due to row limit")]
+    #[schemars(description = "True if rows were omitted due to the row limit or response size")]
     pub truncated: bool,
 }
 

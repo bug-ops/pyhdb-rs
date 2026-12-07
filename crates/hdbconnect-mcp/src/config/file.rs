@@ -10,7 +10,6 @@ use url::Url;
 
 use super::builder::{ConfigBuilder, TransportMode};
 use crate::Result;
-use crate::security::SchemaFilter;
 
 /// Configuration file locations checked in order
 const CONFIG_PATHS: &[&str] = &[
@@ -92,16 +91,12 @@ fn apply_file_config(mut builder: ConfigBuilder, config: FileConfig) -> Result<C
         }
 
         if let Some(filter_config) = sec.schema_filter {
-            let schemas: Vec<String> = filter_config
-                .schemas
-                .unwrap_or_default()
-                .into_iter()
-                .map(|s| s.to_uppercase())
-                .collect();
-
-            let mode = filter_config.mode.as_deref().unwrap_or("none");
-            let filter = SchemaFilter::from_config(mode, &schemas)?;
-            builder = builder.schema_filter(filter);
+            if let Some(mode) = filter_config.mode {
+                builder = builder.schema_filter_mode(mode);
+            }
+            if let Some(schemas) = filter_config.schemas {
+                builder = builder.schema_filter_schemas(schemas.iter().map(String::as_str));
+            }
         }
     }
 
@@ -197,6 +192,7 @@ mod tests {
     use tempfile::NamedTempFile;
 
     use super::*;
+    use crate::security::SchemaFilter;
 
     fn create_temp_config(content: &str) -> NamedTempFile {
         let mut file = NamedTempFile::new().unwrap();

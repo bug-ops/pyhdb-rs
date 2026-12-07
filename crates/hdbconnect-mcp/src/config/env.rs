@@ -13,7 +13,6 @@ use super::dml::AllowedOperations;
 use crate::Result;
 #[cfg(feature = "cache")]
 use crate::cache::CacheBackend;
-use crate::security::SchemaFilter;
 
 /// Environment variable names
 mod vars {
@@ -114,12 +113,11 @@ fn load_connection_config(mut builder: ConfigBuilder) -> Result<ConfigBuilder> {
     }
 
     if let Ok(mode) = env::var(vars::MCP_SCHEMA_FILTER_MODE) {
-        let schemas: Vec<String> = env::var(vars::MCP_SCHEMA_FILTER_SCHEMAS)
-            .map(|s| s.split(',').map(|s| s.trim().to_uppercase()).collect())
-            .unwrap_or_default();
+        builder = builder.schema_filter_mode(mode);
+    }
 
-        let filter = SchemaFilter::from_config(&mode, &schemas)?;
-        builder = builder.schema_filter(filter);
+    if let Ok(schemas) = env::var(vars::MCP_SCHEMA_FILTER_SCHEMAS) {
+        builder = builder.schema_filter_schemas(schemas.split(','));
     }
 
     Ok(builder)
@@ -300,6 +298,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
+    use crate::security::SchemaFilter;
 
     static ENV_MUTEX: Mutex<()> = Mutex::new(());
 

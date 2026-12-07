@@ -39,7 +39,7 @@ use crate::config::PyConnectionConfig;
 use crate::connection::wrapper::{ConnectionInner, PyConnection};
 use crate::cursor_holdability::PyCursorHoldability;
 use crate::error::PyHdbError;
-use crate::runtime::block_on;
+use crate::runtime::{InRuntime, block_on};
 use crate::tls::{PyTlsConfig, TlsConfigInner};
 use crate::types::prepared_cache::{DEFAULT_CACHE_CAPACITY, PreparedStatementCache};
 use crate::utils::ParsedConnectionUrl;
@@ -450,7 +450,7 @@ impl PyConnectionBuilder {
         }
 
         Ok(PyConnection::from_parts(
-            Arc::new(Mutex::new(ConnectionInner::Connected(conn))),
+            Arc::new(Mutex::new(ConnectionInner::Connected(InRuntime::new(conn)))),
             true,
             Mutex::new(PreparedStatementCache::new(cache_size)),
         ))
@@ -795,7 +795,7 @@ impl PyAsyncConnectionBuilder {
             }
 
             let inner = Arc::new(TokioMutex::new(AsyncConnectionInner::Connected {
-                connection,
+                connection: InRuntime::new(connection),
             }));
 
             let statement_cache =
