@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **CI**: skip lint, build and test jobs for documentation-only changes
 - **BREAKING** **`hdbconnect-mcp`**: `JwtValidator::new` now returns `Result` and rejects an empty HS secret (`jsonwebtoken` 11.1 → 12.0) (#241)
 
 ### Security
