@@ -52,7 +52,7 @@ hdbconnect-arrow = { path = "crates/hdbconnect-arrow", version = "0.5.0" }
 jsonwebtoken = { version = "12.0.0", features = ["rust_crypto"] }
 arc-swap = "1.9"
 lru = "0.19.0"
-metrics = "0.24"
+metrics = "0.25"
 metrics-exporter-prometheus = "0.19"
 num-bigint = "0.4.8"
 num-traits = "0.2"
