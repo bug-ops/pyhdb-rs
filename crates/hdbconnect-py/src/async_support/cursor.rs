@@ -94,7 +94,7 @@ impl AsyncPyCursor {
         match &self.connection {
             CursorConnection::Direct(conn) => {
                 let connection = Arc::clone(conn);
-                pyo3_async_runtimes::tokio::future_into_py(py, async move {
+                crate::async_support::future_into_py(py, async move {
                     let mut conn_guard = connection.lock().await;
                     match &mut *conn_guard {
                         AsyncConnectionInner::Connected { connection } => {
@@ -108,7 +108,7 @@ impl AsyncPyCursor {
             }
             CursorConnection::Pooled(pooled) => {
                 let pooled = Arc::clone(pooled);
-                pyo3_async_runtimes::tokio::future_into_py(py, async move {
+                crate::async_support::future_into_py(py, async move {
                     let mut guard = pooled.lock().await;
                     let obj = guard
                         .as_mut()
@@ -299,7 +299,7 @@ impl AsyncPyCursor {
         _exc_tb: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         self.close();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move { Ok(false) })
+        crate::async_support::future_into_py(py, async move { Ok(false) })
     }
 
     fn __repr__(&self) -> String {

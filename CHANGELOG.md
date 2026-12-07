@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`hdbconnect-arrow`**: CLOB, NCLOB and BLOB values convert; out-of-range timestamps return an error instead of overflowing (#336)
 - **`pyhdb-rs`**: no process abort on parameterized execution or object teardown; DML/DDL and binary parameters work (#336)
 - **`pyhdb-rs`**: `execute_arrow` streams and propagates fetch errors; a failed `execute` no longer leaves previous rows (#336)
+- **`pyhdb-rs`**: async scripts no longer abort at interpreter exit while a result is still being delivered (#336)
 - **`hdbconnect-mcp`**: failed or cancelled `call_procedure`/`execute_dml` transactions no longer return a dirty connection to the pool (#336)
 - **`hdbconnect-mcp`**: a timed-out or cancelled query no longer lets the next request read its reply; `--url` errors no longer print the password (#336)
 - **`hdbconnect-mcp`**: TLS connections and connection teardown no longer panic; the pool discards broken connections (#336)

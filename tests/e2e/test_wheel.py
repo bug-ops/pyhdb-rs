@@ -40,10 +40,11 @@ def raises(call, error=Exception):
 """
 
 
-def run(url: str, script: str) -> None:
+def run(url: str, script: str, *, stdout: str | None = None, stderr: str | None = None) -> None:
     result = subprocess.run(
         [sys.executable, "-u", "-c", PRELUDE + textwrap.dedent(script)],
-        env={**os.environ, "STANDIN_URL": url},
+        # faulthandler prints the Python stacks when the interpreter dies from a signal.
+        env={**os.environ, "STANDIN_URL": url, "PYTHONFAULTHANDLER": "1", "RUST_BACKTRACE": "1"},
         capture_output=True,
         text=True,
         timeout=60,
@@ -51,6 +52,10 @@ def run(url: str, script: str) -> None:
     report = f"exit {result.returncode}\n{result.stdout}\n{result.stderr}"
     assert result.returncode == 0, report
     assert "panicked" not in result.stderr, report
+    if stdout is not None:
+        assert result.stdout == stdout, report
+    if stderr is not None:
+        assert stderr in result.stderr, report
 
 
 def test_connect_and_query(standin: Server) -> None:
@@ -279,6 +284,76 @@ TEARDOWN = {
 @pytest.mark.parametrize("script", TEARDOWN.values(), ids=TEARDOWN.keys())
 def test_teardown_does_not_abort(standin: Server, script: str) -> None:
     run(standin.url, script)
+
+
+# `aio.connect` whose delivering thread stays in Python for `DELAY` seconds after the loop
+# got the result.
+SLOW_DELIVERY = """
+import atexit, sys, time
+
+async def connect_with_slow_delivery():
+    loop = asyncio.get_running_loop()
+    deliver = loop.call_soon_threadsafe
+
+    def slow_deliver(*args, **kwargs):
+        handle = deliver(*args, **kwargs)
+        time.sleep(DELAY)
+        os.write(1, b"delivered")
+        return handle
+
+    loop.call_soon_threadsafe = slow_deliver
+    await aio.connect(URL)
+"""
+
+
+def test_exit_waits_for_async_result_delivery(standin: Server) -> None:
+    # The delivering thread is still in Python after the loop got the result. If finalization
+    # overtakes it, CPython < 3.14 ends it with pthread_exit, which aborts the process on Linux.
+    run(
+        standin.url,
+        "DELAY = 0.3\n"
+        + SLOW_DELIVERY
+        + textwrap.dedent("""
+        class SlowFinalization:
+            def __del__(self, sleep=time.sleep):
+                sleep(1)
+
+        # Not in `__main__`, whose globals the delivering thread keeps alive.
+        sys.modules["holder"] = type(sys)("holder")
+        sys.modules["holder"].keep = SlowFinalization()
+        asyncio.run(connect_with_slow_delivery())
+        """),
+        stdout="delivered",
+    )
+
+
+def test_exit_reports_a_delivery_it_stops_waiting_for(standin: Server) -> None:
+    run(
+        standin.url,
+        "DELAY = 7\n" + SLOW_DELIVERY + "asyncio.run(connect_with_slow_delivery())\n",
+        stderr="pyhdb_rs: an async result is still being delivered",
+    )
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+def test_forked_child_does_not_wait_for_parent_deliveries(standin: Server) -> None:
+    run(
+        standin.url,
+        "DELAY = 1\n"
+        + SLOW_DELIVERY
+        + textwrap.dedent("""
+        async def main():
+            await connect_with_slow_delivery()
+            child = os.fork()
+            if child == 0:
+                started = time.monotonic()
+                atexit._run_exitfuncs()
+                os._exit(int(time.monotonic() - started > 2))
+            assert os.waitpid(child, 0)[1] == 0, "the child waited at exit"
+
+        asyncio.run(main())
+        """),
+    )
 
 
 ARROW_APIS = {

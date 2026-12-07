@@ -731,7 +731,7 @@ impl PyAsyncConnectionBuilder {
         let application_version = self.application_version.clone();
         let application_source = self.application_source.clone();
 
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::async_support::future_into_py(py, async move {
             let mut builder = hdbconnect_async::ConnectParams::builder();
             builder.hostname(&host);
             builder.port(port);
