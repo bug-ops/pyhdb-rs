@@ -68,8 +68,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v7
-      - uses: moonrepo/setup-rust@v1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3 # v1.3.0
         with:
           channel: nightly
           components: rustfmt
@@ -86,16 +86,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
-      - uses: moonrepo/setup-rust@v1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3 # v1.3.0
         with:
           components: clippy
           cache-target: release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      - uses: mozilla-actions/sccache-action@v0.0.11
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       - name: Clippy
-        run: cargo clippy --workspace --all-features -- -D warnings
+        run: cargo clippy --workspace --all-features --all-targets -- -D warnings
         env:
           RUSTC_WRAPPER: sccache
           SCCACHE_GHA_ENABLED: "true"
@@ -107,8 +107,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Install ruff
@@ -128,15 +128,15 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v7
-      - uses: moonrepo/setup-rust@v1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3 # v1.3.0
         with:
           bins: cargo-nextest
           cache-target: release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      - uses: mozilla-actions/sccache-action@v0.0.11
-      - uses: actions/setup-python@v7
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Run tests
@@ -156,12 +156,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Build wheel (dev build for fast testing)
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           working-directory: python
           args: --out dist
@@ -169,7 +169,7 @@ jobs:
         env:
           SCCACHE_GHA_ENABLED: "true"
       - name: Upload wheel
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-wheel-ubuntu-latest
           path: python/dist/*.whl
@@ -186,12 +186,12 @@ jobs:
       matrix:
         os: [macos-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Build wheel (dev build for fast testing)
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           working-directory: python
           args: --out dist
@@ -199,7 +199,7 @@ jobs:
         env:
           SCCACHE_GHA_ENABLED: "true"
       - name: Upload wheel
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-wheel-${{ matrix.os }}
           path: python/dist/*.whl
@@ -215,37 +215,44 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ["3.12", "3.13", "3.14"]
+    env:
+      # Import the installed wheel, not the source package in the cwd.
+      PYTHONSAFEPATH: "1"
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
-      - uses: astral-sh/setup-uv@v7
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
         with:
           enable-cache: true
           cache-dependency-glob: python/uv.lock
           cache-suffix: ubuntu-latest-${{ matrix.python-version }}
       - name: Download wheel
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: test-wheel-ubuntu-latest
           path: python/dist
       - name: Install dependencies and wheel
         run: |
           uv sync --frozen --extra dev --no-install-project
-          uv pip install --find-links dist pyhdb_rs --reinstall-package pyhdb_rs
+          uv pip install --no-index --find-links dist pyhdb_rs --reinstall-package pyhdb_rs
+        working-directory: python
+      - name: Check type stubs against the wheel
+        if: matrix.python-version == '3.12'
+        run: uv run --no-sync python -P -m mypy.stubtest pyhdb_rs --allowlist stubtest-allowlist.txt
         working-directory: python
       - name: Run tests with coverage
         if: matrix.python-version == '3.12'
-        run: uv run pytest --cov=pyhdb_rs --cov-report=xml --benchmark-disable
+        run: uv run --no-sync pytest --cov=pyhdb_rs --cov-report=xml --benchmark-disable
         working-directory: python
       - name: Run tests
         if: matrix.python-version != '3.12'
-        run: uv run pytest --benchmark-disable
+        run: uv run --no-sync pytest --benchmark-disable
         working-directory: python
       - name: Upload Python coverage
         if: matrix.python-version == '3.12'
-        uses: codecov/codecov-action@v7
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: python/coverage.xml
@@ -263,28 +270,31 @@ jobs:
       matrix:
         os: [macos-latest, windows-latest]
         python-version: ["3.12", "3.13", "3.14"]
+    env:
+      # Import the installed wheel, not the source package in the cwd.
+      PYTHONSAFEPATH: "1"
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
-      - uses: astral-sh/setup-uv@v7
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
         with:
           enable-cache: true
           cache-dependency-glob: python/uv.lock
           cache-suffix: ${{ matrix.os }}-${{ matrix.python-version }}
       - name: Download wheel
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: test-wheel-${{ matrix.os }}
           path: python/dist
       - name: Install dependencies and wheel
         run: |
           uv sync --frozen --extra dev --no-install-project
-          uv pip install --find-links dist pyhdb_rs --reinstall-package pyhdb_rs
+          uv pip install --no-index --find-links dist pyhdb_rs --reinstall-package pyhdb_rs
         working-directory: python
       - name: Run tests
-        run: uv run pytest --benchmark-disable
+        run: uv run --no-sync pytest --benchmark-disable
         working-directory: python
 
   # Build cross-platform wheels (parallel with test-python after test-rust)
@@ -315,12 +325,12 @@ jobs:
           # NOTE: aarch64-pc-windows-msvc disabled until upstream deps
           # (advapi32-sys, username) support Windows ARM64
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Build wheel (dev build for cross-platform validation)
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           working-directory: python
           target: ${{ matrix.target }}
@@ -329,12 +339,11 @@ jobs:
           sccache: true
         env:
           SCCACHE_GHA_ENABLED: "true"
-          # ring's asm_base.h checks __ARM_ARCH but the manylinux2014-cross:aarch64 compiler
-          # does not define it automatically; -D__ARM_ARCH=8 fixes the preprocessor check
-          # and -march=armv8-a selects the correct instruction set for the cross-compiler
+          # The manylinux2014-cross aarch64 gcc does not predefine __ARM_ARCH, which the
+          # assembly built by aws-lc-sys may require.
           CFLAGS_aarch64_unknown_linux_gnu: "-march=armv8-a -D__ARM_ARCH=8"
       - name: Upload wheels
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wheels-cross-${{ matrix.target }}
           path: python/dist/*.whl
@@ -348,19 +357,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download test wheels (native x86_64)
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: test-wheel-*
           path: dist
           merge-multiple: true
       - name: Download cross wheels
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: wheels-cross-*
           path: dist
           merge-multiple: true
       - name: Upload all wheels
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wheels
           path: dist/*.whl
@@ -409,7 +418,7 @@ jobs:
       - name: Install dependencies and wheel
         run: |
           uv sync --frozen --extra dev --no-install-project
-          uv pip install --find-links dist pyhdb_rs --reinstall-package pyhdb_rs
+          uv pip install --no-index --find-links dist pyhdb_rs --reinstall-package pyhdb_rs
         working-directory: python
       - name: Run end-to-end tests
         # Test the downloaded wheel: no rebuild, and no source package from the cwd.
@@ -418,6 +427,73 @@ jobs:
         env:
           PYTHONSAFEPATH: "1"
           HDB_MCP_BIN: ${{ github.workspace }}/target/debug/hdbconnect-mcp
+
+  # Release-profile wheel, as published; interpreter-exit races only show up when repeated.
+  e2e-release:
+    name: E2E (release wheel)
+    needs: [lint-rust-fmt, lint-rust-clippy, lint-python]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      PYTHONSAFEPATH: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          # CPython < 3.14 ends late threads with pthread_exit during finalization.
+          python-version: "3.12"
+      - name: Build release wheel
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          working-directory: python
+          args: --release --out dist
+          sccache: true
+        env:
+          SCCACHE_GHA_ENABLED: "true"
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: python/uv.lock
+          cache-suffix: e2e-release
+      - name: Install dependencies and wheel
+        run: |
+          uv sync --frozen --extra dev --no-install-project
+          uv pip install --no-index --find-links dist pyhdb_rs --reinstall-package pyhdb_rs
+        working-directory: python
+      - name: Run wheel end-to-end tests
+        run: uv run --no-sync pytest ../tests/e2e --ignore-glob='*test_mcp*'
+        working-directory: python
+      - name: Repeat interpreter-exit tests
+        run: |
+          for i in $(seq 20); do
+            echo "iteration $i"
+            uv run --no-sync pytest ../tests/e2e --ignore-glob='*test_mcp*' -k 'exit or teardown or forked' -q
+          done
+        working-directory: python
+
+  # hdbconnect-py links libpython here; the other Rust jobs exclude it.
+  test-rust-py:
+    name: Test Rust (hdbconnect-py)
+    needs: [lint-rust-fmt, lint-rust-clippy, lint-python]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3 # v1.3.0
+        with:
+          bins: cargo-nextest
+          cache-target: debug
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Run tests
+        run: cargo nextest run -p hdbconnect-py --all-features
+        env:
+          RUSTC_WRAPPER: sccache
+          SCCACHE_GHA_ENABLED: "true"
 
   docker-mcp:
     name: MCP Docker image
@@ -446,15 +522,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
-      - uses: moonrepo/setup-rust@v1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3 # v1.3.0
         with:
           bins: cargo-llvm-cov
           cache-target: release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      - uses: mozilla-actions/sccache-action@v0.0.11
-      - uses: actions/setup-python@v7
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Generate coverage
@@ -464,7 +540,7 @@ jobs:
           RUSTC_WRAPPER: sccache
           SCCACHE_GHA_ENABLED: "true"
       - name: Upload coverage
-        uses: codecov/codecov-action@v7
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: lcov.info
@@ -483,6 +559,8 @@ jobs:
       - test-python-ubuntu
       - test-python
       - e2e
+      - e2e-release
+      - test-rust-py
       - docker-mcp
       - msrv
     runs-on: ubuntu-latest
@@ -502,19 +580,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Extract MSRV
         id: msrv
         run: |
           MSRV=$(grep '^rust-version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
           echo "version=$MSRV" >> $GITHUB_OUTPUT
-      - uses: moonrepo/setup-rust@v1
+      - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3 # v1.3.0
         with:
           channel: ${{ steps.msrv.outputs.version }}
           cache-target: release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      - uses: mozilla-actions/sccache-action@v0.0.11
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       - name: Check MSRV
         run: cargo check --workspace
         env:

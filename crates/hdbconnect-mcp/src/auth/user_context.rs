@@ -7,7 +7,6 @@ use rmcp::service::{RequestContext, ServiceRole};
 
 #[cfg(feature = "http")]
 use super::AuthenticatedUser;
-#[cfg(feature = "cache")]
 use crate::constants::CACHE_SYSTEM_USER;
 
 /// Extract user identifier from `RequestContext` for cache key generation.
@@ -20,7 +19,6 @@ use crate::constants::CACHE_SYSTEM_USER;
 /// Returns `CACHE_SYSTEM_USER` when:
 /// - No HTTP Parts in extensions (stdio transport)
 /// - No `AuthenticatedUser` in Parts (auth disabled)
-#[cfg(feature = "cache")]
 pub fn extract_user_id<R: ServiceRole>(context: &RequestContext<R>) -> &str {
     #[cfg(feature = "http")]
     {
@@ -42,7 +40,7 @@ pub fn extract_user_id<R: ServiceRole>(context: &RequestContext<R>) -> &str {
 ///
 /// This helper duplicates the extraction logic for use in unit tests where
 /// `RequestContext` cannot be easily constructed.
-#[cfg(all(feature = "cache", feature = "http", test))]
+#[cfg(all(feature = "http", test))]
 fn extract_user_id_from_extensions(extensions: &rmcp::model::Extensions) -> &str {
     extensions
         .get::<axum::http::request::Parts>()
@@ -52,10 +50,10 @@ fn extract_user_id_from_extensions(extensions: &rmcp::model::Extensions) -> &str
 
 #[cfg(test)]
 mod tests {
-    #[allow(unused_imports)]
+    #[cfg(feature = "http")]
     use super::*;
 
-    #[cfg(all(feature = "http", feature = "cache"))]
+    #[cfg(feature = "http")]
     mod http_tests {
         use axum::body::Body;
         use axum::http::Request;
@@ -200,7 +198,7 @@ mod tests {
         }
     }
 
-    #[cfg(all(not(feature = "http"), feature = "cache"))]
+    #[cfg(not(feature = "http"))]
     mod non_http_tests {
         use rmcp::model::Extensions;
 

@@ -23,14 +23,23 @@
 //! stream never looks like a shorter result.
 
 use std::sync::Arc;
+#[cfg(feature = "async")]
+use std::task::Poll;
 
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use hdbconnect_arrow::{BatchConfig, FieldMetadataExt, HanaBatchProcessor};
+use hdbconnect_async::ResultSet;
 use pyo3::prelude::*;
 
+#[cfg(feature = "async")]
+use crate::async_support::{Revocation, SessionRef};
 use crate::error::PyHdbError;
-use crate::runtime::{InRuntime, block_on};
+#[cfg(feature = "async")]
+use crate::runtime::InRuntime;
+#[cfg(feature = "async")]
+use crate::session::{CheckedOut, Executed};
+use crate::session::{RowSource, SlotHandle, no_result_set};
 
 /// Streams Arrow `RecordBatches` from HANA result set.
 /// Implements `__arrow_c_stream__` for zero-copy transfer.
@@ -47,43 +56,50 @@ impl std::fmt::Debug for PyRecordBatchReader {
     }
 }
 
-/// Rows of one result set, converted to batches on demand.
+/// Converts the rows of one result set to batches on demand.
 struct BatchStream {
-    /// `None` once the stream ended or failed.
-    result_set: Option<InRuntime<hdbconnect_async::ResultSet>>,
     processor: HanaBatchProcessor,
+    /// Set once the stream ended or failed.
+    done: bool,
 }
 
 impl BatchStream {
-    fn new(
-        result_set: InRuntime<hdbconnect_async::ResultSet>,
-        batch_size: usize,
-    ) -> (Self, SchemaRef) {
+    fn new(result_set: &ResultSet, config: BatchConfig) -> Result<(Self, SchemaRef), PyHdbError> {
         let fields: Vec<_> = result_set
             .metadata()
             .iter()
             .map(FieldMetadataExt::to_arrow_field)
             .collect();
         let schema = Arc::new(arrow_schema::Schema::new(fields));
-        let config = BatchConfig::with_batch_size(batch_size);
         let stream = Self {
-            result_set: Some(result_set),
-            processor: HanaBatchProcessor::new(Arc::clone(&schema), config),
+            processor: HanaBatchProcessor::new(Arc::clone(&schema), config)?,
+            done: false,
         };
-        (stream, schema)
+        Ok((stream, schema))
     }
 
-    async fn next_batch(&mut self) -> Option<Result<RecordBatch, arrow_schema::ArrowError>> {
-        let result_set = self.result_set.as_mut()?;
+    /// `stop` is asked before each row; once it says so the stream ends without a batch.
+    async fn next_batch(
+        &mut self,
+        rows: &mut impl RowSource,
+        stop: impl Fn() -> bool + Send,
+    ) -> Option<BatchResult> {
+        if self.done {
+            return None;
+        }
         loop {
-            let converted = match result_set.next_row().await {
+            if stop() {
+                self.done = true;
+                return None;
+            }
+            let converted = match rows.next_row().await {
                 Ok(Some(row)) => self.processor.process_row_async(row).await,
                 Ok(None) => {
-                    self.result_set = None;
+                    self.done = true;
                     return self.processor.flush().map_err(to_arrow_error).transpose();
                 }
                 Err(e) => {
-                    self.result_set = None;
+                    self.done = true;
                     return Some(Err(to_arrow_error(e)));
                 }
             };
@@ -91,13 +107,15 @@ impl BatchStream {
                 Ok(Some(batch)) => return Some(Ok(batch)),
                 Ok(None) => {}
                 Err(e) => {
-                    self.result_set = None;
+                    self.done = true;
                     return Some(Err(to_arrow_error(e)));
                 }
             }
         }
     }
 }
+
+type BatchResult = Result<RecordBatch, arrow_schema::ArrowError>;
 
 /// Converts a fetch or conversion error to an Arrow stream error.
 fn to_arrow_error(e: impl std::fmt::Display) -> arrow_schema::ArrowError {
@@ -106,15 +124,30 @@ fn to_arrow_error(e: impl std::fmt::Display) -> arrow_schema::ArrowError {
 
 /// Reader of the sync API: fetches only when the consumer asks for a batch.
 struct SyncStreamingReader {
+    /// `None` once the stream ended or failed.
+    slot: Option<Arc<SlotHandle>>,
     stream: BatchStream,
     schema: SchemaRef,
 }
 
 impl Iterator for SyncStreamingReader {
-    type Item = Result<RecordBatch, arrow_schema::ArrowError>;
+    type Item = BatchResult;
 
     fn next(&mut self) -> Option<Self::Item> {
-        block_on(self.stream.next_batch())
+        let slot = self.slot.as_ref()?;
+        let stream = &mut self.stream;
+        let item = slot
+            .read(async |open| stream.next_batch(open, || false).await)
+            .unwrap_or_else(|e| Some(Err(to_arrow_error(e))));
+        match &item {
+            Some(Ok(_)) => {}
+            Some(Err(_)) => self.slot = None,
+            None => {
+                slot.release_statement();
+                self.slot = None;
+            }
+        }
+        item
     }
 }
 
@@ -132,60 +165,62 @@ impl PyRecordBatchReader {
     }
 
     /// Reader without columns or rows, for statements that return no result set.
-    fn empty() -> Self {
+    pub(crate) fn empty() -> Self {
         let schema = Arc::new(arrow_schema::Schema::empty());
         Self::from_reader(Box::new(arrow_array::RecordBatchIterator::new([], schema)))
     }
 
     /// Creates a lazy reader for the sync API.
-    pub(crate) fn from_resultset(
-        result_set: Option<InRuntime<hdbconnect_async::ResultSet>>,
-        batch_size: usize,
-    ) -> Self {
-        result_set.map_or_else(Self::empty, |rs| {
-            let (stream, schema) = BatchStream::new(rs, batch_size);
-            Self::from_reader(Box::new(SyncStreamingReader { stream, schema }))
-        })
+    pub(crate) fn from_slot(
+        slot: Arc<SlotHandle>,
+        config: BatchConfig,
+    ) -> Result<Self, PyHdbError> {
+        let (stream, schema) = slot.with(|open| {
+            open.current()
+                .ok_or_else(no_result_set)
+                .and_then(|result_set| BatchStream::new(result_set, config))
+        })??;
+        Ok(Self::from_reader(Box::new(SyncStreamingReader {
+            slot: Some(slot),
+            stream,
+            schema,
+        })))
     }
 
-    /// Creates a reader from async result set with true streaming semantics.
+    /// Creates a reader of the async API, with true streaming semantics.
     ///
-    /// # Memory Guarantees
-    ///
-    /// Memory usage is `O(batch_size)` - constant regardless of total row count.
-    /// Rows are fetched one-by-one via `next_row().await` and batched incrementally.
+    /// Memory usage is `O(batch_size)`, regardless of the total row count.
     #[cfg(feature = "async")]
-    pub(crate) fn from_resultset_async(
-        result_set: Option<InRuntime<hdbconnect_async::ResultSet>>,
-        batch_size: usize,
-    ) -> Self {
-        result_set.map_or_else(Self::empty, |rs| {
-            Self::from_reader(Box::new(AsyncStreamingReader::new(rs, batch_size)))
-        })
+    pub(crate) fn from_execution(
+        lease: SessionRef,
+        executed: Executed,
+        config: BatchConfig,
+    ) -> Result<Self, PyHdbError> {
+        let Executed { outcome, statement } = executed;
+        let Some(result_set) = outcome.into_result_set()? else {
+            return Ok(Self::empty());
+        };
+        let reader = AsyncStreamingReader::new(lease, result_set, statement, config)?;
+        Ok(Self::from_reader(Box::new(reader)))
     }
 }
 
-/// Async streaming reader with true row-by-row streaming and async backpressure.
+/// Async streaming reader with row-by-row streaming and async backpressure.
 ///
-/// Uses `tokio::sync::mpsc` channel and `next_row().await` for efficient streaming:
+/// A producer task fetches ahead into a channel of
+/// [`CHANNEL_BUFFER_SIZE`](Self::CHANNEL_BUFFER_SIZE) batches. It stops, releasing the
+/// result set, when the consumer is dropped, the connection is closed or a pooled
+/// connection is released. Reading after one of the latter two fails.
 ///
-/// - `O(batch_size)` memory: Rows fetched one-by-one, not materialized
-/// - Async backpressure: `sender.send().await` pauses producer when channel full
-/// - Early termination: Consumer can stop iteration without loading all data
-///
-/// The channel buffer size is set to 4 batches, providing a balance between
-/// throughput (pipelining) and memory usage.
-///
-/// # Thread Safety
-///
-/// The `blocking_recv()` call in `Iterator::next` is safe because:
-/// 1. Consumer runs in Python GIL thread (not a tokio worker thread)
-/// 2. Producer runs on tokio runtime with async send semantics
-/// 3. This pattern is explicitly supported by tokio for bridging async/sync code
+/// `blocking_recv()` in `Iterator::next` is safe because the consumer runs on a Python
+/// thread, never on a tokio worker.
 #[cfg(feature = "async")]
 struct AsyncStreamingReader {
-    receiver: tokio::sync::mpsc::Receiver<Result<RecordBatch, arrow_schema::ArrowError>>,
+    /// `None` marks a complete result; a channel closed without it was interrupted.
+    receiver: tokio::sync::mpsc::Receiver<Option<BatchResult>>,
+    revocation: Revocation,
     schema: SchemaRef,
+    finished: bool,
 }
 
 #[cfg(feature = "async")]
@@ -194,32 +229,98 @@ impl AsyncStreamingReader {
     const CHANNEL_BUFFER_SIZE: usize = 4;
 
     /// Spawns the producer task; must be called inside a tokio runtime.
-    fn new(result_set: InRuntime<hdbconnect_async::ResultSet>, batch_size: usize) -> Self {
-        let (mut stream, schema) = BatchStream::new(result_set, batch_size);
+    fn new(
+        lease: SessionRef,
+        result_set: InRuntime<ResultSet>,
+        statement: Option<CheckedOut>,
+        config: BatchConfig,
+    ) -> Result<Self, PyHdbError> {
+        let (mut stream, schema) = BatchStream::new(&result_set, config)?;
         let (sender, receiver) = tokio::sync::mpsc::channel(Self::CHANNEL_BUFFER_SIZE);
+        let revocation = lease.revocation();
+        let mut revoked = revocation.signal.clone();
 
         tokio::task::spawn(async move {
-            while let Some(item) = stream.next_batch().await {
-                if sender.send(item).await.is_err() {
-                    return; // Consumer dropped, stop producing
+            // The lease is held until the result set is dropped, so a pooled connection
+            // is not reset while it is still being read.
+            let mut result_set = result_set;
+            let mut complete = false;
+            while !*revoked.borrow_and_update() {
+                let item = stream
+                    .next_batch(&mut *result_set, || *revoked.borrow())
+                    .await;
+                if *revoked.borrow() {
+                    break;
                 }
+                let Some(item) = item else {
+                    if let Some(statement) = statement {
+                        lease.session.check_in(statement);
+                    }
+                    complete = true;
+                    break;
+                };
+                let failed = item.is_err();
+                if !send_unless_closed(&sender, Some(item), revoked.clone()).await || failed {
+                    break;
+                }
+            }
+            drop(result_set);
+            drop(lease);
+            if complete {
+                // Fails only if the consumer is gone.
+                let _consumer_gone = sender.send(None).await;
             }
         });
 
-        Self { receiver, schema }
+        Ok(Self {
+            receiver,
+            revocation,
+            schema,
+            finished: false,
+        })
     }
+}
+
+/// Returns `false` if the consumer is gone or the session was closed first.
+#[cfg(feature = "async")]
+async fn send_unless_closed(
+    sender: &tokio::sync::mpsc::Sender<Option<BatchResult>>,
+    item: Option<BatchResult>,
+    mut closed: tokio::sync::watch::Receiver<bool>,
+) -> bool {
+    let mut send = std::pin::pin!(sender.send(item));
+    let mut close = std::pin::pin!(closed.wait_for(|closed| *closed));
+    std::future::poll_fn(|cx| {
+        if close.as_mut().poll(cx).is_ready() {
+            Poll::Ready(false)
+        } else {
+            send.as_mut().poll(cx).map(|sent| sent.is_ok())
+        }
+    })
+    .await
 }
 
 #[cfg(feature = "async")]
 impl Iterator for AsyncStreamingReader {
-    type Item = Result<RecordBatch, arrow_schema::ArrowError>;
+    type Item = BatchResult;
 
     fn next(&mut self) -> Option<Self::Item> {
-        // blocking_recv() is safe here because:
-        // 1. Consumer runs in Python GIL thread (not tokio worker)
-        // 2. Producer is on tokio runtime with async send
-        // 3. This pattern is the recommended way to bridge async/sync in tokio
-        self.receiver.blocking_recv()
+        if self.finished {
+            return None;
+        }
+        if !*self.revocation.signal.borrow()
+            && let Some(message) = self.receiver.blocking_recv()
+        {
+            self.finished = !matches!(message, Some(Ok(_)));
+            return message;
+        }
+        self.finished = true;
+        let reason = if *self.revocation.signal.borrow() {
+            self.revocation.reason
+        } else {
+            "result stream was interrupted"
+        };
+        Some(Err(to_arrow_error(PyHdbError::operational(reason))))
     }
 }
 
@@ -232,7 +333,10 @@ impl arrow_array::RecordBatchReader for AsyncStreamingReader {
 
 #[pymethods]
 impl PyRecordBatchReader {
-    #[allow(clippy::wrong_self_convention)]
+    #[expect(
+        clippy::wrong_self_convention,
+        reason = "consumes the reader behind the Python object"
+    )]
     fn to_pyarrow<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self
             .inner
@@ -286,7 +390,7 @@ impl PyRecordBatchReader {
     /// ```python
     /// import polars as pl
     /// reader = conn.execute_arrow("SELECT * FROM table")
-    /// df = pl.from_arrow(reader)  # Uses __arrow_c_stream__ internally
+    /// df = pl.DataFrame(reader)  # Uses __arrow_c_stream__ internally
     /// ```
     #[pyo3(signature = (requested_schema=None))]
     fn __arrow_c_stream__<'py>(

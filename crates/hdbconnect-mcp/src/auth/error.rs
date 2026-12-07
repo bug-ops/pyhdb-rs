@@ -2,52 +2,95 @@
 
 use thiserror::Error;
 
+use crate::Cause;
+
+/// Why a request could not be authenticated or authorized.
 #[derive(Debug, Error)]
 pub enum AuthError {
+    /// The request carries no credentials.
     #[error("authentication required")]
     NotAuthenticated,
 
+    /// The token is malformed or cannot be trusted.
     #[error("invalid token")]
     InvalidToken,
 
+    /// The token has expired.
     #[error("token expired")]
     TokenExpired,
 
+    /// The token comes from another issuer.
     #[error("invalid issuer")]
     InvalidIssuer,
 
+    /// The token is meant for another audience.
     #[error("invalid audience")]
     InvalidAudience,
 
+    /// The signature does not match.
     #[error("invalid signature")]
     InvalidSignature,
 
+    /// No key has the key identifier of the token.
     #[error("key not found: {0}")]
     KeyNotFound(String),
 
+    /// No key fits the algorithm of the token.
     #[error("no matching key for algorithm")]
     NoMatchingKey,
 
+    /// The token names no tenant although one is required.
     #[error("missing tenant claim")]
     MissingTenantClaim,
 
+    /// The user lacks the required permission.
     #[error("insufficient permissions")]
     InsufficientPermissions,
 
+    /// The OIDC provider metadata could not be retrieved.
     #[error("OIDC discovery failed: {0}")]
-    DiscoveryFailed(String),
+    DiscoveryFailed(#[source] Cause),
 
+    /// The key set could not be downloaded.
     #[error("JWKS fetch failed: {0}")]
-    JwksFetch(#[from] reqwest::Error),
+    JwksFetch(#[source] Cause),
 
+    /// The key set is not valid JSON.
     #[error("JWKS parse failed: {0}")]
-    JwksParse(String),
+    JwksParse(#[source] Cause),
 
-    #[error("token validation failed: {0}")]
-    ValidationFailed(String),
+    /// A key lacks a component its type requires.
+    #[error("JWKS parse failed: missing '{component}' in {kind} key")]
+    MissingKeyComponent {
+        /// Key type.
+        kind: &'static str,
+        /// Missing JWK member.
+        component: &'static str,
+    },
 
-    #[error("configuration error: {0}")]
-    Config(String),
+    /// A key has components that do not form a key.
+    #[error("JWKS parse failed: invalid {kind} components: {cause}")]
+    InvalidKey {
+        /// Key type.
+        kind: &'static str,
+        /// Why the components were rejected.
+        #[source]
+        cause: Cause,
+    },
+
+    /// An authentication setting cannot be used.
+    #[error("configuration error: invalid {setting}: {cause}")]
+    InvalidSetting {
+        /// Name of the setting.
+        setting: &'static str,
+        /// Why it was rejected.
+        #[source]
+        cause: Cause,
+    },
+
+    /// A setting the token's algorithm needs is absent.
+    #[error("configuration error: {0} not configured")]
+    MissingSetting(&'static str),
 }
 
 impl From<jsonwebtoken::errors::Error> for AuthError {
@@ -86,12 +129,15 @@ impl From<AuthError> for rmcp::ErrorData {
             AuthError::DiscoveryFailed(_)
             | AuthError::JwksFetch(_)
             | AuthError::JwksParse(_)
-            | AuthError::ValidationFailed(_)
-            | AuthError::Config(_) => Self::internal_error(err.to_string(), None),
+            | AuthError::MissingKeyComponent { .. }
+            | AuthError::InvalidKey { .. }
+            | AuthError::InvalidSetting { .. }
+            | AuthError::MissingSetting(_) => Self::internal_error(err.to_string(), None),
         }
     }
 }
 
+/// Result of authentication operations.
 pub type Result<T> = std::result::Result<T, AuthError>;
 
 #[cfg(test)]
@@ -122,7 +168,7 @@ mod tests {
 
     #[test]
     fn test_jwks_parse_error() {
-        let err = AuthError::JwksParse("invalid JSON".to_string());
+        let err = AuthError::JwksParse(Cause::new("invalid JSON"));
         assert_eq!(err.to_string(), "JWKS parse failed: invalid JSON");
     }
 
@@ -146,10 +192,10 @@ mod tests {
 
     #[test]
     fn test_internal_error_conversion() {
-        let err: rmcp::ErrorData = AuthError::DiscoveryFailed("failed".into()).into();
+        let err: rmcp::ErrorData = AuthError::DiscoveryFailed(Cause::new("failed")).into();
         assert!(err.message.contains("OIDC discovery failed"));
 
-        let err: rmcp::ErrorData = AuthError::Config("bad config".into()).into();
+        let err: rmcp::ErrorData = AuthError::MissingSetting("HS secret").into();
         assert!(err.message.contains("configuration error"));
     }
 

@@ -6,7 +6,7 @@ tags:
   - spec
   - python/async
 created: 2026-12-07
-status: draft
+status: permanent
 related:
   - "[[plan]]"
 ---
@@ -45,7 +45,6 @@ Async `execute`, `executemany`, `callproc` and Arrow fetch accept bound position
 - `parameters` on the sync `execute_arrow` methods
 - Named (dict) parameters; the sync API rejects them too
 - OUT / INOUT procedure parameters, `nextset()` on async cursors
-- Prepared statement caching
 - Streaming LOB parameters
 
 ## 2. User Stories
@@ -170,8 +169,8 @@ Existing positional calls such as `execute_arrow(sql, config)` SHALL keep workin
 | Wrong number of values | Driver error mapped as in sync |
 | `parameters=None` | Direct execution, no prepare |
 | `parameters=[]` | Same as sync (prepare, execute with no values) |
-| Empty `seq_of_parameters` | Same as sync. [NEEDS CLARIFICATION: sync errors for statements with input parameters; is a no-op preferred for both?] |
-| `str` passed as `parameters` | Same as sync (treated as a character sequence). [NEEDS CLARIFICATION: reject in both APIs?] |
+| Empty `seq_of_parameters` | Same as sync. Follows sync (plan default; a no-op was not requested) |
+| `str` passed as `parameters` | Same as sync (treated as a character sequence). Not rejected |
 | `int` outside 64-bit range | Conversion error, as sync |
 | `time` with microseconds, aware `datetime` | Same as sync: aware `datetime` is converted to UTC; `time` with microseconds or a time zone raises `DataError` |
 | Closed or returned connection | `OperationalError`, as today |
@@ -203,9 +202,14 @@ Existing positional calls such as `execute_arrow(sql, config)` SHALL keep workin
 
 ## 9. Open Questions
 
-- The section 6 markers above.
-- [NEEDS CLARIFICATION: is a live HANA instance available to verify SC-002 and FR-006? Integration tests skip without `HANA_HOST`.]
+- SC-002 and FR-006 are not verified against a live HANA (#354).
 
-## 10. See Also
+## 10. Deviations
+
+- Parameterized statements are prepared through the statement cache ([[005-python-dbapi/spec|005]] FR-013), not once per call.
+- Procedure names are validated more strictly: `procedure` or `schema.procedure` identifiers only.
+- Cursor state is `LastStatement` with an integer `rowcount`, not the `LastExecution` and `RowCount` types of the plan.
+
+## 11. See Also
 
 - [[plan]] — technical plan

@@ -17,7 +17,7 @@ related:
 > [!info] Metadata
 > **Baseline**: version 0.5.0, commit bc9eea8
 > **Evidence**: current behavior below comes from code reading unless an issue states otherwise; no live HANA was available.
-> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA.
+> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA. The backlog sweep delta (`changes/archive/2026-12-07-p0-p3-backlog-sweep.md`) is applied with the same level of evidence.
 
 ## 1. Overview
 
@@ -109,11 +109,12 @@ Conversion is testable offline through `RowLike` and `MockRow` (feature `test-ut
 | SMALLINT / INT / BIGINT | Int16 / Int32 / Int64 |
 | REAL / DOUBLE | Float32 / Float64 |
 | DECIMAL(p, s) | Decimal128(p, s), p capped at 38 |
+| DECIMAL without scale (floating decimal, SMALLDECIMAL) | Decimal256(76, 38) |
 | BOOLEAN | Boolean |
-| CHAR, NCHAR, VARCHAR, NVARCHAR, SHORTTEXT, ALPHANUM, STRING | Utf8 |
-| BINARY, VARBINARY, GEOMETRY, POINT | Binary |
+| CHAR, NCHAR, VARCHAR, NVARCHAR, SHORTTEXT, ALPHANUM, STRING, NSTRING | Utf8 |
+| BINARY, VARBINARY, BSTRING, GEOMETRY, POINT | Binary |
 | CLOB, NCLOB, TEXT | LargeUtf8 |
-| BLOB | LargeBinary |
+| BLOB, BINTEXT | LargeBinary |
 | DAYDATE | Date32 |
 | SECONDTIME | Time64(Nanosecond) |
 | SECONDDATE, LONGDATE | Timestamp(Nanosecond, no zone) |
@@ -128,20 +129,18 @@ Conversion is testable offline through `RowLike` and `MockRow` (feature `test-ut
 | Empty result | Schema with no batches |
 | NULL in any type | Arrow null |
 | Dates outside the nanosecond timestamp range (about 1677 to 2262), such as `9999-12-31` | Conversion error; the time unit stays nanoseconds |
-| DECIMAL without a fixed scale (floating decimal, SMALLDECIMAL) | Fraction preserved. [NEEDS CLARIFICATION: what precision and scale the driver reports, and the target type] |
+| DECIMAL without a fixed scale | Exact in Decimal256(76, 38); a value not representable there is an error. Polars 2.0 cannot read Decimal256: cast to `DECIMAL(p, s)` in SQL |
 | Value with more fraction digits than the column scale | Error, not truncation |
-| BSTRING, BINTEXT | Binary-compatible mapping (#313) |
+| Unsupported Arrow type in a caller schema, or invalid decimal precision and scale | Constructor returns an error |
 
 ## 7. Current Gaps
 
 | Gap | Requirement | Evidence | Reference |
 |-----|-------------|----------|-----------|
-| Panics on some valid schemas | FR-005 | code reading | #299 |
-| Unknown types fall back to Utf8 | FR-007 | code reading | #313 |
-| Non-string values in a Utf8 column are appended as debug text | FR-003 | code reading | #318 |
-| Decimal scale-down divides without reporting lost digits | FR-003 | code reading | #319 |
-| The Python `ArrowConfig` cannot set `max_lob_bytes` | FR-006 | code reading | #329 |
-| Duplicated type dispatch; unused parallel models | maintainability | code reading | #300, #308, #310 |
+| Small floating decimals with a full mantissa fail to convert | FR-003 (error, not loss) | code reading | #347 |
+| `BatchConfig::coerce_types` is never read | maintainability | code reading | #348 |
+| `TypeCategory` reports NSTRING, BSTRING and BINTEXT as unknown | maintainability | code reading | #349 |
+| No benchmark covers floating decimal conversion | NFR-PERF-001 | observed | #351 |
 
 ## 8. Success Criteria
 
@@ -163,7 +162,6 @@ Conversion is testable offline through `RowLike` and `MockRow` (feature `test-ut
 
 ## 10. Open Questions
 
-- [NEEDS CLARIFICATION: markers in section 6]
 - [NEEDS CLARIFICATION: intended meaning of `coerce_types`]
 
 ## 11. See Also

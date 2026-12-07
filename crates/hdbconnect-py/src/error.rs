@@ -15,32 +15,27 @@ use pyo3::{PyErr, create_exception};
 use thiserror::Error;
 
 // DB-API 2.0 exception hierarchy
-create_exception!(hdbconnect, Error, PyException, "Base HANA error.");
-create_exception!(hdbconnect, Warning, PyException, "Database warning.");
-create_exception!(hdbconnect, InterfaceError, Error, "Interface error.");
-create_exception!(hdbconnect, DatabaseError, Error, "Database error.");
-create_exception!(hdbconnect, DataError, DatabaseError, "Data error.");
+create_exception!(pyhdb_rs, Error, PyException, "Base HANA error.");
+create_exception!(pyhdb_rs, Warning, PyException, "Database warning.");
+create_exception!(pyhdb_rs, InterfaceError, Error, "Interface error.");
+create_exception!(pyhdb_rs, DatabaseError, Error, "Database error.");
+create_exception!(pyhdb_rs, DataError, DatabaseError, "Data error.");
 create_exception!(
-    hdbconnect,
+    pyhdb_rs,
     OperationalError,
     DatabaseError,
     "Operational error."
 );
+create_exception!(pyhdb_rs, IntegrityError, DatabaseError, "Integrity error.");
+create_exception!(pyhdb_rs, InternalError, DatabaseError, "Internal error.");
 create_exception!(
-    hdbconnect,
-    IntegrityError,
-    DatabaseError,
-    "Integrity error."
-);
-create_exception!(hdbconnect, InternalError, DatabaseError, "Internal error.");
-create_exception!(
-    hdbconnect,
+    pyhdb_rs,
     ProgrammingError,
     DatabaseError,
     "Programming error."
 );
 create_exception!(
-    hdbconnect,
+    pyhdb_rs,
     NotSupportedError,
     DatabaseError,
     "Not supported error."
@@ -164,10 +159,54 @@ impl From<PyHdbError> for PyErr {
     }
 }
 
-/// Map HANA error codes to DB-API 2.0 exception types.
+/// Map a driver error to the DB-API exception class.
+///
+/// Server errors are classified by their code and SQLSTATE, client errors by the
+/// variant. The message text never decides the class.
 fn map_hdbconnect_error(err: &hdbconnect_async::HdbError) -> PyHdbError {
+    use hdbconnect_async::{ExecutionResult, HdbError};
+
     let msg = build_detailed_error_message(err);
-    categorize_hana_error(msg)
+    if let Some(server) = err.server_error() {
+        return classify_server_error(server.code(), server.sqlstate(), msg);
+    }
+    match err {
+        HdbError::ExecutionResults(results) => results[..]
+            .iter()
+            .find_map(|result| match result {
+                ExecutionResult::Failure(Some(server)) | ExecutionResult::ExtraFailure(server) => {
+                    Some(server)
+                }
+                _ => None,
+            })
+            .map_or_else(
+                || PyHdbError::Operational(msg.clone()),
+                |server| classify_server_error(server.code(), server.sqlstate(), msg.clone()),
+            ),
+        HdbError::Deserialization { .. }
+        | HdbError::Serialization { .. }
+        | HdbError::Cesu8
+        | HdbError::Cesu8AsBytes { .. }
+        | HdbError::Evaluation(_) => PyHdbError::Data(msg),
+        HdbError::Usage(_) => PyHdbError::Programming(msg),
+        HdbError::ConnParams { .. } => PyHdbError::Interface(msg),
+        _ => PyHdbError::Operational(msg),
+    }
+}
+
+/// Classify a server error by HANA error code first, then by SQLSTATE class.
+fn classify_server_error(code: i32, sqlstate: &[u8], msg: String) -> PyHdbError {
+    match code {
+        301..=303 | 461 => PyHdbError::Integrity(msg),
+        257 | 260..=263 => PyHdbError::Programming(msg),
+        304..=306 | 411 | 412 => PyHdbError::Data(msg),
+        _ => match sqlstate.get(..2) {
+            Some(b"23") => PyHdbError::Integrity(msg),
+            Some(b"42") => PyHdbError::Programming(msg),
+            Some(b"22") => PyHdbError::Data(msg),
+            _ => PyHdbError::Operational(msg),
+        },
+    }
 }
 
 /// Build a detailed error message from `hdbconnect::HdbError`.
@@ -201,62 +240,6 @@ fn format_server_error(server_err: &hdbconnect_async::ServerError) -> String {
     details
 }
 
-/// Categorize a HANA error message into the appropriate DB-API 2.0 exception type.
-fn categorize_hana_error(msg: String) -> PyHdbError {
-    // Extract error code from message if available
-    // HANA error format: "Error [code]: message"
-    if let Some(code) = extract_hana_error_code(&msg) {
-        return match code {
-            // Integrity errors
-            301..=303 | 461 => PyHdbError::Integrity(msg),
-
-            // Programming errors (syntax, missing table, etc.)
-            257 | 260..=263 => PyHdbError::Programming(msg),
-
-            // Data errors (type conversion, overflow)
-            304..=306 | 411 | 412 => PyHdbError::Data(msg),
-
-            // Default to operational error (includes connection codes 131, 133)
-            _ => PyHdbError::Operational(msg),
-        };
-    }
-
-    // If no code, try to categorize by message content
-    let lower = msg.to_lowercase();
-    if lower.contains("connection") || lower.contains("timeout") {
-        PyHdbError::Operational(msg)
-    } else if lower.contains("syntax") || lower.contains("parse") {
-        PyHdbError::Programming(msg)
-    } else if lower.contains("constraint") || lower.contains("duplicate") {
-        PyHdbError::Integrity(msg)
-    } else if lower.contains("type") || lower.contains("conversion") {
-        PyHdbError::Data(msg)
-    } else {
-        PyHdbError::Operational(msg)
-    }
-}
-
-/// Extract HANA error code from error message.
-fn extract_hana_error_code(msg: &str) -> Option<i32> {
-    // Pattern: "[123]"
-    if let Some(start) = msg.find('[')
-        && let Some(end) = msg[start..].find(']')
-        && let Ok(code) = msg[start + 1..start + end].parse::<i32>()
-    {
-        return Some(code);
-    }
-
-    // Pattern: "Error 123:"
-    if let Some(pos) = msg.find("Error ")
-        && let Some(colon) = msg[pos + 6..].find(':')
-        && let Ok(code) = msg[pos + 6..pos + 6 + colon].trim().parse::<i32>()
-    {
-        return Some(code);
-    }
-
-    None
-}
-
 /// Register exception types with the Python module.
 pub fn register_exceptions(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("Error", py.get_type::<Error>())?;
@@ -279,48 +262,30 @@ mod tests {
     use super::*;
 
     // ═══════════════════════════════════════════════════════════════════════════
-    // extract_hana_error_code Tests
+    // Classification Tests
     // ═══════════════════════════════════════════════════════════════════════════
 
     #[test]
-    fn test_extract_hana_error_code() {
-        assert_eq!(extract_hana_error_code("[301] duplicate key"), Some(301));
-        assert_eq!(
-            extract_hana_error_code("Error 257: syntax error"),
-            Some(257)
-        );
-        assert_eq!(extract_hana_error_code("no code here"), None);
+    fn classifies_server_errors_by_code_before_sqlstate() {
+        let class = |code, state: &[u8]| classify_server_error(code, state, String::new());
+        assert_matches!(class(301, b"HY000"), PyHdbError::Integrity(_));
+        assert_matches!(class(461, b"42000"), PyHdbError::Integrity(_));
+        assert_matches!(class(259, b"HY000"), PyHdbError::Operational(_));
+        assert_matches!(class(260, b"HY000"), PyHdbError::Programming(_));
+        assert_matches!(class(412, b"HY000"), PyHdbError::Data(_));
+        assert_matches!(class(1, b"23000"), PyHdbError::Integrity(_));
+        assert_matches!(class(1, b"42000"), PyHdbError::Programming(_));
+        assert_matches!(class(1, b"22003"), PyHdbError::Data(_));
+        assert_matches!(class(1, b""), PyHdbError::Operational(_));
     }
 
     #[test]
-    fn test_extract_hana_error_code_bracket_format() {
-        assert_eq!(extract_hana_error_code("[123] some error"), Some(123));
-        assert_eq!(extract_hana_error_code("[0] zero code"), Some(0));
-        assert_eq!(extract_hana_error_code("[999999] large code"), Some(999999));
-    }
-
-    #[test]
-    fn test_extract_hana_error_code_error_format() {
-        assert_eq!(extract_hana_error_code("Error 100: connection"), Some(100));
-        assert_eq!(extract_hana_error_code("Error 1: minimal"), Some(1));
-        assert_eq!(extract_hana_error_code("Error 50000: big"), Some(50000));
-    }
-
-    #[test]
-    fn test_extract_hana_error_code_invalid() {
-        assert_eq!(extract_hana_error_code("no code"), None);
-        assert_eq!(extract_hana_error_code("[abc] not a number"), None);
-        assert_eq!(extract_hana_error_code("Error abc: not a number"), None);
-        assert_eq!(extract_hana_error_code(""), None);
-        assert_eq!(extract_hana_error_code("[]"), None);
-        assert_eq!(extract_hana_error_code("[ ]"), None);
-    }
-
-    #[test]
-    fn test_extract_hana_error_code_edge_cases() {
-        assert_eq!(extract_hana_error_code("[1]"), Some(1));
-        assert_eq!(extract_hana_error_code("Error 1:"), Some(1));
-        assert_eq!(extract_hana_error_code("prefix [456] suffix"), Some(456));
+    fn classifies_client_errors_by_variant_not_by_text() {
+        use hdbconnect_async::HdbError;
+        let io = HdbError::from(std::io::Error::other("[301] duplicate type syntax"));
+        assert_matches!(map_hdbconnect_error(&io), PyHdbError::Operational(_));
+        let usage = HdbError::Usage("connection timeout".into());
+        assert_matches!(map_hdbconnect_error(&usage), PyHdbError::Programming(_));
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
@@ -422,145 +387,6 @@ mod tests {
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
-    // categorize_hana_error Tests
-    // ═══════════════════════════════════════════════════════════════════════════
-
-    #[test]
-    fn test_categorize_hana_error_integrity_codes() {
-        let err = categorize_hana_error("[301] duplicate key".to_string());
-        assert_matches!(err, PyHdbError::Integrity(_));
-
-        let err = categorize_hana_error("[302] referential integrity".to_string());
-        assert_matches!(err, PyHdbError::Integrity(_));
-
-        let err = categorize_hana_error("[303] check constraint".to_string());
-        assert_matches!(err, PyHdbError::Integrity(_));
-
-        let err = categorize_hana_error("[461] unique constraint".to_string());
-        assert_matches!(err, PyHdbError::Integrity(_));
-    }
-
-    #[test]
-    fn test_categorize_hana_error_programming_codes() {
-        let err = categorize_hana_error("[257] syntax error".to_string());
-        assert_matches!(err, PyHdbError::Programming(_));
-
-        let err = categorize_hana_error("[260] table not found".to_string());
-        assert_matches!(err, PyHdbError::Programming(_));
-
-        let err = categorize_hana_error("[261] column not found".to_string());
-        assert_matches!(err, PyHdbError::Programming(_));
-
-        let err = categorize_hana_error("[262] invalid identifier".to_string());
-        assert_matches!(err, PyHdbError::Programming(_));
-
-        let err = categorize_hana_error("[263] parse error".to_string());
-        assert_matches!(err, PyHdbError::Programming(_));
-    }
-
-    #[test]
-    fn test_categorize_hana_error_data_codes() {
-        let err = categorize_hana_error("[304] numeric overflow".to_string());
-        assert_matches!(err, PyHdbError::Data(_));
-
-        let err = categorize_hana_error("[305] division by zero".to_string());
-        assert_matches!(err, PyHdbError::Data(_));
-
-        let err = categorize_hana_error("[306] string too long".to_string());
-        assert_matches!(err, PyHdbError::Data(_));
-
-        let err = categorize_hana_error("[411] type mismatch".to_string());
-        assert_matches!(err, PyHdbError::Data(_));
-
-        let err = categorize_hana_error("[412] conversion error".to_string());
-        assert_matches!(err, PyHdbError::Data(_));
-    }
-
-    #[test]
-    fn test_categorize_hana_error_unknown_code_defaults_to_operational() {
-        let err = categorize_hana_error("[999] unknown error".to_string());
-        assert_matches!(err, PyHdbError::Operational(_));
-    }
-
-    #[test]
-    fn test_categorize_hana_error_by_message_content_connection() {
-        let err = categorize_hana_error("connection refused".to_string());
-        assert_matches!(err, PyHdbError::Operational(_));
-
-        let err = categorize_hana_error("Connection lost".to_string());
-        assert_matches!(err, PyHdbError::Operational(_));
-    }
-
-    #[test]
-    fn test_categorize_hana_error_by_message_content_timeout() {
-        let err = categorize_hana_error("timeout occurred".to_string());
-        assert_matches!(err, PyHdbError::Operational(_));
-
-        let err = categorize_hana_error("TIMEOUT: operation took too long".to_string());
-        assert_matches!(err, PyHdbError::Operational(_));
-    }
-
-    #[test]
-    fn test_categorize_hana_error_by_message_content_syntax() {
-        let err = categorize_hana_error("syntax error near SELECT".to_string());
-        assert_matches!(err, PyHdbError::Programming(_));
-
-        let err = categorize_hana_error("SYNTAX ERROR in query".to_string());
-        assert_matches!(err, PyHdbError::Programming(_));
-    }
-
-    #[test]
-    fn test_categorize_hana_error_by_message_content_parse() {
-        let err = categorize_hana_error("parse error".to_string());
-        assert_matches!(err, PyHdbError::Programming(_));
-
-        let err = categorize_hana_error("PARSE failed".to_string());
-        assert_matches!(err, PyHdbError::Programming(_));
-    }
-
-    #[test]
-    fn test_categorize_hana_error_by_message_content_constraint() {
-        let err = categorize_hana_error("constraint violation".to_string());
-        assert_matches!(err, PyHdbError::Integrity(_));
-
-        let err = categorize_hana_error("CONSTRAINT check failed".to_string());
-        assert_matches!(err, PyHdbError::Integrity(_));
-    }
-
-    #[test]
-    fn test_categorize_hana_error_by_message_content_duplicate() {
-        let err = categorize_hana_error("duplicate key".to_string());
-        assert_matches!(err, PyHdbError::Integrity(_));
-
-        let err = categorize_hana_error("DUPLICATE value".to_string());
-        assert_matches!(err, PyHdbError::Integrity(_));
-    }
-
-    #[test]
-    fn test_categorize_hana_error_by_message_content_type() {
-        let err = categorize_hana_error("type mismatch".to_string());
-        assert_matches!(err, PyHdbError::Data(_));
-
-        let err = categorize_hana_error("TYPE error".to_string());
-        assert_matches!(err, PyHdbError::Data(_));
-    }
-
-    #[test]
-    fn test_categorize_hana_error_by_message_content_conversion() {
-        let err = categorize_hana_error("conversion failed".to_string());
-        assert_matches!(err, PyHdbError::Data(_));
-
-        let err = categorize_hana_error("CONVERSION error".to_string());
-        assert_matches!(err, PyHdbError::Data(_));
-    }
-
-    #[test]
-    fn test_categorize_hana_error_unknown_message_defaults_to_operational() {
-        let err = categorize_hana_error("something went wrong".to_string());
-        assert_matches!(err, PyHdbError::Operational(_));
-    }
-
-    // ═══════════════════════════════════════════════════════════════════════════
     // From<url::ParseError> Tests
     // ═══════════════════════════════════════════════════════════════════════════
 
@@ -621,7 +447,7 @@ mod tests {
     #[test]
     fn test_error_debug() {
         let err = PyHdbError::interface("test");
-        let debug_str = format!("{:?}", err);
+        let debug_str = format!("{err:?}");
         assert!(debug_str.contains("Interface"));
     }
 

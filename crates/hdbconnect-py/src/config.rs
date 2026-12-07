@@ -19,6 +19,7 @@
 
 use std::time::Duration;
 
+use hdbconnect_arrow::BatchConfig;
 use hdbconnect_async::ConnectionConfiguration;
 use pyo3::prelude::*;
 
@@ -49,6 +50,7 @@ pub const DEFAULT_ARROW_BATCH_SIZE: usize = 65536;
 #[derive(Debug, Clone)]
 pub struct PyArrowConfig {
     batch_size: usize,
+    max_lob_bytes: Option<usize>,
 }
 
 impl PyArrowConfig {
@@ -57,12 +59,19 @@ impl PyArrowConfig {
     pub const fn batch_size(&self) -> usize {
         self.batch_size
     }
+
+    /// Conversion settings for `config`, or the defaults without one.
+    pub(crate) fn batch_config(config: Option<&Self>) -> BatchConfig {
+        let config = config.cloned().unwrap_or_default();
+        BatchConfig::with_batch_size(config.batch_size).max_lob_bytes(config.max_lob_bytes)
+    }
 }
 
 impl Default for PyArrowConfig {
     fn default() -> Self {
         Self {
             batch_size: DEFAULT_ARROW_BATCH_SIZE,
+            max_lob_bytes: None,
         }
     }
 }
@@ -84,12 +93,18 @@ impl PyArrowConfig {
     ///
     /// `ProgrammingError`: If `batch_size` is 0.
     #[new]
-    #[pyo3(signature = (batch_size=DEFAULT_ARROW_BATCH_SIZE))]
-    fn new(batch_size: usize) -> PyResult<Self> {
+    #[pyo3(signature = (batch_size=DEFAULT_ARROW_BATCH_SIZE, max_lob_bytes=None))]
+    fn new(batch_size: usize, max_lob_bytes: Option<usize>) -> PyResult<Self> {
         if batch_size == 0 {
             return Err(PyHdbError::programming("batch_size must be > 0").into());
         }
-        Ok(Self { batch_size })
+        if max_lob_bytes == Some(0) {
+            return Err(PyHdbError::programming("max_lob_bytes must be > 0").into());
+        }
+        Ok(Self {
+            batch_size,
+            max_lob_bytes,
+        })
     }
 
     /// Number of rows per Arrow batch.
@@ -98,8 +113,18 @@ impl PyArrowConfig {
         self.batch_size
     }
 
+    /// Largest LOB value accepted; reading a larger one fails the batch (None = unlimited).
+    #[getter]
+    const fn max_lob_bytes(&self) -> Option<usize> {
+        self.max_lob_bytes
+    }
+
     fn __repr__(&self) -> String {
-        format!("ArrowConfig(batch_size={})", self.batch_size)
+        format!(
+            "ArrowConfig(batch_size={}, max_lob_bytes={})",
+            self.batch_size,
+            format_option(self.max_lob_bytes)
+        )
     }
 }
 
@@ -356,19 +381,30 @@ mod tests {
 
     #[test]
     fn test_arrow_config_new() {
-        let config = PyArrowConfig::new(10000).unwrap();
+        let config = PyArrowConfig::new(10000, None).unwrap();
         assert_eq!(config.batch_size(), 10000);
     }
 
     #[test]
     fn test_arrow_config_zero_batch_size() {
-        let result = PyArrowConfig::new(0);
+        let result = PyArrowConfig::new(0, None);
         assert!(result.is_err());
     }
 
     #[test]
+    fn arrow_config_passes_the_lob_limit_on() {
+        let config = PyArrowConfig::new(10, Some(5)).unwrap();
+        assert_eq!(
+            PyArrowConfig::batch_config(Some(&config)).max_lob_bytes,
+            Some(5)
+        );
+        assert_eq!(PyArrowConfig::batch_config(None).max_lob_bytes, None);
+        assert!(PyArrowConfig::new(10, Some(0)).is_err());
+    }
+
+    #[test]
     fn test_arrow_config_repr() {
-        let config = PyArrowConfig::new(10000).unwrap();
+        let config = PyArrowConfig::new(10000, None).unwrap();
         let repr = config.__repr__();
         assert!(repr.contains("ArrowConfig"));
         assert!(repr.contains("batch_size=10000"));
@@ -376,15 +412,15 @@ mod tests {
 
     #[test]
     fn test_arrow_config_clone() {
-        let config = PyArrowConfig::new(10000).unwrap();
+        let config = PyArrowConfig::new(10000, None).unwrap();
         let cloned = config.clone();
         assert_eq!(cloned.batch_size(), config.batch_size());
     }
 
     #[test]
     fn test_arrow_config_debug() {
-        let config = PyArrowConfig::new(10000).unwrap();
-        let debug_str = format!("{:?}", config);
+        let config = PyArrowConfig::new(10000, None).unwrap();
+        let debug_str = format!("{config:?}");
         assert!(debug_str.contains("PyArrowConfig"));
         assert!(debug_str.contains("10000"));
     }
@@ -519,7 +555,7 @@ mod tests {
     fn test_config_debug() {
         let config =
             PyConnectionConfig::new(Some(50000), None, None, None, None, None, None).unwrap();
-        let debug_str = format!("{:?}", config);
+        let debug_str = format!("{config:?}");
 
         assert!(debug_str.contains("PyConnectionConfig"));
         assert!(debug_str.contains("50000"));

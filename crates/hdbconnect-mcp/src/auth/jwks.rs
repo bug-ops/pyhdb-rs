@@ -9,6 +9,7 @@ use serde::Deserialize;
 use url::Url;
 
 use super::error::{AuthError, Result};
+use crate::Cause;
 
 /// JSON Web Key
 #[derive(Debug, Clone, Deserialize)]
@@ -41,6 +42,7 @@ pub struct Jwk {
 /// JSON Web Key Set
 #[derive(Debug, Clone, Deserialize)]
 pub struct JwkSet {
+    /// Keys published by the issuer.
     pub keys: Vec<Jwk>,
 }
 
@@ -80,6 +82,11 @@ impl std::fmt::Debug for JwksCache {
 }
 
 impl JwksCache {
+    /// An empty cache of the keys at `jwks_uri`, refreshed after `ttl`.
+    #[expect(
+        clippy::expect_used,
+        reason = "building only fails if the TLS backend cannot start, as in reqwest::Client::new"
+    )]
     pub fn new(jwks_uri: Url, ttl: Duration) -> Self {
         Self {
             keys: RwLock::new(HashMap::new()),
@@ -149,12 +156,12 @@ impl JwksCache {
             .get(self.jwks_uri.clone())
             .send()
             .await
-            .map_err(AuthError::JwksFetch)?;
+            .map_err(|e| AuthError::JwksFetch(Cause::new(e)))?;
 
         let jwks: JwkSet = response
             .json()
             .await
-            .map_err(|e| AuthError::JwksParse(e.to_string()))?;
+            .map_err(|e| AuthError::JwksParse(Cause::new(e)))?;
 
         let mut keys = HashMap::new();
         let mut unnamed = Vec::new();
@@ -192,6 +199,7 @@ impl JwksCache {
             .is_none_or(|t| t.elapsed() > self.ttl)
     }
 
+    /// Number of cached keys.
     #[cfg(test)]
     pub fn keys_count(&self) -> usize {
         self.keys.read().len() + self.unnamed_keys.read().len()
@@ -205,6 +213,10 @@ fn decode_jwk(jwk: &Jwk) -> Result<Option<(jsonwebtoken::DecodingKey, jsonwebtok
         Some("RS512") => jsonwebtoken::Algorithm::RS512,
         Some("ES256") => jsonwebtoken::Algorithm::ES256,
         Some("ES384") => jsonwebtoken::Algorithm::ES384,
+        Some("PS256") => jsonwebtoken::Algorithm::PS256,
+        Some("PS384") => jsonwebtoken::Algorithm::PS384,
+        Some("PS512") => jsonwebtoken::Algorithm::PS512,
+        Some("EdDSA") => jsonwebtoken::Algorithm::EdDSA,
         None => {
             // Infer from key type
             match jwk.kty.as_str() {
@@ -212,46 +224,74 @@ fn decode_jwk(jwk: &Jwk) -> Result<Option<(jsonwebtoken::DecodingKey, jsonwebtok
                 "EC" => match jwk.crv.as_deref() {
                     Some("P-256") => jsonwebtoken::Algorithm::ES256,
                     Some("P-384") => jsonwebtoken::Algorithm::ES384,
-                    _ => return Ok(None),
+                    _ => return Ok(skipped(jwk)),
                 },
-                _ => return Ok(None),
+                "OKP" => jsonwebtoken::Algorithm::EdDSA,
+                _ => return Ok(skipped(jwk)),
             }
         }
-        _ => return Ok(None),
+        _ => return Ok(skipped(jwk)),
     };
 
     let key = match jwk.kty.as_str() {
         "RSA" => {
-            let n = jwk
-                .n
-                .as_ref()
-                .ok_or_else(|| AuthError::JwksParse("Missing 'n' in RSA key".into()))?;
-            let e = jwk
-                .e
-                .as_ref()
-                .ok_or_else(|| AuthError::JwksParse("Missing 'e' in RSA key".into()))?;
-            jsonwebtoken::DecodingKey::from_rsa_components(n, e)
-                .map_err(|e| AuthError::JwksParse(format!("Invalid RSA components: {e}")))?
+            let n = jwk.n.as_ref().ok_or(AuthError::MissingKeyComponent {
+                kind: "RSA",
+                component: "n",
+            })?;
+            let e = jwk.e.as_ref().ok_or(AuthError::MissingKeyComponent {
+                kind: "RSA",
+                component: "e",
+            })?;
+            jsonwebtoken::DecodingKey::from_rsa_components(n, e).map_err(|e| {
+                AuthError::InvalidKey {
+                    kind: "RSA",
+                    cause: Cause::new(e),
+                }
+            })?
         }
         "EC" => {
-            let x = jwk
-                .x
-                .as_ref()
-                .ok_or_else(|| AuthError::JwksParse("Missing 'x' in EC key".into()))?;
-            let y = jwk
-                .y
-                .as_ref()
-                .ok_or_else(|| AuthError::JwksParse("Missing 'y' in EC key".into()))?;
-            jsonwebtoken::DecodingKey::from_ec_components(x, y)
-                .map_err(|e| AuthError::JwksParse(format!("Invalid EC components: {e}")))?
+            let x = jwk.x.as_ref().ok_or(AuthError::MissingKeyComponent {
+                kind: "EC",
+                component: "x",
+            })?;
+            let y = jwk.y.as_ref().ok_or(AuthError::MissingKeyComponent {
+                kind: "EC",
+                component: "y",
+            })?;
+            jsonwebtoken::DecodingKey::from_ec_components(x, y).map_err(|e| {
+                AuthError::InvalidKey {
+                    kind: "EC",
+                    cause: Cause::new(e),
+                }
+            })?
         }
-        other => {
-            tracing::debug!(kty = other, "Skipping unsupported key type");
-            return Ok(None);
+        "OKP" if jwk.crv.as_deref() == Some("Ed25519") => {
+            let x = jwk.x.as_ref().ok_or(AuthError::MissingKeyComponent {
+                kind: "OKP",
+                component: "x",
+            })?;
+            jsonwebtoken::DecodingKey::from_ed_components(x).map_err(|e| AuthError::InvalidKey {
+                kind: "OKP",
+                cause: Cause::new(e),
+            })?
         }
+        _ => return Ok(skipped(jwk)),
     };
 
     Ok(Some((key, alg)))
+}
+
+/// Report a key that cannot be used, so that failing logins can be explained.
+fn skipped<T>(jwk: &Jwk) -> Option<T> {
+    tracing::warn!(
+        kid = ?jwk.kid,
+        kty = %jwk.kty,
+        alg = ?jwk.alg,
+        crv = ?jwk.crv,
+        "Skipping unsupported JWKS key"
+    );
+    None
 }
 
 /// Background JWKS refresh task builder
@@ -270,11 +310,13 @@ impl std::fmt::Debug for JwksRefreshTask {
 }
 
 impl JwksRefreshTask {
+    /// A task that refreshes `cache` every `interval`.
     #[must_use]
     pub const fn new(cache: Arc<JwksCache>, interval: Duration) -> Self {
         Self { cache, interval }
     }
 
+    /// Run the refresh loop until the returned handle is aborted.
     pub fn spawn(
         self,
         shutdown: tokio_util::sync::CancellationToken,
@@ -321,6 +363,31 @@ mod tests {
         assert_eq!(jwks.keys.len(), 1);
         assert_eq!(jwks.keys[0].kid, Some("key1".to_string()));
         assert_eq!(jwks.keys[0].kty, "RSA");
+    }
+
+    #[test]
+    fn pss_and_eddsa_keys_are_decoded() {
+        use jsonwebtoken::Algorithm;
+
+        let decode = |json: serde_json::Value| {
+            let jwk: Jwk = serde_json::from_value(json).unwrap();
+            decode_jwk(&jwk).unwrap().map(|(_, alg)| alg)
+        };
+        for (name, alg) in [
+            ("PS256", Algorithm::PS256),
+            ("PS384", Algorithm::PS384),
+            ("PS512", Algorithm::PS512),
+        ] {
+            let key = serde_json::json!({"kty": "RSA", "alg": name, "n": "AQAB", "e": "AQAB"});
+            assert_eq!(decode(key), Some(alg));
+        }
+        let x = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo";
+        for alg in [Some("EdDSA"), None] {
+            let key = serde_json::json!({"kty": "OKP", "crv": "Ed25519", "alg": alg, "x": x});
+            assert_eq!(decode(key), Some(Algorithm::EdDSA));
+        }
+        let unsupported = serde_json::json!({"kty": "OKP", "crv": "X25519", "x": x});
+        assert_eq!(decode(unsupported), None);
     }
 
     #[test]

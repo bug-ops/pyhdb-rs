@@ -8,6 +8,10 @@ updates:
       day: monday
     open-pull-requests-limit: 10
     groups:
+      # The recorder and the facade must be upgraded together.
+      metrics:
+        patterns:
+          - "metrics*"
       rust-minor-patch:
         patterns:
           - "*"

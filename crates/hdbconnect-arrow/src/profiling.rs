@@ -14,6 +14,16 @@
 //! }
 //! ```
 
+#![cfg_attr(
+    test,
+    expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        clippy::cast_precision_loss,
+        reason = "synthetic data from small row indices"
+    )
+)]
+
 /// Initialize dhat heap profiler.
 ///
 /// Returns a `Profiler` that writes `dhat-heap.json` to the current working
@@ -124,7 +134,7 @@ mod workload_tests {
     }
 
     #[test]
-    #[ignore]
+    #[ignore = "writes a dhat heap profile; run explicitly"]
     fn profile_int64_100k() {
         let _profiler = init();
 
@@ -133,13 +143,13 @@ mod workload_tests {
 
         for _ in 0..10 {
             let config = BatchConfig::with_batch_size(8192);
-            let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config);
+            let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config).unwrap();
             black_box(process_rows(&mut processor, &rows));
         }
     }
 
     #[test]
-    #[ignore]
+    #[ignore = "writes a dhat heap profile; run explicitly"]
     fn profile_decimal_conversion_100k() {
         let _profiler = init();
 
@@ -148,13 +158,13 @@ mod workload_tests {
 
         for _ in 0..10 {
             let config = BatchConfig::with_batch_size(8192);
-            let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config);
+            let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config).unwrap();
             black_box(process_rows(&mut processor, &rows));
         }
     }
 
     #[test]
-    #[ignore]
+    #[ignore = "writes a dhat heap profile; run explicitly"]
     fn profile_analytics_workload_100k() {
         let _profiler = init();
 
@@ -163,13 +173,13 @@ mod workload_tests {
 
         for _ in 0..10 {
             let config = BatchConfig::with_batch_size(8192);
-            let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config);
+            let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config).unwrap();
             black_box(process_rows(&mut processor, &rows));
         }
     }
 
     #[test]
-    #[ignore]
+    #[ignore = "writes a dhat heap profile; run explicitly"]
     fn profile_decimal_conversion_1m() {
         let _profiler = init();
 
@@ -177,7 +187,7 @@ mod workload_tests {
         let schema = decimal_schema();
 
         let config = BatchConfig::with_batch_size(65536);
-        let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config);
+        let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config).unwrap();
         black_box(process_rows(&mut processor, &rows));
     }
 }

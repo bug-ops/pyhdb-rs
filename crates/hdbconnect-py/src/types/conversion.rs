@@ -110,17 +110,17 @@ pub fn hana_value_to_python<'py>(
         HdbValue::SECONDDATE(sd) => parse_timestamp_to_python(py, &sd.to_string()),
         // LOB types: materialize and convert to Python str/bytes
         HdbValue::ASYNC_CLOB(clob) => {
-            let content = crate::runtime::block_on(clob.clone().into_string())
+            let content = crate::runtime::blocking(py, clob.clone().into_string())
                 .map_err(|e| PyHdbError::data(format!("CLOB read failed: {e}")))?;
             Ok(content.into_pyobject(py)?.clone().into_any())
         }
         HdbValue::ASYNC_NCLOB(nclob) => {
-            let content = crate::runtime::block_on(nclob.clone().into_string())
+            let content = crate::runtime::blocking(py, nclob.clone().into_string())
                 .map_err(|e| PyHdbError::data(format!("NCLOB read failed: {e}")))?;
             Ok(content.into_pyobject(py)?.clone().into_any())
         }
         HdbValue::ASYNC_BLOB(blob) => {
-            let content = crate::runtime::block_on(blob.clone().into_bytes())
+            let content = crate::runtime::blocking(py, blob.clone().into_bytes())
                 .map_err(|e| PyHdbError::data(format!("BLOB read failed: {e}")))?;
             Ok(PyBytes::new(py, &content).clone().into_any())
         }

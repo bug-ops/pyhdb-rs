@@ -41,6 +41,7 @@ impl Default for ProcedureConfig {
 }
 
 impl ProcedureConfig {
+    /// The default rules: procedures disabled.
     #[must_use]
     pub const fn new() -> Self {
         Self {

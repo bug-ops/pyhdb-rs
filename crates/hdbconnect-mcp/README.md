@@ -12,8 +12,8 @@ MCP (Model Context Protocol) server providing AI assistants with secure, program
 ## Features
 
 - **Interactive Parameter Collection** — Elicits missing schema names and DML/procedure confirmations from users during tool execution
-- **8 Tools** — Schema exploration (`ping`, `list_tables`, `describe_table`), querying (`execute_sql`), guarded writes (`execute_dml`), and stored procedures (`list_procedures`, `describe_procedure`, `call_procedure`)
-- **Security First** — Read-only by default; DML and procedure execution are opt-in with per-operation confirmation, row/result-set limits, and mandatory `WHERE` clauses for `UPDATE`/`DELETE`
+- **9 Tools** — Health check (`ping`), schema exploration (`list_schemas`, `list_tables`, `describe_table`), querying (`execute_sql`), guarded writes (`execute_dml`), and stored procedures (`list_procedures`, `describe_procedure`, `call_procedure`)
+- **Security First** — Read-only by default; DML and procedure execution are opt-in with confirmation prompts, row/result-set limits, and mandatory `WHERE` clauses for `UPDATE`/`DELETE`
 - **Connection Pooling** — Efficient resource management with deadpool
 - **Full JSON Schema** — AI-discoverable tool definitions with comprehensive descriptions
 - **Zero Unsafe Code** — Memory-safe Rust implementation
@@ -48,7 +48,7 @@ hdbconnect-mcp \
   --pool-size 4
 ```
 
-Read-only mode is the default — the server only accepts `SELECT`/`WITH`/`EXPLAIN`/`CALL` until you explicitly opt in to writes (see [Configuration](#configuration)).
+Read-only mode is the default: `execute_sql` accepts only query statements until you explicitly opt in to writes (see [Configuration](#configuration)).
 
 ### Claude Desktop Integration
 
@@ -73,14 +73,30 @@ Add to `claude_desktop_config.json`:
 
 ## Configuration
 
-Precedence (highest to lowest): **CLI flags** > **environment variables** > **config file** (`--config`) > defaults. See [`config::env`](src/config/env.rs) for the variable names.
+Precedence (highest to lowest): **CLI flags** > **environment variables** > **config file** > defaults. See [`config::env`](src/config/env.rs) for the variable names.
+
+The config file is the one passed with `--config`, otherwise the first of `./hdbconnect-mcp.toml`, `~/.config/hdbconnect-mcp/config.toml` and `/etc/hdbconnect-mcp/config.toml`. An invalid option value in a flag, variable or file stops the server at startup.
+
+### Credentials
+
+`HANA_USER` and `HANA_PASSWORD` replace the user and password of the connection URL, whether the URL comes from `HANA_URL`, the config file or `--url`. Credentials written into `--url` itself take precedence.
+
+```bash
+export HANA_USER="REPORTING"
+export HANA_PASSWORD="..."
+hdbconnect-mcp --url "hdbsql://host:39017"
+```
+
+### TLS certificates
+
+Use an `hdbsqls://` URL. To trust your own certificate authority, add `tls_certificate_dir=<directory>` (PEM or DER files with the extension `.pem`, `.crt` or `.cer`) or `tls_certificate_env=<variable>` (a variable holding PEM text).
 
 ### Connection & Query
 
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--url` / `-u` | required | HANA connection URL (`hdbsql://user:password@host:port`) |
-| `--row-limit` / `-l` | `10000` | Maximum rows per query result |
+| `--row-limit` / `-l` | `10000` | Maximum rows per result; a tool call can lower it but not raise it |
 | `--pool-size` / `-p` | `4` | Database connection pool size |
 | `--query-timeout` | `30` | Query timeout in seconds |
 | `--schema-filter-mode` | `none` | Schema visibility: `none`, `whitelist`, or `blacklist` |
@@ -112,10 +128,22 @@ Precedence (highest to lowest): **CLI flags** > **environment variables** > **co
 | `--http-host` | `127.0.0.1` | HTTP bind address (`transport=http`, requires the `http` feature) |
 | `--http-port` | `8080` | HTTP bind port |
 | `--config` / `-c` | — | Load configuration from a file (see [`config::file`](src/config/file.rs)) |
-| `--verbose` / `-v` | `false` | Enable debug logging |
+| `--verbose` / `-v` | `false` | Enable debug logging; takes precedence over `RUST_LOG` |
 | `--json-logs` | `false` | Emit structured JSON logs instead of plain text |
 
+An invalid log filter in `RUST_LOG` or `log_level` stops the server at startup. On `SIGINT` or `SIGTERM` the server refuses new calls, gives running calls up to 10 seconds, cuts off those still running and exits after about 11 seconds at most. `docker stop` waits only 10 seconds by default, so give it longer:
+
+```bash
+docker stop --time 15 <container>
+```
+
+With the HTTP transport, set `MCP_HTTP_ALLOWED_HOSTS` to a comma-separated list of the `Host` header values the server accepts, for example when clients reach it through a public DNS name.
+
 ## MCP Tools
+
+Every tool publishes an output schema and annotations that tell clients whether it only reads. `execute_sql`, `execute_dml` and `call_procedure` are annotated as destructive.
+
+List results are objects with a `truncated` field, which is `true` when the row limit cut the list.
 
 ### `ping`
 
@@ -129,28 +157,43 @@ Check database connection health and measure latency.
 }
 ```
 
-### `list_tables`
+### `list_schemas`
 
-List tables in a schema with interactive elicitation for missing schema parameter.
-
-**Parameters:**
-- `schema` (optional) — Schema name (defaults to `CURRENT_SCHEMA`)
+List the schemas you can explore, respecting the schema filter.
 
 **Returns:**
 ```json
-[
-  { "name": "EMPLOYEES", "table_type": "TABLE" },
-  { "name": "ORDERS", "table_type": "TABLE" }
-]
+{
+  "schemas": ["SALES", "HR"],
+  "truncated": false
+}
+```
+
+### `list_tables`
+
+List the tables and views of a schema. The server asks for a missing schema if the client supports elicitation.
+
+**Parameters:**
+- `schema` (optional) — `{ "name": "SALES" }` (defaults to `CURRENT_SCHEMA`)
+
+**Returns:**
+```json
+{
+  "tables": [
+    { "name": "EMPLOYEES", "kind": "TABLE", "table_type": "COLUMN" },
+    { "name": "ACTIVE_ORDERS", "kind": "VIEW", "table_type": "VIEW" }
+  ],
+  "truncated": false
+}
 ```
 
 ### `describe_table`
 
-Get column definitions for a table with type information.
+Get the column definitions of a table or view. A name that matches no table or view is an error.
 
 **Parameters:**
-- `table` (required) — Table name
-- `schema` (optional) — Schema name (elicited if missing)
+- `table` (required) — Table or view name
+- `schema` (optional) — `{ "name": "SALES" }` (elicited if missing)
 
 **Returns:**
 ```json
@@ -168,8 +211,8 @@ Get column definitions for a table with type information.
 Execute SQL queries with configurable row limits.
 
 **Parameters:**
-- `sql` (required) — SQL query (SELECT/WITH/EXPLAIN/CALL in read-only mode)
-- `limit` (optional) — Row limit (overrides server default)
+- `sql` (required) — SQL query
+- `limit` (optional) — Row limit for this call, capped at `--row-limit`
 
 **Returns:**
 ```json
@@ -198,7 +241,11 @@ A LOB or binary value larger than 1 MiB is cut and returned as `{ "truncated": t
 Row data in one response is limited to 8 MiB. The result's `truncated` field is `true` when rows are omitted because of this limit or the row limit. Value conversion, including LOB reads, must finish within `--query-timeout`.
 
 > [!CAUTION]
-> In read-only mode (default), only `SELECT`, `WITH`, `EXPLAIN`, and `CALL` statements are permitted. Other SQL commands will be rejected.
+> In read-only mode (default), each statement must be one of:
+> - `SELECT`, optionally parenthesized or preceded by a `WITH` list
+> - `EXPLAIN PLAN [SET STATEMENT_NAME = '...'] FOR` such a query
+>
+> Everything else is rejected, including `CALL`, `SELECT ... INTO` and `SELECT ... FOR UPDATE`. Empty SQL, including text that holds only comments, is rejected too.
 
 ### `execute_dml`
 
@@ -206,7 +253,7 @@ Execute `INSERT`, `UPDATE`, or `DELETE` with safety checks. Disabled by default 
 
 **Parameters:**
 - `sql` (required) — DML statement
-- `schema` (optional) — Schema context (defaults to `CURRENT_SCHEMA`)
+- `schema` (optional) — `{ "name": "SALES" }`, schema context (defaults to `CURRENT_SCHEMA`)
 - `force` (optional) — Skip the interactive confirmation prompt
 
 **Returns:**
@@ -219,67 +266,79 @@ Execute `INSERT`, `UPDATE`, or `DELETE` with safety checks. Disabled by default 
 ```
 
 > [!CAUTION]
-> `UPDATE`/`DELETE` require a `WHERE` clause unless `--no-where-clause` is set. Statements are rejected outright if the operation isn't in `--dml-ops`, and (unless `--no-dml-confirm` or `force: true`) the client must confirm via MCP elicitation before anything runs.
+> `UPDATE`/`DELETE` require a `WHERE` clause unless `--no-where-clause` is set. Statements are rejected outright if the operation isn't in `--dml-ops`, and a client that supports MCP elicitation is asked to confirm before anything runs (unless `--no-dml-confirm` or `force: true`).
 
 ### `list_procedures`
 
-List stored procedures and functions in a schema.
+List the stored procedures of a schema. Requires `--allow-procedures`.
 
 **Parameters:**
-- `schema` (optional) — Schema name (defaults to `CURRENT_SCHEMA`)
+- `schema` (optional) — `{ "name": "SALES" }` (defaults to `CURRENT_SCHEMA`)
 - `name_pattern` (optional) — SQL `LIKE` pattern, e.g. `"GET_%"`
 
 **Returns:**
 ```json
-[
-  { "name": "GET_CUSTOMER_ORDERS", "schema": "SAPABAP1", "procedure_type": "PROCEDURE", "read_only": true }
-]
+{
+  "procedures": [
+    { "name": "GET_CUSTOMER_ORDERS", "schema": "SALES", "procedure_type": "PROCEDURE", "is_read_only": true }
+  ],
+  "truncated": false
+}
 ```
+
+### Procedure names
+
+`describe_procedure` and `call_procedure` look up the procedure name as you wrote it, then in upper case. If the schema has no such procedure, a synonym is followed: one in the requested schema, or, when you name no schema, one in the current schema and then a public synonym. The schema filter also applies to the synonym's target.
 
 ### `describe_procedure`
 
-Get parameter definitions for a stored procedure.
+Get the parameter definitions of a stored procedure. Requires `--allow-procedures`.
 
 **Parameters:**
-- `procedure` (required) — Procedure name
-- `schema` (optional) — Schema name (defaults to `CURRENT_SCHEMA`)
+- `procedure` (required) — Procedure name, `SCHEMA.PROCEDURE` or `PROCEDURE`
+- `schema` (optional) — `{ "name": "SALES" }` (defaults to `CURRENT_SCHEMA`)
 
 **Returns:**
 ```json
 {
   "name": "GET_CUSTOMER_ORDERS",
-  "schema": "SAPABAP1",
+  "schema": "SALES",
   "parameters": [
-    { "name": "CUSTOMER_ID", "position": 1, "data_type": "INTEGER", "direction": "IN" },
-    { "name": "ORDER_COUNT", "position": 2, "data_type": "INTEGER", "direction": "OUT" }
+    { "name": "CUSTOMER_ID", "position": 1, "data_type": "INTEGER", "direction": "IN", "has_default": false },
+    { "name": "ORDER_COUNT", "position": 2, "data_type": "INTEGER", "direction": "OUT", "has_default": false }
   ]
 }
 ```
 
 ### `call_procedure`
 
-Execute a stored procedure with parameter binding. Disabled by default — requires `--no-read-only --allow-procedures`.
+Execute a stored procedure. Disabled by default — requires `--no-read-only --allow-procedures`.
 
 **Parameters:**
 - `procedure` (required) — Procedure name, `SCHEMA.PROCEDURE` or `PROCEDURE`
-- `parameters` (optional) — Input parameters as a JSON object
-- `schema` (optional) — Schema context if not embedded in `procedure`
+- `parameters` (optional) — Input values as a JSON object keyed by parameter name, e.g. `{ "CUSTOMER_ID": 42 }`. `IN` parameters you leave out keep their default. Every `INOUT` parameter needs a value, which can be `null`
+- `schema` (optional) — `{ "name": "SALES" }`, schema context if not part of `procedure`
 - `explicit_transaction` (optional) — Disable auto-commit for this call
 - `force` (optional) — Skip the interactive confirmation prompt
 
-**Returns:**
+**Returns** the result sets and the values of `OUT` and `INOUT` parameters:
 ```json
 {
   "procedure": "GET_CUSTOMER_ORDERS",
   "status": "success",
   "result_sets": [
     { "index": 0, "columns": ["ORDER_ID", "TOTAL"], "rows": [[1001, "249.99"]], "row_count": 1, "truncated": false }
+  ],
+  "output_parameters": [
+    { "name": "ORDER_COUNT", "value": 1, "data_type": "INTEGER" }
   ]
 }
 ```
 
+Output parameters count toward the same 8 MiB response limit as result set rows. A value that does not fit is left out of `output_parameters`, the call still succeeds, and the result's `message` field says that values were omitted.
+
 > [!CAUTION]
-> Unless `--no-procedure-confirm` or `force: true` is set, the client must confirm via MCP elicitation before the procedure runs. Result sets are capped by `--procedure-max-result-sets` and `--procedure-max-rows`.
+> A client that supports MCP elicitation is asked to confirm before the procedure runs (unless `--no-procedure-confirm` or `force: true`). Result sets are capped by `--procedure-max-result-sets`, `--procedure-max-rows` and `--row-limit`.
 
 ## Features
 
@@ -306,6 +365,20 @@ Enable in-memory caching for schema metadata and query results.
 [dependencies]
 hdbconnect-mcp = { version = "0.5", features = ["cache"] }
 ```
+
+Caching is off by default. Enable it with `MCP_CACHE_ENABLED=true` or in the config file:
+
+```toml
+[cache]
+enabled = true
+backend = "memory"        # default
+schema_ttl_secs = 3600
+query_ttl_secs = 60
+max_entries = 10000
+max_value_size = 1048576  # bytes
+```
+
+The matching variables are `MCP_CACHE_BACKEND`, `MCP_CACHE_DEFAULT_TTL_SECS`, `MCP_CACHE_SCHEMA_TTL_SECS`, `MCP_CACHE_QUERY_TTL_SECS`, `MCP_CACHE_MAX_ENTRIES` and `MCP_CACHE_MAX_VALUE_SIZE`.
 
 #### Cache Deployment Notes
 
@@ -336,7 +409,7 @@ hdbconnect-mcp = { version = "0.5", features = ["auth", "http", "cache"] }
 ```
 
 **Security features:**
-- JWT validation with RS256/ES256/HS256 algorithms
+- JWT validation with RSA (RS and PS), ECDSA, EdDSA and HMAC algorithms
 - OIDC discovery support
 - Multi-tenant schema isolation via JWT claims
 - Per-user cache isolation when combined with `cache` feature
@@ -351,6 +424,8 @@ Expose Prometheus metrics via the `metrics`/`metrics-exporter-prometheus` crates
 hdbconnect-mcp = { version = "0.5", features = ["metrics", "http"] }
 ```
 
+The HTTP server serves Prometheus metrics at `/metrics`. All names start with `hdbconnect_mcp_`; they cover requests (`requests_total`), queries (`queries_total`, `query_duration_seconds`, `query_errors_total`, `query_rows_total`), the cache (`cache_hits_total`, `cache_misses_total`) and the pool (`pool_connections`, `pool_wait_seconds`, `pool_errors_total`).
+
 ### `telemetry`
 
 Export distributed traces over OTLP using `opentelemetry`/`tracing-opentelemetry`.
@@ -359,6 +434,8 @@ Export distributed traces over OTLP using `opentelemetry`/`tracing-opentelemetry
 [dependencies]
 hdbconnect-mcp = { version = "0.5", features = ["telemetry"] }
 ```
+
+Set `OTEL_EXPORTER_OTLP_ENDPOINT` to an `http://` or `https://` collector address, and `OTEL_SERVICE_NAME` to name the service.
 
 ## Architecture
 
@@ -373,7 +450,8 @@ hdbconnect-mcp = { version = "0.5", features = ["telemetry"] }
 │  ├─ pool.rs        │  Connection pooling
 │  ├─ config/        │  CLI/env/file configuration, precedence merging
 │  ├─ types.rs       │  JSON Schema types for tool I/O
-│  ├─ validation.rs  │  SQL safety checks (read-only, DML, WHERE clause)
+│  ├─ sql.rs         │  SQL safety checks (read-only, DML, WHERE clause)
+│  ├─ catalog.rs     │  Catalog queries for discovery tools
 │  ├─ auth/          │  OIDC/JWT (feature "auth")
 │  ├─ cache/         │  Per-user result caching (feature "cache")
 │  └─ observability/ │  Tracing, metrics, OTLP export

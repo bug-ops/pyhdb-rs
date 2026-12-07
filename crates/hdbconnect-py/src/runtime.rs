@@ -8,8 +8,11 @@ use std::mem::ManuallyDrop;
 use std::ops::{Deref, DerefMut};
 use std::sync::OnceLock;
 
+use pyo3::Python;
+
 static SYNC_RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 
+#[expect(clippy::expect_used, reason = "nothing can work without a runtime")]
 fn sync_rt() -> &'static tokio::runtime::Runtime {
     SYNC_RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
@@ -24,6 +27,18 @@ fn sync_rt() -> &'static tokio::runtime::Runtime {
 /// Must only be called from Python main thread (non-tokio-worker).
 pub(crate) fn block_on<F: Future>(f: F) -> F::Output {
     sync_rt().block_on(f)
+}
+
+/// Run a future of the sync API with the GIL released.
+///
+/// Every sync network call goes through this, so that other Python threads keep running
+/// while one waits for the server.
+pub(crate) fn blocking<F>(py: Python<'_>, f: F) -> F::Output
+where
+    F: Future + Send,
+    F::Output: Send,
+{
+    py.detach(|| block_on(f))
 }
 
 /// Owns a driver value and drops it inside a tokio runtime context.
@@ -60,6 +75,7 @@ impl<T> DerefMut for InRuntime<T> {
 }
 
 impl<T> Drop for InRuntime<T> {
+    #[expect(unsafe_code, reason = "the value must drop inside the runtime context")]
     fn drop(&mut self) {
         let _context = sync_rt().enter();
         // SAFETY: the value is dropped only here and never accessed afterwards.

@@ -1,30 +1,72 @@
 //! Helper utilities for MCP server
 
 use std::fmt::{self, Write as _};
-#[cfg(feature = "cache")]
 use std::future::Future;
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use hdbconnect_async::{HdbError, HdbValue};
-use rmcp::ErrorData;
-#[cfg(feature = "cache")]
+use deadpool::managed;
+use hdbconnect_async::{HdbError, HdbValue, ResultSet, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
-use crate::Error;
 use crate::constants::{MAX_RESPONSE_BYTES, MAX_VALUE_BYTES};
 use crate::pool::{Pool, SessionLease};
 use crate::types::QueryResult;
+use crate::{Error, PoolError};
 
-/// Get a connection from the pool, returning `ErrorData` on failure
-pub async fn get_connection(pool: &Pool) -> Result<SessionLease, ErrorData> {
-    Box::pin(pool.get())
-        .await
-        .map(SessionLease::new)
-        .map_err(|_| Error::PoolExhausted.into())
+/// Get a connection from the pool.
+pub async fn get_connection(pool: &Pool) -> crate::Result<SessionLease> {
+    let started = Instant::now();
+    let result = Box::pin(pool.get()).await;
+    record_pool(pool, started.elapsed(), result.is_err());
+    result.map(SessionLease::new).map_err(pool_error)
+}
+
+#[cfg(feature = "metrics")]
+fn record_pool(pool: &Pool, waited: Duration, failed: bool) {
+    let status = pool.status();
+    crate::observability::record_pool_wait_time(waited);
+    crate::observability::set_pool_stats(
+        status.max_size,
+        status.size,
+        status.available,
+        status.waiting,
+    );
+    if failed {
+        crate::observability::record_pool_error("acquire");
+    }
+}
+
+#[cfg(not(feature = "metrics"))]
+const fn record_pool(_: &Pool, _: Duration, _: bool) {}
+
+fn pool_error(error: managed::PoolError<HdbError>) -> Error {
+    match error {
+        managed::PoolError::Backend(e) => Error::Connect(e.into()),
+        managed::PoolError::Timeout(managed::TimeoutType::Wait) => {
+            Error::Pool(PoolError::Exhausted)
+        }
+        managed::PoolError::Timeout(_) => Error::Pool(PoolError::Timeout),
+        managed::PoolError::Closed => Error::Pool(PoolError::Closed),
+        managed::PoolError::NoRuntimeSpecified | managed::PoolError::PostCreateHook(_) => {
+            Error::Pool(PoolError::Internal)
+        }
+    }
+}
+
+/// Pull at most `max` rows; the rest of the result set is never fetched.
+pub async fn take_rows(mut result_set: ResultSet, max: usize) -> Result<Vec<Row>, HdbError> {
+    let mut rows = Vec::new();
+    while rows.len() < max {
+        let Some(row) = result_set.next_row().await? else {
+            break;
+        };
+        rows.push(row);
+    }
+    Ok(rows)
 }
 
 /// Convert `HdbValue` to `serde_json::Value`, reading LOB content from the server.
@@ -101,7 +143,7 @@ impl LobSlice {
     fn plan(total_bytes: u64, total_units: u64) -> Option<Self> {
         let cap = MAX_VALUE_BYTES as u64;
         (total_bytes > cap).then(|| Self {
-            length: total_units.min(cap) as u32,
+            length: u32::try_from(total_units.min(cap)).unwrap_or(u32::MAX),
             partial: total_units > cap,
         })
     }
@@ -184,6 +226,12 @@ impl ResponseBudget {
         })
     }
 
+    /// Convert a single value, `None` if it does not fit into what is left.
+    pub async fn convert_value(&mut self, value: HdbValue<'_>) -> crate::Result<Option<Value>> {
+        let (mut rows, _) = self.convert_rows([[value]], 1).await?;
+        Ok(rows.pop().and_then(|mut row| row.pop()))
+    }
+
     /// Convert at most `max_rows` rows, reporting whether any row was left out.
     ///
     /// The first row that exceeds the byte budget and all rows after it are omitted.
@@ -228,7 +276,6 @@ impl ResponseBudget {
 
 /// Try to get a value from cache, falling back to a fetch function.
 /// Cache errors are logged but never propagate - always fallback to fetch.
-#[cfg(feature = "cache")]
 pub async fn cached_or_fetch<T, F, Fut>(
     cache: &dyn crate::cache::CacheProvider,
     key: &crate::cache::CacheKey,
@@ -302,8 +349,18 @@ where
 }
 
 #[cfg(test)]
+#[expect(clippy::approx_constant, reason = "3.14 is arbitrary test data")]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_value_over_the_remaining_budget_is_left_out() {
+        let mut budget = ResponseBudget::new(Duration::from_secs(5));
+        let small = budget.convert_value(HdbValue::INT(1)).await.unwrap();
+        assert_eq!(small, Some(Value::from(1)));
+        let large = HdbValue::STRING("a".repeat(MAX_RESPONSE_BYTES));
+        assert_eq!(budget.convert_value(large).await.unwrap(), None);
+    }
 
     #[tokio::test]
     async fn test_hdb_value_to_json_null() {
@@ -325,8 +382,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_hdb_value_to_json_int() {
-        let result = hdb_value_to_json(HdbValue::INT(123456)).await.unwrap();
-        assert_eq!(result.as_i64(), Some(123456));
+        let result = hdb_value_to_json(HdbValue::INT(123_456)).await.unwrap();
+        assert_eq!(result.as_i64(), Some(123_456));
     }
 
     #[tokio::test]
@@ -471,7 +528,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "cache"))]
+#[cfg(test)]
 mod cache_tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};

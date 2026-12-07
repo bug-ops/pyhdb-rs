@@ -7,8 +7,9 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Iterator, Sequence
 from enum import IntEnum
+from os import PathLike
 from types import TracebackType
-from typing import Any, Literal, Self
+from typing import Any, Literal, NoReturn, Self, final
 
 # =====================================================================
 # DB-API 2.0 Module Attributes
@@ -30,6 +31,7 @@ __version__: str
 # CursorHoldability
 # =====================================================================
 
+@final
 class CursorHoldability(IntEnum):
     """Controls result set behavior across transaction boundaries.
 
@@ -60,6 +62,7 @@ class CursorHoldability(IntEnum):
 # TlsConfig
 # =====================================================================
 
+@final
 class TlsConfig:
     """TLS configuration for secure SAP HANA connections.
 
@@ -86,7 +89,7 @@ class TlsConfig:
     """
 
     @classmethod
-    def from_directory(cls, path: str) -> TlsConfig:
+    def from_directory(cls, path: str | PathLike[str]) -> TlsConfig:
         """Load server certificates from PEM files in a directory.
 
         The directory should contain one or more `.pem` files with CA certificates.
@@ -181,6 +184,7 @@ class TlsConfig:
 # ConnectionBuilder
 # =====================================================================
 
+@final
 class ConnectionBuilder:
     """Builder for sync SAP HANA connections with TLS support.
 
@@ -414,6 +418,7 @@ class ConnectionBuilder:
 # AsyncConnectionBuilder
 # =====================================================================
 
+@final
 class AsyncConnectionBuilder:
     """Builder for async SAP HANA connections with TLS support.
 
@@ -624,6 +629,7 @@ class AsyncConnectionBuilder:
 # ArrowConfig
 # =====================================================================
 
+@final
 class ArrowConfig:
     """Configuration for Arrow-based query execution.
 
@@ -641,7 +647,7 @@ class ArrowConfig:
     DEFAULT_BATCH_SIZE: int
     """Default batch size for Arrow conversions (65536 rows)."""
 
-    def __init__(self, batch_size: int = 65536) -> None:
+    def __new__(cls, batch_size: int = ..., max_lob_bytes: int | None = None) -> Self:
         """Create Arrow configuration.
 
         Args:
@@ -655,6 +661,10 @@ class ArrowConfig:
         ...
 
     @property
+    def max_lob_bytes(self) -> int | None:
+        """Largest LOB value accepted, None for unlimited."""
+        ...
+    @property
     def batch_size(self) -> int:
         """Number of rows per Arrow batch."""
         ...
@@ -665,6 +675,7 @@ class ArrowConfig:
 # ConnectionConfig
 # =====================================================================
 
+@final
 class ConnectionConfig:
     """Configuration for SAP HANA connection tuning.
 
@@ -702,8 +713,8 @@ class ConnectionConfig:
     DEFAULT_CACHE_CAPACITY: int
     """Default prepared statement cache size."""
 
-    def __init__(
-        self,
+    def __new__(
+        cls,
         *,
         fetch_size: int | None = None,
         lob_read_length: int | None = None,
@@ -712,7 +723,7 @@ class ConnectionConfig:
         min_compression_size: int | None = None,
         read_timeout: float | None = None,
         max_cached_statements: int | None = None,
-    ) -> None:
+    ) -> Self:
         """Create connection configuration.
 
         Args:
@@ -778,6 +789,7 @@ class ConnectionConfig:
 # CacheStats
 # =====================================================================
 
+@final
 class CacheStats:
     """Prepared statement cache statistics.
 
@@ -820,6 +832,7 @@ class CacheStats:
 
     def __repr__(self) -> str: ...
 
+@final
 class ConnectionStatistics:
     """Connection performance statistics.
 
@@ -904,6 +917,7 @@ class ConnectionStatistics:
 # Connection
 # =====================================================================
 
+@final
 class Connection:
     """SAP HANA database connection.
 
@@ -994,7 +1008,7 @@ class Connection:
         """
         ...
 
-    def __init__(self, url: str) -> None:
+    def __new__(cls, url: str) -> Self:
         """Create a new connection.
 
         Args:
@@ -1062,7 +1076,7 @@ class Connection:
 
             # With default config
             reader = conn.execute_arrow("SELECT * FROM sales")
-            df = pl.from_arrow(reader)
+            df = pl.DataFrame(reader)
 
             # With custom batch size
             config = ArrowConfig(batch_size=10000)
@@ -1256,6 +1270,7 @@ class Connection:
 # Cursor
 # =====================================================================
 
+@final
 class Cursor:
     """Database cursor for executing queries.
 
@@ -1520,7 +1535,7 @@ class Cursor:
 
             # With default config
             reader = cursor.execute_arrow("SELECT * FROM sales")
-            df = pl.from_arrow(reader)
+            df = pl.DataFrame(reader)
 
             # With custom batch size
             config = ArrowConfig(batch_size=10000)
@@ -1543,6 +1558,7 @@ class Cursor:
 # RecordBatchReader
 # =====================================================================
 
+@final
 class RecordBatchReader:
     """Arrow RecordBatch reader with PyCapsule interface.
 
@@ -1554,7 +1570,7 @@ class RecordBatchReader:
         import polars as pl
 
         reader = conn.execute_arrow("SELECT * FROM sales")
-        df = pl.from_arrow(reader)  # Zero-copy!
+        df = pl.DataFrame(reader)  # Zero-copy!
     """
 
     def to_pyarrow(self) -> Any:
@@ -1600,7 +1616,7 @@ class RecordBatchReader:
             import polars as pl
 
             reader = conn.execute_arrow("SELECT * FROM sales")
-            df = pl.from_arrow(reader)  # Uses __arrow_c_stream__ internally
+            df = pl.DataFrame(reader)  # Uses __arrow_c_stream__ internally
 
             # Or explicitly with PyArrow
             import pyarrow as pa
@@ -1733,6 +1749,7 @@ class NotSupportedError(DatabaseError):
 ASYNC_AVAILABLE: bool
 """Whether async support is available."""
 
+@final
 class AsyncConnection:
     """Async SAP HANA database connection."""
 
@@ -1763,7 +1780,11 @@ class AsyncConnection:
         self,
         sql: str,
         config: ArrowConfig | None = None,
+        *,
+        parameters: Sequence[Any] | None = None,
     ) -> RecordBatchReader: ...
+    async def statistics(self) -> ConnectionStatistics: ...
+    async def reset_statistics(self) -> None: ...
     async def cache_stats(self) -> CacheStats: ...
     async def clear_cache(self) -> None: ...
     async def set_application(self, name: str) -> None:
@@ -1865,6 +1886,7 @@ class AsyncConnection:
     ) -> Literal[False]: ...
     def __repr__(self) -> str: ...
 
+@final
 class AsyncCursor:
     """Async database cursor."""
 
@@ -1881,37 +1903,36 @@ class AsyncCursor:
     async def execute(
         self,
         sql: str,
-        parameters: Sequence[Any] | dict[str, Any] | None = None,
+        parameters: Sequence[Any] | None = None,
     ) -> None: ...
     async def executemany(
         self,
         sql: str,
         seq_of_parameters: Sequence[Sequence[Any]] | None = None,
-    ) -> None: ...
+    ) -> None:
+        """Execute once per row as one batch; without rows, execute once."""
+        ...
+
     async def callproc(
         self,
         procname: str,
         parameters: Sequence[Any] | None = None,
-    ) -> None:
+    ) -> Sequence[Any] | None:
         """Call a stored database procedure (async).
-
-        Note: Parameters not supported in async cursor.
-        Use connection.execute_arrow() for data retrieval.
 
         Args:
             procname: Procedure name (can include schema: "SCHEMA.PROC")
-            parameters: Not supported, raises NotSupportedError if provided
+            parameters: Input values
 
         Returns:
-            None (parameters not supported in async cursor)
+            The input parameters unchanged. Result sets are not accessible.
 
         Raises:
-            NotSupportedError: If parameters provided
             ProgrammingError: If procedure name is invalid
 
         Example::
 
-            >>> await cursor.callproc("CLEANUP_OLD_RECORDS")
+            >>> await cursor.callproc("CLEANUP_OLD_RECORDS", [30])
         """
         ...
 
@@ -1919,25 +1940,16 @@ class AsyncCursor:
         """Skip to next result set.
 
         Returns:
-            False (stub implementation)
-
-        Note:
-            This is a stub implementation. Full multiple result set
-            support is planned for a future release.
+            False (multiple result sets are not supported)
         """
         ...
 
-    async def fetchone(self) -> tuple[Any, ...] | None: ...
-    async def fetchmany(self, size: int | None = None) -> list[tuple[Any, ...]]: ...
-    async def fetchall(self) -> list[tuple[Any, ...]]: ...
-    async def close(self) -> None: ...
-    async def execute_arrow(
-        self,
-        sql: str,
-        config: ArrowConfig | None = None,
-    ) -> RecordBatchReader: ...
+    def fetchone(self) -> None: ...
+    def fetchmany(self, size: int | None = None) -> None: ...
+    def fetchall(self) -> None: ...
+    def close(self) -> None: ...
     def __aiter__(self) -> AsyncCursor: ...
-    async def __anext__(self) -> tuple[Any, ...]: ...
+    async def __anext__(self) -> NoReturn: ...
     async def __aenter__(self) -> AsyncCursor: ...
     async def __aexit__(
         self,
@@ -1947,20 +1959,24 @@ class AsyncCursor:
     ) -> Literal[False]: ...
     def __repr__(self) -> str: ...
 
+@final
+class AcquireGuard:
+    """Async context manager returned by ConnectionPool.acquire()."""
+
+    async def __aenter__(self) -> PooledConnection: ...
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> Literal[False]: ...
+    def __repr__(self) -> str: ...
+
+@final
 class ConnectionPool:
     """Async connection pool."""
 
-    def __init__(
-        self,
-        url: str,
-        *,
-        max_size: int = 10,
-        min_idle: int | None = None,
-        connection_timeout: int = 30,
-        config: ConnectionConfig | None = None,
-        tls_config: TlsConfig | None = None,
-    ) -> None: ...
-    async def acquire(self) -> PooledConnection: ...
+    def acquire(self) -> AcquireGuard: ...
     @property
     def status(self) -> PoolStatus: ...
     @property
@@ -1968,6 +1984,7 @@ class ConnectionPool:
     async def close(self) -> None: ...
     def __repr__(self) -> str: ...
 
+@final
 class ConnectionPoolBuilder:
     """Builder for async connection pools.
 
@@ -2000,17 +2017,6 @@ class ConnectionPoolBuilder:
 
         Args:
             size: Maximum number of connections in the pool.
-
-        Returns:
-            Self for method chaining.
-        """
-        ...
-
-    def min_idle(self, size: int) -> Self:
-        """Set minimum idle connections.
-
-        Args:
-            size: Minimum idle connections to maintain.
 
         Returns:
             Self for method chaining.
@@ -2074,6 +2080,7 @@ class ConnectionPoolBuilder:
 
     def __repr__(self) -> str: ...
 
+@final
 class PooledConnection:
     """A connection borrowed from the pool."""
 
@@ -2093,8 +2100,12 @@ class PooledConnection:
         self,
         sql: str,
         config: ArrowConfig | None = None,
+        *,
+        parameters: Sequence[Any] | None = None,
     ) -> RecordBatchReader: ...
-    async def cursor(self) -> AsyncCursor: ...
+    async def statistics(self) -> ConnectionStatistics: ...
+    async def reset_statistics(self) -> None: ...
+    def cursor(self) -> AsyncCursor: ...
     async def commit(self) -> None: ...
     async def rollback(self) -> None: ...
     async def is_valid(self, check_connection: bool = True) -> bool: ...
@@ -2197,8 +2208,9 @@ class PooledConnection:
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> Literal[False]: ...
-    async def __repr__(self) -> str: ...
+    def __repr__(self) -> str: ...
 
+@final
 class PoolStatus:
     """Pool status information."""
 

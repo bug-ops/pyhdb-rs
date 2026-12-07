@@ -2,6 +2,13 @@
 //!
 //! Measures trait overhead, throughput, and concurrent access patterns.
 
+#![expect(
+    clippy::unwrap_used,
+    clippy::significant_drop_tightening,
+    missing_docs,
+    reason = "benchmark setup; criterion macros generate undocumented items"
+)]
+
 use std::hint::black_box;
 use std::sync::Arc;
 use std::time::Duration;
@@ -216,7 +223,7 @@ fn bench_ttl_overhead(c: &mut Criterion) {
     group.finish();
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "one benchmark group with many cases")]
 fn bench_concurrent_access(c: &mut Criterion) {
     let mut group = c.benchmark_group("concurrent_access");
     group.sample_size(50);

@@ -86,7 +86,7 @@ async def pool_with_network_group():
                WHERE SERVICE_NAME IN ('indexserver', 'nameserver')
                ORDER BY HOST, SERVICE_NAME"""
         )
-        df = pl.from_arrow(reader)
+        df = pl.DataFrame(reader)
         print("HANA services:")
         print(df)
 

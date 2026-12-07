@@ -15,7 +15,7 @@ related:
 
 ## 1. Approach
 
-Add a `list_schemas` tool and extend `list_tables` and `describe_table` to views (the spec's recommended option, pending confirmation).
+Add a `list_schemas` tool and extend `list_tables` and `describe_table` to views (approved).
 
 | Data | Catalog source |
 |------|----------------|
@@ -23,7 +23,7 @@ Add a `list_schemas` tool and extend `list_tables` and `describe_table` to views
 | Relations | `SYS.TABLES` and `SYS.VIEWS` |
 | Columns | `SYS.TABLE_COLUMNS` and `SYS.VIEW_COLUMNS`, ordered by position |
 
-[NEEDS CLARIFICATION: confirm catalog columns, and how calculation views are marked, on a live instance]
+Catalog columns and calculation view marking are not confirmed on a live instance (#354).
 
 ## 2. Design Decisions
 
@@ -31,9 +31,9 @@ Add a `list_schemas` tool and extend `list_tables` and `describe_table` to views
 |----------|--------|-----------|
 | Names | Catalog names bound as query parameters | FR-004 without widening SQL text rules |
 | Relation kind | `enum { Table, View }` | Typed output |
-| Truncation | Fetch limit plus one, report a flag | FR-007; wrapper shape needs approval |
+| Truncation | Fetch limit plus one, report a flag | FR-007; wrapper object, approved |
 
-Files: `server.rs`, `constants.rs`, `types.rs`, `validation.rs`, `cache/key.rs`.
+Files: `server.rs`, `catalog.rs`, `identifier.rs`, `types.rs`, `cache/key.rs`.
 
 ## 3. Testing Strategy
 
@@ -49,7 +49,7 @@ Offline unit tests for names, filtering, truncation and cache keys; tool tests o
 
 ## 5. Risks / Open Questions
 
-- [NEEDS CLARIFICATION: open questions of the spec]
+- Live verification (#354).
 
 ## See Also
 

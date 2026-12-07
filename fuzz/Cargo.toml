@@ -1,0 +1,34 @@
+[package]
+name = "pyhdb-rs-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+hdbconnect-mcp = { path = "../crates/hdbconnect-mcp", features = ["fuzzing"] }
+hdbconnect-py = { path = "../crates/hdbconnect-py" }
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "connection_url"
+path = "fuzz_targets/connection_url.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sql_guards"
+path = "fuzz_targets/sql_guards.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tool_arguments"
+path = "fuzz_targets/tool_arguments.rs"
+test = false
+doc = false
+bench = false

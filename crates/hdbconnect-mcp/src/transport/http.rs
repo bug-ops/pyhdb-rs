@@ -1,16 +1,16 @@
 //! HTTP/SSE transport implementation
 
-use std::future::Future;
+use std::future::IntoFuture;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Json};
-use axum::routing::{get, post};
+use axum::routing::get;
 use axum::{Router, middleware};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 use tower_http::cors::CorsLayer;
 use tower_http::timeout::TimeoutLayer;
@@ -18,7 +18,7 @@ use tower_http::trace::TraceLayer;
 
 use super::auth::{AuthConfig, bearer_auth_middleware};
 use crate::server::ServerHandler;
-use crate::{Error, Result};
+use crate::{Result, TransportError};
 
 /// Health check response
 #[derive(Debug, Serialize)]
@@ -27,27 +27,13 @@ struct HealthResponse {
     version: &'static str,
 }
 
-/// Admin reload request
-#[derive(Debug, Deserialize)]
-struct ReloadRequest {
-    /// Force reload even if config unchanged
-    #[serde(default)]
-    force: bool,
-}
-
-/// Admin reload response
-#[derive(Debug, Serialize)]
-struct ReloadResponse {
-    success: bool,
-    message: String,
-    changed: Vec<String>,
-}
-
 /// HTTP server configuration
 #[derive(Debug, Clone)]
 pub struct HttpConfig {
     pub cors_origin: Option<String>,
     pub bearer_token: Option<String>,
+    /// Accepted `Host` header values; `None` accepts loopback names only.
+    pub allowed_hosts: Option<Vec<String>>,
 }
 
 impl Default for HttpConfig {
@@ -55,6 +41,7 @@ impl Default for HttpConfig {
         Self {
             cors_origin: Some("http://localhost:3000".to_string()),
             bearer_token: None,
+            allowed_hosts: None,
         }
     }
 }
@@ -64,8 +51,21 @@ impl HttpConfig {
         Self {
             cors_origin: std::env::var("MCP_CORS_ORIGIN").ok(),
             bearer_token: std::env::var("MCP_HTTP_BEARER_TOKEN").ok(),
+            allowed_hosts: std::env::var("MCP_HTTP_ALLOWED_HOSTS")
+                .ok()
+                .and_then(|hosts| parse_hosts(&hosts)),
         }
     }
+}
+
+fn parse_hosts(list: &str) -> Option<Vec<String>> {
+    let hosts: Vec<String> = list
+        .split(',')
+        .map(str::trim)
+        .filter(|host| !host.is_empty())
+        .map(str::to_string)
+        .collect();
+    (!hosts.is_empty()).then_some(hosts)
 }
 
 /// Run HTTP server with SSE transport
@@ -73,11 +73,10 @@ pub async fn run_http(
     handler: ServerHandler,
     host: IpAddr,
     port: u16,
-    shutdown: impl Future<Output = ()> + Send + 'static,
+    shutdown: CancellationToken,
+    stop: CancellationToken,
 ) -> Result<()> {
     let addr = SocketAddr::new(host, port);
-    let cancellation_token = CancellationToken::new();
-    let token_clone = cancellation_token.clone();
 
     // Load HTTP-specific config from environment
     let http_config = HttpConfig::from_env();
@@ -89,7 +88,10 @@ pub async fn run_http(
     // Create SSE service for MCP
     let session_manager = Arc::new(LocalSessionManager::default());
     let mut config = StreamableHttpServerConfig::default();
-    config.cancellation_token = token_clone;
+    config.cancellation_token = stop.child_token();
+    if let Some(hosts) = http_config.allowed_hosts.clone() {
+        config = config.with_allowed_hosts(hosts);
+    }
 
     let mcp_service =
         StreamableHttpService::new(move || Ok(handler.clone()), session_manager, config);
@@ -97,16 +99,16 @@ pub async fn run_http(
     // Build CORS layer with configurable origin
     let cors = build_cors_layer(&http_config);
 
-    #[allow(unused_mut)]
+    #[cfg_attr(
+        not(feature = "metrics"),
+        expect(unused_mut, reason = "only the metrics feature adds a route")
+    )]
     let mut app = Router::new().route("/health", get(health_handler));
 
     #[cfg(feature = "metrics")]
     {
         app = app.route("/metrics", get(metrics_handler));
     }
-
-    // Admin endpoints (require authentication via middleware)
-    app = app.route("/admin/reload", post(admin_reload_handler));
 
     let app = app
         .nest_service("/mcp", mcp_service)
@@ -126,20 +128,15 @@ pub async fn run_http(
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await
-        .map_err(|e| Error::Transport(format!("Failed to bind to {addr}: {e}")))?;
+        .map_err(|source| TransportError::Bind { addr, source })?;
 
-    // Spawn shutdown handler
-    tokio::spawn(async move {
-        shutdown.await;
-        cancellation_token.cancel();
-    });
-
-    axum::serve(listener, app)
+    let serving = axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown.cancelled_owned())
+        .into_future();
+    super::within_grace(&stop, serving)
         .await
-        .map_err(|e| Error::Transport(format!("HTTP server error: {e}")))?;
-
-    tracing::info!("HTTP server shutdown complete");
-    Ok(())
+        .unwrap_or(Ok(()))
+        .map_err(|e| TransportError::Http(e).into())
 }
 
 fn build_cors_layer(config: &HttpConfig) -> CorsLayer {
@@ -151,11 +148,7 @@ fn build_cors_layer(config: &HttpConfig) -> CorsLayer {
             || {
                 // Restrictive default: only localhost
                 CorsLayer::new()
-                    .allow_origin(
-                        "http://localhost:3000"
-                            .parse::<HeaderValue>()
-                            .expect("valid header"),
-                    )
+                    .allow_origin(HeaderValue::from_static("http://localhost:3000"))
                     .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
                     .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION])
             },
@@ -218,36 +211,6 @@ async fn metrics_handler() -> impl IntoResponse {
     )
 }
 
-async fn admin_reload_handler(Json(payload): Json<ReloadRequest>) -> impl IntoResponse {
-    use crate::config::{ReloadResult, ReloadTrigger};
-
-    tracing::info!(
-        trigger = %ReloadTrigger::HttpEndpoint { remote_addr: None },
-        force = payload.force,
-        "Configuration reload requested"
-    );
-
-    // For now, just acknowledge the request
-    // Full implementation would reload config from file/env and update RuntimeConfigHolder
-    let result = ReloadResult::success(vec![]);
-
-    let response = ReloadResponse {
-        success: result.success,
-        message: if result.success {
-            "Configuration reload acknowledged".to_string()
-        } else {
-            result.error.unwrap_or_default()
-        },
-        changed: result.changed,
-    };
-
-    if result.success {
-        (StatusCode::OK, Json(response))
-    } else {
-        (StatusCode::INTERNAL_SERVER_ERROR, Json(response))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -278,6 +241,7 @@ mod tests {
         let config = HttpConfig {
             cors_origin: Some("https://example.com".to_string()),
             bearer_token: None,
+            allowed_hosts: None,
         };
         let _cors = build_cors_layer(&config);
     }
@@ -287,6 +251,7 @@ mod tests {
         let config = HttpConfig {
             cors_origin: None,
             bearer_token: None,
+            allowed_hosts: None,
         };
         let _cors = build_cors_layer(&config);
     }
@@ -305,5 +270,14 @@ mod tests {
         let http_config = HttpConfig::default();
         let auth_config = AuthConfig::new(Some("token".to_string()));
         emit_security_warnings(host, &http_config, &auth_config);
+    }
+
+    #[test]
+    fn allowed_hosts_are_split_and_blank_lists_keep_the_default() {
+        assert_eq!(
+            parse_hosts(" mcp, mcp.ns.svc:8080 ,"),
+            Some(vec!["mcp".to_string(), "mcp.ns.svc:8080".to_string()])
+        );
+        assert_eq!(parse_hosts(" , "), None);
     }
 }

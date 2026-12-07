@@ -3,25 +3,35 @@
 use std::str::FromStr;
 use std::time::Duration;
 
+use crate::{ConfigError, Error};
+
 /// Default maximum value size: 1MB
 pub const DEFAULT_MAX_VALUE_SIZE: usize = 1_048_576;
 
 /// Cache backend type
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CacheBackend {
-    #[default]
+    /// Cache nothing.
     Noop,
+    /// Keep entries in memory.
+    #[default]
     Memory,
 }
 
 impl FromStr for CacheBackend {
-    type Err = std::convert::Infallible;
+    type Err = Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Ok(match s.to_lowercase().as_str() {
-            "memory" | "mem" => Self::Memory,
-            _ => Self::Noop,
-        })
+        match s.to_lowercase().as_str() {
+            "memory" | "mem" => Ok(Self::Memory),
+            "noop" | "none" | "disabled" => Ok(Self::Noop),
+            _ => Err(ConfigError::UnknownValue {
+                option: "cache backend",
+                value: s.to_string(),
+                expected: "memory or noop",
+            }
+            .into()),
+        }
     }
 }
 
@@ -88,7 +98,7 @@ impl Default for CacheConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            backend: CacheBackend::Noop,
+            backend: CacheBackend::Memory,
             ttl: CacheTtlConfig::default(),
             max_entries: Some(10000),
             max_value_size: DEFAULT_MAX_VALUE_SIZE,
@@ -97,11 +107,12 @@ impl Default for CacheConfig {
 }
 
 impl CacheConfig {
+    /// The default settings: in-memory backend.
     #[must_use]
     pub const fn new() -> Self {
         Self {
             enabled: false,
-            backend: CacheBackend::Noop,
+            backend: CacheBackend::Memory,
             ttl: CacheTtlConfig {
                 default: Duration::from_secs(300),
                 schema: Duration::from_secs(3600),
@@ -146,16 +157,13 @@ mod tests {
 
     #[test]
     fn test_cache_backend_from_str_unknown() {
-        assert_eq!(
-            "unknown".parse::<CacheBackend>().unwrap(),
-            CacheBackend::Noop
-        );
-        assert_eq!("redis".parse::<CacheBackend>().unwrap(), CacheBackend::Noop);
+        assert!("unknown".parse::<CacheBackend>().is_err());
+        assert!("redis".parse::<CacheBackend>().is_err());
     }
 
     #[test]
     fn test_cache_backend_default() {
-        assert_eq!(CacheBackend::default(), CacheBackend::Noop);
+        assert_eq!(CacheBackend::default(), CacheBackend::Memory);
     }
 
     #[test]
@@ -170,7 +178,7 @@ mod tests {
     fn test_cache_config_default() {
         let config = CacheConfig::default();
         assert!(!config.enabled);
-        assert_eq!(config.backend, CacheBackend::Noop);
+        assert_eq!(config.backend, CacheBackend::Memory);
         assert_eq!(config.max_entries, Some(10000));
         assert_eq!(config.max_value_size, DEFAULT_MAX_VALUE_SIZE);
     }
@@ -179,7 +187,7 @@ mod tests {
     fn test_cache_config_new() {
         let config = CacheConfig::new();
         assert!(!config.enabled);
-        assert_eq!(config.backend, CacheBackend::Noop);
+        assert_eq!(config.backend, CacheBackend::Memory);
         assert_eq!(config.ttl.default, Duration::from_secs(300));
         assert_eq!(config.max_value_size, DEFAULT_MAX_VALUE_SIZE);
     }

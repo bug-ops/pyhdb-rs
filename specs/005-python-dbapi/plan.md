@@ -32,10 +32,11 @@ graph TD
 | Module | Role |
 |--------|------|
 | `connection/` | `Connection`, builders |
-| `cursor/` | Cursor state, execution, parameter conversion (`params.rs`) |
+| `cursor/` | Cursor state and execution |
+| `session.rs`, `connect_spec.rs` | Shared session state; one validated connection recipe |
 | `statement.rs` | Interpretation of server responses, shared by sync and async |
 | `reader/` | Arrow PyCapsule reader |
-| `types/` | Value conversion, statement cache |
+| `types/` | Value and parameter conversion (`params.rs`), statement cache |
 | `config.rs`, `tls.rs`, `utils/` | Configuration, TLS, URL parsing, validation |
 | `error.rs` | Exception mapping |
 | `python/pyhdb_rs/` | Re-exports, `dbapi.py`, stubs |
@@ -45,10 +46,11 @@ graph TD
 | Decision | Choice | Rationale |
 |----------|--------|-----------|
 | Runtime context | Every driver future runs on the runtime; stored driver values are dropped inside it (`InRuntime`) | Release on any thread is safe |
-| GIL | Convert arguments, release the GIL for I/O, reacquire to build results | #304 |
+| GIL | Convert arguments, release the GIL for I/O, reacquire to build results | NFR-PERF-002 |
 | Execution | One path that accepts any server response (`StatementOutcome`) | FR-003 |
-| Connection setup | One builder used by sync, async and pool | #303 |
-| Errors | Classify from `ServerError` code and SQLSTATE | #302 |
+| Connection setup | One `ConnectSpec` used by sync, async and pool | one implementation per rule |
+| Locking | The driver handle is cloned under a short lock; no lock is held across I/O | close and fetch cannot deadlock |
+| Errors | Classify from `ServerError` code and SQLSTATE | FR-010 |
 | Sync reader | Pull batches on demand and forward errors | FR-009 |
 | Crypto provider | `aws-lc-rs` | NFR-SEC-002 |
 

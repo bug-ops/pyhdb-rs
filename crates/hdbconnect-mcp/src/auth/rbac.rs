@@ -7,14 +7,20 @@ use super::error::{AuthError, Result};
 /// Permission levels (hierarchical)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Permission {
+    /// No access.
     None,
+    /// Read data and metadata.
     Read,
+    /// Execute stored procedures.
     Execute,
+    /// Change data.
     Write,
+    /// Administer the server.
     Admin,
 }
 
 impl Permission {
+    /// Lower case name of the permission.
     #[must_use]
     pub const fn as_str(&self) -> &'static str {
         match self {
@@ -34,6 +40,7 @@ pub struct RbacEnforcer {
 }
 
 impl RbacEnforcer {
+    /// An enforcer applying `config`.
     #[must_use]
     pub const fn new(config: RbacConfig) -> Self {
         Self { config }

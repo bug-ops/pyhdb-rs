@@ -1,8 +1,9 @@
 //! Environment variable loading for configuration
 
 use std::env;
+use std::fmt::Display;
 use std::net::IpAddr;
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -10,9 +11,8 @@ use url::Url;
 
 use super::builder::{ConfigBuilder, TransportMode};
 use super::dml::AllowedOperations;
-use crate::Result;
-#[cfg(feature = "cache")]
 use crate::cache::CacheBackend;
+use crate::{ConfigError, Error, LogFilter, Result};
 
 /// Environment variable names
 mod vars {
@@ -44,256 +44,192 @@ mod vars {
     pub const HANA_PROCEDURE_MAX_RESULT_SETS: &str = "HANA_PROCEDURE_MAX_RESULT_SETS";
     pub const HANA_PROCEDURE_MAX_ROWS: &str = "HANA_PROCEDURE_MAX_ROWS";
     // Cache configuration
-    #[cfg(feature = "cache")]
     pub const MCP_CACHE_ENABLED: &str = "MCP_CACHE_ENABLED";
-    #[cfg(feature = "cache")]
     pub const MCP_CACHE_BACKEND: &str = "MCP_CACHE_BACKEND";
-    #[cfg(feature = "cache")]
     pub const MCP_CACHE_DEFAULT_TTL_SECS: &str = "MCP_CACHE_DEFAULT_TTL_SECS";
-    #[cfg(feature = "cache")]
     pub const MCP_CACHE_MAX_ENTRIES: &str = "MCP_CACHE_MAX_ENTRIES";
-    #[cfg(feature = "cache")]
     pub const MCP_CACHE_MAX_VALUE_SIZE: &str = "MCP_CACHE_MAX_VALUE_SIZE";
-    #[cfg(feature = "cache")]
     pub const MCP_CACHE_SCHEMA_TTL_SECS: &str = "MCP_CACHE_SCHEMA_TTL_SECS";
-    #[cfg(feature = "cache")]
     pub const MCP_CACHE_QUERY_TTL_SECS: &str = "MCP_CACHE_QUERY_TTL_SECS";
 }
 
 /// Load configuration from environment variables
 pub fn load_from_env(builder: ConfigBuilder) -> Result<ConfigBuilder> {
     let builder = load_connection_config(builder)?;
-    let builder = load_transport_config(builder);
-    let builder = load_telemetry_config(builder);
-    let builder = load_dml_config(builder);
-    let builder = load_procedure_config(builder);
-    #[cfg(feature = "cache")]
-    let builder = load_cache_config(builder);
-    Ok(builder)
+    let builder = load_transport_config(builder)?;
+    let builder = load_telemetry_config(builder)?;
+    let builder = load_dml_config(builder)?;
+    let builder = load_procedure_config(builder)?;
+    load_cache_config(builder)
+}
+
+/// A variable that is set and not empty.
+fn text(name: &str) -> Option<String> {
+    env::var(name).ok().filter(|value| !value.is_empty())
+}
+
+/// The parsed value of a variable; an unparsable one is an error.
+fn parsed<T>(name: &str) -> Result<Option<T>>
+where
+    T: FromStr,
+    T::Err: Display,
+{
+    text(name)
+        .map(|value| {
+            value.parse().map_err(|e: T::Err| -> Error {
+                ConfigError::unusable(format!("Invalid {name} '{value}'"), e.to_string()).into()
+            })
+        })
+        .transpose()
+}
+
+fn flag(name: &str) -> Result<Option<bool>> {
+    text(name)
+        .map(|value| {
+            parse_bool(&value).ok_or_else(|| {
+                ConfigError::unusable(
+                    format!("Invalid {name} '{value}'"),
+                    "expected true or false",
+                )
+                .into()
+            })
+        })
+        .transpose()
+}
+
+fn seconds(name: &str) -> Result<Option<Duration>> {
+    Ok(parsed(name)?.map(Duration::from_secs))
 }
 
 fn load_connection_config(mut builder: ConfigBuilder) -> Result<ConfigBuilder> {
-    if let Ok(url_str) = env::var(vars::HANA_URL) {
-        let mut url = Url::parse(&url_str)
-            .map_err(|e| crate::Error::Config(format!("Invalid {}: {}", vars::HANA_URL, e)))?;
-
-        if let Ok(user) = env::var(vars::HANA_USER) {
-            url.set_username(&user)
-                .map_err(|()| crate::Error::Config("Failed to set username in URL".into()))?;
-        }
-        if let Ok(password) = env::var(vars::HANA_PASSWORD) {
-            url.set_password(Some(&password))
-                .map_err(|()| crate::Error::Config("Failed to set password in URL".into()))?;
-        }
-
+    if let Some(url) = text(vars::HANA_URL) {
+        // The parse error must not echo the input, which may hold a password.
+        let url = Url::parse(&url)
+            .map_err(|e| ConfigError::unusable(format!("Invalid {}", vars::HANA_URL), e))?;
         builder = builder.connection_url(url);
     }
+    builder = builder.credential_overrides(text(vars::HANA_USER), text(vars::HANA_PASSWORD));
 
-    if let Ok(size_str) = env::var(vars::HANA_POOL_SIZE)
-        && let Ok(size) = size_str.parse::<usize>()
-        && let Some(nz) = NonZeroUsize::new(size)
-    {
-        builder = builder.pool_size(nz);
+    if let Some(size) = parsed::<NonZeroUsize>(vars::HANA_POOL_SIZE)? {
+        builder = builder.pool_size(size);
     }
-
-    if let Ok(val) = env::var(vars::MCP_READ_ONLY) {
-        builder = builder.read_only(parse_bool(&val));
+    if let Some(read_only) = flag(vars::MCP_READ_ONLY)? {
+        builder = builder.read_only(read_only);
     }
-
-    if let Ok(limit_str) = env::var(vars::MCP_ROW_LIMIT)
-        && let Ok(limit) = limit_str.parse::<u32>()
-    {
-        builder = builder.row_limit(NonZeroU32::new(limit));
+    if let Some(limit) = parsed::<NonZeroU32>(vars::MCP_ROW_LIMIT)? {
+        builder = builder.row_limit(Some(limit));
     }
-
-    if let Ok(timeout_str) = env::var(vars::MCP_QUERY_TIMEOUT_SECS)
-        && let Ok(secs) = timeout_str.parse::<u64>()
-    {
-        builder = builder.query_timeout(Duration::from_secs(secs));
+    if let Some(timeout) = parsed::<NonZeroU64>(vars::MCP_QUERY_TIMEOUT_SECS)? {
+        builder = builder.query_timeout(Duration::from_secs(timeout.get()));
     }
-
-    if let Ok(mode) = env::var(vars::MCP_SCHEMA_FILTER_MODE) {
+    if let Some(mode) = text(vars::MCP_SCHEMA_FILTER_MODE) {
         builder = builder.schema_filter_mode(mode);
     }
-
-    if let Ok(schemas) = env::var(vars::MCP_SCHEMA_FILTER_SCHEMAS) {
+    if let Some(schemas) = text(vars::MCP_SCHEMA_FILTER_SCHEMAS) {
         builder = builder.schema_filter_schemas(schemas.split(','));
     }
-
     Ok(builder)
 }
 
-fn load_transport_config(mut builder: ConfigBuilder) -> ConfigBuilder {
-    if let Ok(transport) = env::var(vars::MCP_TRANSPORT) {
-        let mode: TransportMode = transport.parse().unwrap_or_default();
+fn load_transport_config(mut builder: ConfigBuilder) -> Result<ConfigBuilder> {
+    if let Some(mode) = parsed::<TransportMode>(vars::MCP_TRANSPORT)? {
         builder = builder.transport_mode(mode);
     }
-
-    if let Ok(host_str) = env::var(vars::MCP_HTTP_HOST)
-        && let Ok(host) = host_str.parse::<IpAddr>()
-    {
+    if let Some(host) = parsed::<IpAddr>(vars::MCP_HTTP_HOST)? {
         builder = builder.http_host(host);
     }
-
-    if let Ok(port_str) = env::var(vars::MCP_HTTP_PORT)
-        && let Ok(port) = port_str.parse::<u16>()
-    {
+    if let Some(port) = parsed::<u16>(vars::MCP_HTTP_PORT)? {
         builder = builder.http_port(port);
     }
-
-    builder
+    Ok(builder)
 }
 
-fn load_telemetry_config(mut builder: ConfigBuilder) -> ConfigBuilder {
-    if let Ok(endpoint) = env::var(vars::OTEL_EXPORTER_OTLP_ENDPOINT) {
+fn load_telemetry_config(mut builder: ConfigBuilder) -> Result<ConfigBuilder> {
+    if let Some(endpoint) = text(vars::OTEL_EXPORTER_OTLP_ENDPOINT) {
         builder = builder.otlp_endpoint(Some(endpoint));
     }
-
-    if let Ok(name) = env::var(vars::OTEL_SERVICE_NAME) {
+    if let Some(name) = text(vars::OTEL_SERVICE_NAME) {
         builder = builder.service_name(name);
     }
-
-    if let Ok(level) = env::var(vars::RUST_LOG) {
+    if let Some(level) = parsed::<LogFilter>(vars::RUST_LOG)? {
         builder = builder.log_level(level);
     }
-
-    if let Ok(val) = env::var(vars::MCP_JSON_LOGS) {
-        builder = builder.json_logs(parse_bool(&val));
+    if let Some(json) = flag(vars::MCP_JSON_LOGS)? {
+        builder = builder.json_logs(json);
     }
-
-    builder
+    Ok(builder)
 }
 
-fn load_dml_config(mut builder: ConfigBuilder) -> ConfigBuilder {
-    if let Ok(val) = env::var(vars::HANA_ALLOW_DML) {
-        builder = builder.allow_dml(parse_bool(&val));
+fn load_dml_config(mut builder: ConfigBuilder) -> Result<ConfigBuilder> {
+    if let Some(allow) = flag(vars::HANA_ALLOW_DML)? {
+        builder = builder.allow_dml(allow);
     }
-
-    if let Ok(val) = env::var(vars::HANA_DML_CONFIRM) {
-        builder = builder.require_dml_confirmation(parse_bool(&val));
+    if let Some(confirm) = flag(vars::HANA_DML_CONFIRM)? {
+        builder = builder.require_dml_confirmation(confirm);
     }
-
-    if let Ok(limit_str) = env::var(vars::HANA_DML_MAX_ROWS)
-        && let Ok(limit) = limit_str.parse::<u32>()
-    {
-        builder = builder.max_affected_rows(NonZeroU32::new(limit));
+    if let Some(limit) = parsed::<NonZeroU32>(vars::HANA_DML_MAX_ROWS)? {
+        builder = builder.max_affected_rows(Some(limit));
     }
-
-    if let Ok(val) = env::var(vars::HANA_DML_REQUIRE_WHERE) {
-        builder = builder.require_where_clause(parse_bool(&val));
+    if let Some(require) = flag(vars::HANA_DML_REQUIRE_WHERE)? {
+        builder = builder.require_where_clause(require);
     }
-
-    if let Ok(val) = env::var(vars::HANA_DML_OPERATIONS) {
-        let ops = AllowedOperations::from_str(&val).unwrap_or_default();
-        builder = builder.allowed_operations(ops);
+    if let Some(operations) = parsed::<AllowedOperations>(vars::HANA_DML_OPERATIONS)? {
+        builder = builder.allowed_operations(operations);
     }
-
-    builder
+    Ok(builder)
 }
 
-fn load_procedure_config(mut builder: ConfigBuilder) -> ConfigBuilder {
-    if let Ok(val) = env::var(vars::HANA_ALLOW_PROCEDURES) {
-        builder = builder.allow_procedures(parse_bool(&val));
+fn load_procedure_config(mut builder: ConfigBuilder) -> Result<ConfigBuilder> {
+    if let Some(allow) = flag(vars::HANA_ALLOW_PROCEDURES)? {
+        builder = builder.allow_procedures(allow);
     }
-
-    if let Ok(val) = env::var(vars::HANA_PROCEDURE_CONFIRM) {
-        builder = builder.require_procedure_confirmation(parse_bool(&val));
+    if let Some(confirm) = flag(vars::HANA_PROCEDURE_CONFIRM)? {
+        builder = builder.require_procedure_confirmation(confirm);
     }
-
-    if let Ok(limit_str) = env::var(vars::HANA_PROCEDURE_MAX_RESULT_SETS)
-        && let Ok(limit) = limit_str.parse::<u32>()
-    {
-        builder = builder.max_result_sets(NonZeroU32::new(limit));
+    if let Some(limit) = parsed::<NonZeroU32>(vars::HANA_PROCEDURE_MAX_RESULT_SETS)? {
+        builder = builder.max_result_sets(Some(limit));
     }
-
-    if let Ok(limit_str) = env::var(vars::HANA_PROCEDURE_MAX_ROWS)
-        && let Ok(limit) = limit_str.parse::<u32>()
-    {
-        builder = builder.max_rows_per_result_set(NonZeroU32::new(limit));
+    if let Some(limit) = parsed::<NonZeroU32>(vars::HANA_PROCEDURE_MAX_ROWS)? {
+        builder = builder.max_rows_per_result_set(Some(limit));
     }
-
-    builder
+    Ok(builder)
 }
 
-#[cfg(feature = "cache")]
-fn load_cache_config(mut builder: ConfigBuilder) -> ConfigBuilder {
-    if let Ok(val) = env::var(vars::MCP_CACHE_ENABLED) {
-        builder = builder.cache_enabled(parse_bool(&val));
+fn load_cache_config(mut builder: ConfigBuilder) -> Result<ConfigBuilder> {
+    if let Some(enabled) = flag(vars::MCP_CACHE_ENABLED)? {
+        builder = builder.cache_enabled(enabled);
     }
-
-    if let Ok(val) = env::var(vars::MCP_CACHE_BACKEND) {
-        let backend = CacheBackend::from_str(&val).unwrap_or_default();
+    if let Some(backend) = parsed::<CacheBackend>(vars::MCP_CACHE_BACKEND)? {
         builder = builder.cache_backend(backend);
     }
-
-    if let Ok(secs_str) = env::var(vars::MCP_CACHE_DEFAULT_TTL_SECS)
-        && let Ok(secs) = secs_str.parse::<u64>()
-    {
-        if secs == 0 {
-            tracing::warn!(
-                "{}=0 disables TTL expiration, cache entries will never expire",
-                vars::MCP_CACHE_DEFAULT_TTL_SECS
-            );
-        }
-        builder = builder.cache_default_ttl(Duration::from_secs(secs));
+    if let Some(ttl) = seconds(vars::MCP_CACHE_DEFAULT_TTL_SECS)? {
+        builder = builder.cache_default_ttl(ttl);
     }
-
-    if let Ok(max_str) = env::var(vars::MCP_CACHE_MAX_ENTRIES)
-        && let Ok(max) = max_str.parse::<usize>()
-    {
-        if max == 0 {
-            tracing::warn!(
-                "{}=0 prevents any entries from being cached",
-                vars::MCP_CACHE_MAX_ENTRIES
-            );
-        }
+    if let Some(max) = parsed(vars::MCP_CACHE_MAX_ENTRIES)? {
         builder = builder.cache_max_entries(Some(max));
     }
-
-    if let Ok(max_str) = env::var(vars::MCP_CACHE_MAX_VALUE_SIZE)
-        && let Ok(max) = max_str.parse::<usize>()
-    {
-        if max == 0 {
-            tracing::warn!(
-                "{}=0 prevents any values from being cached",
-                vars::MCP_CACHE_MAX_VALUE_SIZE
-            );
-        }
+    if let Some(max) = parsed(vars::MCP_CACHE_MAX_VALUE_SIZE)? {
         builder = builder.cache_max_value_size(max);
     }
-
-    if let Ok(secs_str) = env::var(vars::MCP_CACHE_SCHEMA_TTL_SECS)
-        && let Ok(secs) = secs_str.parse::<u64>()
-    {
-        if secs == 0 {
-            tracing::warn!(
-                "{}=0 disables TTL for schema cache entries",
-                vars::MCP_CACHE_SCHEMA_TTL_SECS
-            );
-        }
-        builder = builder.cache_schema_ttl(Duration::from_secs(secs));
+    if let Some(ttl) = seconds(vars::MCP_CACHE_SCHEMA_TTL_SECS)? {
+        builder = builder.cache_schema_ttl(ttl);
     }
-
-    if let Ok(secs_str) = env::var(vars::MCP_CACHE_QUERY_TTL_SECS)
-        && let Ok(secs) = secs_str.parse::<u64>()
-    {
-        if secs == 0 {
-            tracing::warn!(
-                "{}=0 disables TTL for query result cache entries",
-                vars::MCP_CACHE_QUERY_TTL_SECS
-            );
-        }
-        builder = builder.cache_query_ttl(Duration::from_secs(secs));
+    if let Some(ttl) = seconds(vars::MCP_CACHE_QUERY_TTL_SECS)? {
+        builder = builder.cache_query_ttl(ttl);
     }
-
-    builder
+    Ok(builder)
 }
 
-fn parse_bool(s: &str) -> bool {
-    matches!(s.to_lowercase().as_str(), "true" | "1" | "yes" | "on")
+fn parse_bool(s: &str) -> Option<bool> {
+    match s.to_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
+#[expect(unsafe_code, reason = "tests mutate the environment under ENV_MUTEX")]
 mod tests {
     use std::sync::Mutex;
 
@@ -321,6 +257,7 @@ mod tests {
             match old_value {
                 // SAFETY: We hold a mutex lock to ensure no concurrent modifications
                 Some(v) => unsafe { env::set_var(key, v) },
+                // SAFETY: ENV_MUTEX is held
                 None => unsafe { env::remove_var(key) },
             }
         }
@@ -355,15 +292,13 @@ mod tests {
 
     #[test]
     fn test_parse_bool() {
-        assert!(parse_bool("true"));
-        assert!(parse_bool("TRUE"));
-        assert!(parse_bool("1"));
-        assert!(parse_bool("yes"));
-        assert!(parse_bool("on"));
-        assert!(!parse_bool("false"));
-        assert!(!parse_bool("0"));
-        assert!(!parse_bool("no"));
-        assert!(!parse_bool(""));
+        for yes in ["true", "TRUE", "1", "yes", "on"] {
+            assert_eq!(parse_bool(yes), Some(true));
+        }
+        for no in ["false", "0", "no", "OFF"] {
+            assert_eq!(parse_bool(no), Some(false));
+        }
+        assert_eq!(parse_bool("maybe"), None);
     }
 
     #[test]
@@ -417,36 +352,6 @@ mod tests {
                 let builder = load_from_env(ConfigBuilder::new()).unwrap();
                 let config = builder.build().unwrap();
                 assert_eq!(config.pool_size.get(), 8);
-            },
-        );
-    }
-
-    #[test]
-    fn test_load_invalid_pool_size_ignored() {
-        with_env_vars(
-            &[
-                ("HANA_URL", "hdbsql://user:pass@localhost:30015"),
-                ("HANA_POOL_SIZE", "not_a_number"),
-            ],
-            || {
-                let builder = load_from_env(ConfigBuilder::new()).unwrap();
-                let config = builder.build().unwrap();
-                assert_eq!(config.pool_size.get(), 4);
-            },
-        );
-    }
-
-    #[test]
-    fn test_load_zero_pool_size_ignored() {
-        with_env_vars(
-            &[
-                ("HANA_URL", "hdbsql://user:pass@localhost:30015"),
-                ("HANA_POOL_SIZE", "0"),
-            ],
-            || {
-                let builder = load_from_env(ConfigBuilder::new()).unwrap();
-                let config = builder.build().unwrap();
-                assert_eq!(config.pool_size.get(), 4);
             },
         );
     }
@@ -532,24 +437,6 @@ mod tests {
     }
 
     #[test]
-    fn test_load_invalid_http_host_ignored() {
-        with_env_vars(
-            &[
-                ("HANA_URL", "hdbsql://user:pass@localhost:30015"),
-                ("MCP_HTTP_HOST", "not_an_ip"),
-            ],
-            || {
-                let builder = load_from_env(ConfigBuilder::new()).unwrap();
-                let config = builder.build().unwrap();
-                assert_eq!(
-                    config.transport.http_host,
-                    "127.0.0.1".parse::<IpAddr>().unwrap()
-                );
-            },
-        );
-    }
-
-    #[test]
     fn test_load_telemetry_config() {
         with_env_vars(
             &[
@@ -567,7 +454,7 @@ mod tests {
                     Some("http://localhost:4317".to_string())
                 );
                 assert_eq!(config.telemetry.service_name, "test-service");
-                assert_eq!(config.telemetry.log_level, "debug");
+                assert_eq!(config.telemetry.log_level.as_str(), "debug");
                 assert!(config.telemetry.json_logs);
             },
         );
@@ -762,7 +649,6 @@ mod tests {
     }
 
     // Cache configuration tests (only with cache feature)
-    #[cfg(feature = "cache")]
     #[test]
     fn test_load_cache_enabled() {
         with_env_vars(
@@ -778,7 +664,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "cache")]
     #[test]
     fn test_load_cache_backend() {
         with_env_vars(
@@ -794,7 +679,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "cache")]
     #[test]
     fn test_load_cache_default_ttl() {
         with_env_vars(
@@ -810,7 +694,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "cache")]
     #[test]
     fn test_load_cache_max_entries() {
         with_env_vars(
@@ -826,7 +709,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "cache")]
     #[test]
     fn test_load_cache_max_value_size() {
         with_env_vars(
@@ -842,7 +724,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "cache")]
     #[test]
     fn test_load_cache_schema_ttl() {
         with_env_vars(
@@ -858,7 +739,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "cache")]
     #[test]
     fn test_load_cache_query_ttl() {
         with_env_vars(
@@ -872,5 +752,36 @@ mod tests {
                 assert_eq!(config.cache.ttl.query, Duration::from_secs(120));
             },
         );
+    }
+
+    #[test]
+    fn invalid_values_stop_loading_and_name_the_variable() {
+        for (name, value) in [
+            ("HANA_POOL_SIZE", "0"),
+            ("HANA_POOL_SIZE", "many"),
+            ("MCP_ROW_LIMIT", "abc"),
+            ("MCP_ROW_LIMIT", "0"),
+            ("MCP_TRANSPORT", "htp"),
+            ("MCP_HTTP_PORT", "x"),
+            ("MCP_HTTP_HOST", "not_an_ip"),
+            ("MCP_READ_ONLY", "ture"),
+            ("HANA_DML_OPERATIONS", "noinsert"),
+        ] {
+            with_env_vars(&[(name, value)], || {
+                let error = load_from_env(ConfigBuilder::new()).unwrap_err();
+                assert!(error.to_string().contains(name), "{error}");
+            });
+        }
+    }
+
+    #[test]
+    fn credentials_apply_to_a_url_from_a_lower_layer() {
+        with_env_vars(&[("HANA_USER", "envuser"), ("HANA_PASSWORD", "pw")], || {
+            let file_url = Url::parse("hdbsql://fileuser:old@host:30015").unwrap();
+            let builder = ConfigBuilder::new().connection_url(file_url);
+            let config = load_from_env(builder).unwrap().build().unwrap();
+            assert_eq!(config.connection_url.username(), "envuser");
+            assert_eq!(config.connection_url.password(), Some("pw"));
+        });
     }
 }

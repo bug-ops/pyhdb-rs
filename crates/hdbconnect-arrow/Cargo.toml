@@ -15,16 +15,13 @@ workspace = true
 
 [features]
 default = []
-async = []
 profiling = ["dep:dhat"]
 test-utils = ["dep:bigdecimal"]
 
 # Dependencies sorted ALPHABETICALLY
 [dependencies]
-arrow = { workspace = true, features = ["ffi", "ipc"] }
 arrow-array = { workspace = true }
 arrow-buffer = { workspace = true }
-arrow-data = { workspace = true }
 arrow-schema = { workspace = true }
 bigdecimal = { workspace = true, optional = true }
 dhat = { workspace = true, optional = true }
@@ -35,6 +32,7 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
+proptest = { workspace = true }
 
 [[bench]]
 name = "conversion"

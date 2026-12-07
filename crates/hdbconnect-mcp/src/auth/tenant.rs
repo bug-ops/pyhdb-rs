@@ -12,6 +12,7 @@ pub struct TenantResolver {
 }
 
 impl TenantResolver {
+    /// A resolver applying `config`.
     #[must_use]
     pub const fn new(config: TenantConfig) -> Self {
         Self { config }
@@ -93,6 +94,10 @@ mod tests {
 
     use super::*;
 
+    #[expect(
+        clippy::option_if_let_else,
+        reason = "two multi-line fixtures read better as branches"
+    )]
     fn create_claims(tenant_id: Option<&str>) -> JwtClaims {
         let json = if let Some(tid) = tenant_id {
             format!(

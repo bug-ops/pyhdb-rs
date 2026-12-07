@@ -1,18 +1,45 @@
-//! Decimal128 builder with precision and scale validation.
+//! Exact decimal builders.
 //!
-//! Handles HANA DECIMAL and SMALLDECIMAL types with proper precision/scale
-//! preservation using Arrow Decimal128 arrays.
+//! HANA `DECIMAL(p,s)` columns become Arrow `Decimal128(p,s)`. Floating-point
+//! DECIMAL and SMALLDECIMAL columns, which declare no scale, become
+//! `Decimal256(76,38)`. A value that the column type cannot hold exactly is an
+//! error, never a rounded or truncated number.
 
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use arrow_array::ArrayRef;
-use arrow_array::builder::Decimal128Builder;
-use num_bigint::BigInt;
+use arrow_array::builder::{Decimal128Builder, Decimal256Builder};
+use arrow_buffer::i256;
+use arrow_schema::DataType;
+use num_bigint::{BigInt, Sign};
+use num_traits::{ToPrimitive, Zero};
 
 use crate::Result;
 use crate::traits::builder::HanaCompatibleBuilder;
 use crate::traits::sealed::private::Sealed;
 use crate::types::hana::{DecimalPrecision, DecimalScale};
+
+/// Precision of the Arrow type used for floating-point decimals.
+pub(crate) const FLOATING_DECIMAL_PRECISION: u8 = 76;
+/// Scale of the Arrow type used for floating-point decimals.
+pub(crate) const FLOATING_DECIMAL_SCALE: i8 = 38;
+
+const POWERS_OF_TEN: [i256; 77] = {
+    let mut table = [i256::ONE; 77];
+    let mut rest: &mut [i256] = &mut table;
+    let mut exponent = 0;
+    while let [power, tail @ ..] = rest {
+        *power = match i256::from_i128(10).checked_pow(exponent) {
+            Some(value) => value,
+            None => panic!("10^76 fits in i256"),
+        };
+        exponent += 1;
+        rest = tail;
+    }
+    table
+};
+
+const FLOATING_DECIMAL_LIMIT: i256 = POWERS_OF_TEN[76];
 
 // Pre-computed powers of 10 as i128 for O(1) lookup in fast path.
 // Covers 10^0 through 10^38 (39 elements), sufficient for max DECIMAL precision.
@@ -58,39 +85,114 @@ const POWERS_OF_10_I128: [i128; 39] = [
     100_000_000_000_000_000_000_000_000_000_000_000_000, // 10^38
 ];
 
-// Pre-computed powers of 10 as BigInt for slow path fallback.
-// Initialized lazily on first access, thread-safe via LazyLock.
-static POWERS_OF_10_BIGINT: LazyLock<[BigInt; 39]> =
-    LazyLock::new(|| std::array::from_fn(|i| BigInt::from(POWERS_OF_10_I128[i])));
+/// Why a value has no exact representation in the target column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Inexact {
+    ScaleLoss,
+    Overflow,
+}
 
-/// Fast path: multiply mantissa by power of 10 using i128 arithmetic.
-/// Returns `None` if `scale_diff` is out of range or multiplication overflows.
+impl Inexact {
+    const fn into_error(self, precision: u8, scale: i8) -> crate::ArrowConversionError {
+        match self {
+            Self::ScaleLoss => crate::ArrowConversionError::decimal_scale_loss(precision, scale),
+            Self::Overflow => crate::ArrowConversionError::decimal_overflow(precision, scale),
+        }
+    }
+}
+
+/// Exact `mantissa * 10^scale_diff` in i128 arithmetic.
 #[inline]
-fn scale_up_i128(mantissa: i128, scale_diff: i64) -> Option<i128> {
-    let idx = usize::try_from(scale_diff).ok()?;
-    let multiplier = POWERS_OF_10_I128.get(idx)?;
-    mantissa.checked_mul(*multiplier)
+fn rescale_i128(mantissa: i128, scale_diff: i64) -> std::result::Result<i128, Inexact> {
+    if mantissa == 0 {
+        return Ok(0);
+    }
+    let power = usize::try_from(scale_diff.unsigned_abs())
+        .ok()
+        .and_then(|exp| POWERS_OF_10_I128.get(exp).copied());
+    if scale_diff >= 0 {
+        power
+            .and_then(|p| mantissa.checked_mul(p))
+            .ok_or(Inexact::Overflow)
+    } else {
+        match power {
+            Some(p) if mantissa % p == 0 => Ok(mantissa / p),
+            _ => Err(Inexact::ScaleLoss),
+        }
+    }
 }
 
-/// Fast path: divide mantissa by power of 10 using i128 arithmetic.
-/// Returns `None` if `scale_diff` is out of range.
-#[inline]
-fn scale_down_i128(mantissa: i128, scale_diff: i64) -> Option<i128> {
-    let idx = usize::try_from(scale_diff).ok()?;
-    let divisor = POWERS_OF_10_I128.get(idx)?;
-    Some(mantissa / divisor)
+/// Exact `mantissa * 10^scale_diff` for mantissas of any size.
+fn rescale_bigint(mantissa: &BigInt, scale_diff: i64) -> std::result::Result<BigInt, Inexact> {
+    if mantissa.is_zero() {
+        return Ok(BigInt::ZERO);
+    }
+    let exp = u32::try_from(scale_diff.unsigned_abs()).ok();
+    if scale_diff >= 0 {
+        // No target holds more digits, so larger powers are never allocated.
+        let exp = exp
+            .filter(|&e| e <= u32::from(FLOATING_DECIMAL_PRECISION))
+            .ok_or(Inexact::Overflow)?;
+        Ok(mantissa * BigInt::from(10_u8).pow(exp))
+    } else {
+        // 10^e exceeds the mantissa once e reaches its bit length.
+        let exp = exp
+            .filter(|&e| u64::from(e) <= mantissa.bits())
+            .ok_or(Inexact::ScaleLoss)?;
+        let divisor = BigInt::from(10_u8).pow(exp);
+        if (mantissa % &divisor).is_zero() {
+            Ok(mantissa / divisor)
+        } else {
+            Err(Inexact::ScaleLoss)
+        }
+    }
 }
 
-/// Slow path: scale up using `BigInt` arithmetic with pre-computed powers.
-fn scale_up_bigint(mantissa: &BigInt, scale_diff: i64) -> BigInt {
-    let exp = usize::try_from(scale_diff).unwrap_or(0).min(38);
-    mantissa * &POWERS_OF_10_BIGINT[exp]
+fn bigint_to_i256(value: &BigInt) -> Option<i256> {
+    let bytes = value.to_signed_bytes_le();
+    let fill = if value.sign() == Sign::Minus { 0xff } else { 0 };
+    let mut buffer = [fill; 32];
+    buffer.get_mut(..bytes.len())?.copy_from_slice(&bytes);
+    Some(i256::from_le_bytes(buffer))
 }
 
-/// Slow path: scale down using `BigInt` arithmetic with pre-computed powers.
-fn scale_down_bigint(mantissa: &BigInt, scale_diff: i64) -> BigInt {
-    let exp = usize::try_from(scale_diff).unwrap_or(0).min(38);
-    mantissa / &POWERS_OF_10_BIGINT[exp]
+fn rescale_to_i128(mantissa: &BigInt, scale_diff: i64) -> std::result::Result<i128, Inexact> {
+    match mantissa.to_i128() {
+        Some(m) => rescale_i128(m, scale_diff),
+        None => rescale_bigint(mantissa, scale_diff)?
+            .to_i128()
+            .ok_or(Inexact::Overflow),
+    }
+}
+
+fn rescale_to_i256(mantissa: &BigInt, scale_diff: i64) -> std::result::Result<i256, Inexact> {
+    match mantissa.to_i128() {
+        Some(0) => Ok(i256::ZERO),
+        Some(m) if scale_diff >= 0 => usize::try_from(scale_diff)
+            .ok()
+            .and_then(|exp| POWERS_OF_TEN.get(exp))
+            .and_then(|power| i256::from_i128(m).checked_mul(*power))
+            .ok_or(Inexact::Overflow),
+        Some(m) => rescale_i128(m, scale_diff).map(i256::from_i128),
+        None => bigint_to_i256(&rescale_bigint(mantissa, scale_diff)?).ok_or(Inexact::Overflow),
+    }
+}
+
+/// Unscaled mantissa and the power of ten that brings it to `target_scale`.
+fn decimal_parts<'a>(
+    value: &'a hdbconnect_async::HdbValue,
+    target_scale: i8,
+) -> Result<(std::borrow::Cow<'a, BigInt>, i64)> {
+    match value {
+        hdbconnect_async::HdbValue::DECIMAL(decimal) => {
+            let (mantissa, exponent) = decimal.as_bigint_and_scale();
+            Ok((mantissa, i64::from(target_scale).saturating_sub(exponent)))
+        }
+        other => Err(crate::ArrowConversionError::value_conversion(
+            "decimal",
+            format!("expected DECIMAL, got {:?}", std::mem::discriminant(other)),
+        )),
+    }
 }
 
 /// Validated decimal configuration.
@@ -141,24 +243,27 @@ pub struct Decimal128BuilderWrapper {
 }
 
 impl Decimal128BuilderWrapper {
-    /// Create a new decimal builder with validated configuration.
+    /// Create a decimal builder for a validated precision and scale.
     ///
     /// # Arguments
     ///
     /// * `capacity` - Number of decimal values to pre-allocate
-    /// * `precision` - Decimal precision (1-38)
-    /// * `scale` - Decimal scale (0 ≤ scale ≤ precision)
+    /// * `config` - Validated precision and scale of the column
     ///
-    /// # Panics
+    /// # Examples
     ///
-    /// Panics if precision or scale are invalid (should be validated before calling).
+    /// ```
+    /// use hdbconnect_arrow::builders::{Decimal128BuilderWrapper, DecimalConfig};
+    ///
+    /// # fn main() -> hdbconnect_arrow::Result<()> {
+    /// let builder = Decimal128BuilderWrapper::new(100, DecimalConfig::new(18, 2)?);
+    /// # Ok(())
+    /// # }
+    /// ```
     #[must_use]
-    pub fn new(capacity: usize, precision: u8, scale: i8) -> Self {
-        let config = DecimalConfig::new(precision, scale)
-            .expect("decimal config should be validated before builder creation");
-
+    pub fn new(capacity: usize, config: DecimalConfig) -> Self {
         let builder = Decimal128Builder::with_capacity(capacity)
-            .with_data_type(arrow_schema::DataType::Decimal128(precision, scale));
+            .with_data_type(DataType::Decimal128(config.precision(), config.scale()));
 
         Self {
             builder,
@@ -167,81 +272,24 @@ impl Decimal128BuilderWrapper {
         }
     }
 
-    /// Create from validated config.
-    #[must_use]
-    pub fn from_config(capacity: usize, config: DecimalConfig) -> Self {
-        let builder = Decimal128Builder::with_capacity(capacity).with_data_type(
-            arrow_schema::DataType::Decimal128(config.precision(), config.scale()),
-        );
-
-        Self {
-            builder,
-            config,
-            len: 0,
-        }
-    }
-
-    /// Slow path: `BigInt` arithmetic with pre-computed powers lookup.
-    /// Used when mantissa exceeds i128 range or fast path overflows.
-    fn convert_decimal_slow(&self, mantissa: &BigInt, scale_diff: i64) -> Result<i128> {
-        use num_traits::ToPrimitive;
-
-        let scaled_value = if scale_diff >= 0 {
-            scale_up_bigint(mantissa, scale_diff)
-        } else {
-            scale_down_bigint(mantissa, -scale_diff)
-        };
-
-        scaled_value.to_i128().ok_or_else(|| {
-            crate::ArrowConversionError::decimal_overflow(
-                self.config.precision(),
-                self.config.scale(),
-            )
-        })
-    }
-
-    /// Convert a HANA decimal value to i128 with proper scaling.
-    ///
-    /// Uses fast path (i128 arithmetic) when possible, falling back to
-    /// `BigInt` arithmetic for edge cases (mantissa exceeds i128 or overflow).
+    /// Convert a HANA decimal to the column's unscaled i128.
     ///
     /// # Errors
     ///
-    /// Returns error if value cannot be represented in Decimal128.
+    /// Returns an error if the value is not exactly representable with the
+    /// column's precision and scale.
     fn convert_decimal(&self, value: &hdbconnect_async::HdbValue) -> Result<i128> {
-        use hdbconnect_async::HdbValue;
-        use num_traits::ToPrimitive;
+        let (precision, scale) = (self.config.precision(), self.config.scale());
+        let (mantissa, scale_diff) = decimal_parts(value, scale)?;
+        let limit = POWERS_OF_10_I128[usize::from(precision)].unsigned_abs();
 
-        match value {
-            HdbValue::DECIMAL(decimal) => {
-                // Zero-copy mantissa extraction via Cow::Borrowed.
-                // as_bigint_and_scale() returns (Cow<'_, BigInt>, i64) which borrows
-                // the mantissa instead of cloning it. Cow<BigInt> automatically derefs
-                // to &BigInt when needed, providing transparent zero-cost abstraction.
-                let (mantissa, exponent) = decimal.as_bigint_and_scale();
-                let target_scale = i64::from(self.config.scale());
-                let scale_diff = target_scale - exponent;
-
-                // Fast path: try i128 arithmetic first (covers >99% of cases)
-                if let Some(m) = mantissa.to_i128() {
-                    if scale_diff >= 0 {
-                        if let Some(result) = scale_up_i128(m, scale_diff) {
-                            return Ok(result);
-                        }
-                    } else if let Some(result) = scale_down_i128(m, -scale_diff) {
-                        return Ok(result);
-                    }
-                }
-
-                // Slow path: BigInt arithmetic with cached powers
-                // Cow<BigInt> derefs to &BigInt automatically
-                self.convert_decimal_slow(&mantissa, scale_diff)
-            }
-            other => Err(crate::ArrowConversionError::value_conversion(
-                "decimal",
-                format!("expected DECIMAL, got {:?}", std::mem::discriminant(other)),
-            )),
-        }
+        rescale_to_i128(&mantissa, scale_diff)
+            .and_then(|v| {
+                (v.unsigned_abs() < limit)
+                    .then_some(v)
+                    .ok_or(Inexact::Overflow)
+            })
+            .map_err(|e| e.into_error(precision, scale))
     }
 }
 
@@ -274,11 +322,80 @@ impl HanaCompatibleBuilder for Decimal128BuilderWrapper {
     }
 }
 
+/// Builder for floating-point decimals as Arrow `Decimal256(76,38)`.
+///
+/// The type holds every value with up to 38 integer and 38 fractional digits
+/// exactly; anything beyond is an error.
+#[derive(Debug)]
+pub struct Decimal256BuilderWrapper {
+    builder: Decimal256Builder,
+    len: usize,
+}
+
+impl Decimal256BuilderWrapper {
+    /// Create a builder pre-allocated for `capacity` values.
+    #[must_use]
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            builder: Decimal256Builder::with_capacity(capacity).with_data_type(
+                DataType::Decimal256(FLOATING_DECIMAL_PRECISION, FLOATING_DECIMAL_SCALE),
+            ),
+            len: 0,
+        }
+    }
+
+    fn convert_decimal(value: &hdbconnect_async::HdbValue) -> Result<i256> {
+        let (mantissa, scale_diff) = decimal_parts(value, FLOATING_DECIMAL_SCALE)?;
+
+        rescale_to_i256(&mantissa, scale_diff)
+            .and_then(|v| {
+                v.checked_abs()
+                    .filter(|abs| *abs < FLOATING_DECIMAL_LIMIT)
+                    .map(|_| v)
+                    .ok_or(Inexact::Overflow)
+            })
+            .map_err(|e| e.into_error(FLOATING_DECIMAL_PRECISION, FLOATING_DECIMAL_SCALE))
+    }
+}
+
+impl Sealed for Decimal256BuilderWrapper {}
+
+impl HanaCompatibleBuilder for Decimal256BuilderWrapper {
+    fn append_hana_value(&mut self, value: &hdbconnect_async::HdbValue) -> Result<()> {
+        let converted = Self::convert_decimal(value)?;
+        self.builder.append_value(converted);
+        self.len += 1;
+        Ok(())
+    }
+
+    fn append_null(&mut self) {
+        self.builder.append_null();
+        self.len += 1;
+    }
+
+    fn finish(&mut self) -> ArrayRef {
+        self.len = 0;
+        Arc::new(self.builder.finish())
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn capacity(&self) -> Option<usize> {
+        Some(self.builder.capacity())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use arrow_array::Array;
 
     use super::*;
+
+    fn decimal_builder(capacity: usize, precision: u8, scale: i8) -> Decimal128BuilderWrapper {
+        Decimal128BuilderWrapper::new(capacity, DecimalConfig::new(precision, scale).unwrap())
+    }
 
     // ═══════════════════════════════════════════════════════════════════════════
     // DecimalConfig Tests
@@ -353,30 +470,21 @@ mod tests {
 
     #[test]
     fn test_decimal_builder_creation() {
-        let builder = Decimal128BuilderWrapper::new(100, 18, 2);
+        let builder = decimal_builder(100, 18, 2);
         assert_eq!(builder.len(), 0);
         assert_eq!(builder.config.precision(), 18);
         assert_eq!(builder.config.scale(), 2);
     }
 
     #[test]
-    fn test_decimal_builder_from_config() {
-        let config = DecimalConfig::new(10, 4).unwrap();
-        let builder = Decimal128BuilderWrapper::from_config(50, config);
-        assert_eq!(builder.len(), 0);
-        assert_eq!(builder.config.precision(), 10);
-        assert_eq!(builder.config.scale(), 4);
-    }
-
-    #[test]
     fn test_decimal_builder_capacity() {
-        let builder = Decimal128BuilderWrapper::new(100, 18, 2);
+        let builder = decimal_builder(100, 18, 2);
         assert!(builder.capacity().is_some());
     }
 
     #[test]
     fn test_decimal_builder_is_empty() {
-        let builder = Decimal128BuilderWrapper::new(10, 18, 2);
+        let builder = decimal_builder(10, 18, 2);
         assert!(builder.is_empty());
     }
 
@@ -386,7 +494,7 @@ mod tests {
 
     #[test]
     fn test_decimal_builder_append_null() {
-        let mut builder = Decimal128BuilderWrapper::new(10, 18, 2);
+        let mut builder = decimal_builder(10, 18, 2);
         builder.append_null();
         assert_eq!(builder.len(), 1);
 
@@ -396,7 +504,7 @@ mod tests {
 
     #[test]
     fn test_decimal_builder_multiple_nulls() {
-        let mut builder = Decimal128BuilderWrapper::new(10, 18, 2);
+        let mut builder = decimal_builder(10, 18, 2);
         builder.append_null();
         builder.append_null();
         builder.append_null();
@@ -415,7 +523,7 @@ mod tests {
 
     #[test]
     fn test_decimal_builder_finish_resets_len() {
-        let mut builder = Decimal128BuilderWrapper::new(10, 18, 2);
+        let mut builder = decimal_builder(10, 18, 2);
         builder.append_null();
         builder.append_null();
         assert_eq!(builder.len(), 2);
@@ -426,14 +534,14 @@ mod tests {
 
     #[test]
     fn test_decimal_builder_finish_empty() {
-        let mut builder = Decimal128BuilderWrapper::new(10, 18, 2);
+        let mut builder = decimal_builder(10, 18, 2);
         let array = builder.finish();
         assert_eq!(array.len(), 0);
     }
 
     #[test]
     fn test_decimal_builder_reuse_after_finish() {
-        let mut builder = Decimal128BuilderWrapper::new(10, 18, 2);
+        let mut builder = decimal_builder(10, 18, 2);
         builder.append_null();
         let array1 = builder.finish();
         assert_eq!(array1.len(), 1);
@@ -450,28 +558,28 @@ mod tests {
 
     #[test]
     fn test_decimal_builder_high_precision() {
-        let builder = Decimal128BuilderWrapper::new(10, 38, 10);
+        let builder = decimal_builder(10, 38, 10);
         assert_eq!(builder.config.precision(), 38);
         assert_eq!(builder.config.scale(), 10);
     }
 
     #[test]
     fn test_decimal_builder_low_precision() {
-        let builder = Decimal128BuilderWrapper::new(10, 1, 0);
+        let builder = decimal_builder(10, 1, 0);
         assert_eq!(builder.config.precision(), 1);
         assert_eq!(builder.config.scale(), 0);
     }
 
     #[test]
     fn test_decimal_builder_zero_scale() {
-        let builder = Decimal128BuilderWrapper::new(10, 10, 0);
+        let builder = decimal_builder(10, 10, 0);
         assert_eq!(builder.config.precision(), 10);
         assert_eq!(builder.config.scale(), 0);
     }
 
     #[test]
     fn test_decimal_builder_scale_equals_precision() {
-        let builder = Decimal128BuilderWrapper::new(10, 5, 5);
+        let builder = decimal_builder(10, 5, 5);
         assert_eq!(builder.config.precision(), 5);
         assert_eq!(builder.config.scale(), 5);
     }
@@ -482,7 +590,7 @@ mod tests {
 
     #[test]
     fn test_decimal_builder_len_increments() {
-        let mut builder = Decimal128BuilderWrapper::new(10, 18, 2);
+        let mut builder = decimal_builder(10, 18, 2);
         assert_eq!(builder.len(), 0);
         builder.append_null();
         assert_eq!(builder.len(), 1);
@@ -492,7 +600,7 @@ mod tests {
 
     #[test]
     fn test_decimal_builder_reset() {
-        let mut builder = Decimal128BuilderWrapper::new(10, 18, 2);
+        let mut builder = decimal_builder(10, 18, 2);
         builder.append_null();
         builder.append_null();
         assert_eq!(builder.len(), 2);
@@ -509,16 +617,8 @@ mod tests {
     #[test]
     fn test_powers_of_10_i128_correctness() {
         for (i, &power) in POWERS_OF_10_I128.iter().enumerate() {
-            let expected = 10_i128.pow(i as u32);
+            let expected = 10_i128.pow(u32::try_from(i).unwrap());
             assert_eq!(power, expected, "POWERS_OF_10_I128[{i}] mismatch");
-        }
-    }
-
-    #[test]
-    fn test_powers_of_10_bigint_correctness() {
-        for (i, power) in POWERS_OF_10_BIGINT.iter().enumerate() {
-            let expected = BigInt::from(10_i128).pow(i as u32);
-            assert_eq!(power, &expected, "POWERS_OF_10_BIGINT[{i}] mismatch");
         }
     }
 
@@ -532,100 +632,67 @@ mod tests {
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
-    // Fast Path Method Tests
+    // Exact Rescaling Tests
     // ═══════════════════════════════════════════════════════════════════════════
 
     #[test]
-    fn test_scale_up_i128_simple() {
-        assert_eq!(scale_up_i128(100, 2), Some(10000));
+    fn test_rescale_i128_exact() {
+        assert_eq!(rescale_i128(100, 2), Ok(10_000));
+        assert_eq!(rescale_i128(12_300, -2), Ok(123));
+        assert_eq!(rescale_i128(1, 38), Ok(POWERS_OF_10_I128[38]));
+        assert_eq!(rescale_i128(0, 1000), Ok(0));
+        assert_eq!(rescale_i128(0, -1000), Ok(0));
     }
 
     #[test]
-    fn test_scale_up_i128_zero_scale_diff() {
-        assert_eq!(scale_up_i128(12345, 0), Some(12345));
+    fn test_rescale_i128_inexact() {
+        assert_eq!(rescale_i128(12_399, -2), Err(Inexact::ScaleLoss));
+        assert_eq!(rescale_i128(1, -39), Err(Inexact::ScaleLoss));
+        assert_eq!(rescale_i128(i128::MAX, 1), Err(Inexact::Overflow));
+        assert_eq!(rescale_i128(1, 39), Err(Inexact::Overflow));
     }
 
     #[test]
-    fn test_scale_up_i128_max_scale_diff() {
-        assert_eq!(scale_up_i128(1, 38), Some(POWERS_OF_10_I128[38]));
-    }
-
-    #[test]
-    fn test_scale_up_i128_overflow() {
-        // i128::MAX * 10 would overflow
-        assert_eq!(scale_up_i128(i128::MAX, 1), None);
-    }
-
-    #[test]
-    fn test_scale_up_i128_negative_scale_diff() {
-        assert_eq!(scale_up_i128(100, -1), None);
-    }
-
-    #[test]
-    fn test_scale_up_i128_out_of_range_scale_diff() {
-        assert_eq!(scale_up_i128(1, 39), None);
-    }
-
-    #[test]
-    fn test_scale_down_i128_simple() {
-        assert_eq!(scale_down_i128(12345, 2), Some(123));
-    }
-
-    #[test]
-    fn test_scale_down_i128_zero_scale_diff() {
-        assert_eq!(scale_down_i128(12345, 0), Some(12345));
-    }
-
-    #[test]
-    fn test_scale_down_i128_truncation() {
-        assert_eq!(scale_down_i128(12399, 2), Some(123));
-    }
-
-    #[test]
-    fn test_scale_down_i128_negative_scale_diff() {
-        assert_eq!(scale_down_i128(100, -1), None);
-    }
-
-    #[test]
-    fn test_scale_down_i128_out_of_range() {
-        assert_eq!(scale_down_i128(1, 39), None);
-    }
-
-    // ═══════════════════════════════════════════════════════════════════════════
-    // Slow Path Method Tests
-    // ═══════════════════════════════════════════════════════════════════════════
-
-    #[test]
-    fn test_convert_decimal_slow_scale_up() {
-        let builder = Decimal128BuilderWrapper::new(10, 18, 2);
-        let mantissa = BigInt::from(100_i128);
-        assert_eq!(builder.convert_decimal_slow(&mantissa, 2).unwrap(), 10000);
-    }
-
-    #[test]
-    fn test_convert_decimal_slow_scale_down() {
-        let builder = Decimal128BuilderWrapper::new(10, 18, 0);
-        let mantissa = BigInt::from(12345_i128);
-        assert_eq!(builder.convert_decimal_slow(&mantissa, -2).unwrap(), 123);
-    }
-
-    #[test]
-    fn test_convert_decimal_slow_large_mantissa() {
-        let builder = Decimal128BuilderWrapper::new(10, 38, 0);
-        // Value that fits in i128 but tests slow path
-        let mantissa = BigInt::from(i128::MAX);
+    fn test_rescale_bigint_beyond_i128() {
+        let mantissa = BigInt::from(10_u8).pow(39);
+        assert_eq!(rescale_to_i128(&mantissa, -2), Ok(POWERS_OF_10_I128[37]));
         assert_eq!(
-            builder.convert_decimal_slow(&mantissa, 0).unwrap(),
-            i128::MAX
+            rescale_to_i128(&(&mantissa + 1), -2),
+            Err(Inexact::ScaleLoss)
         );
+        assert_eq!(rescale_to_i128(&mantissa, 0), Err(Inexact::Overflow));
+        assert_eq!(rescale_to_i256(&mantissa, 50), Err(Inexact::Overflow));
+        assert_eq!(
+            rescale_to_i128(&mantissa, i64::MIN),
+            Err(Inexact::ScaleLoss)
+        );
+        assert_eq!(rescale_to_i128(&mantissa, i64::MAX), Err(Inexact::Overflow));
     }
 
     #[test]
-    fn test_convert_decimal_slow_overflow() {
-        let builder = Decimal128BuilderWrapper::new(10, 38, 0);
-        // Value exceeding i128::MAX
-        let mantissa = BigInt::from(i128::MAX) * 10;
-        assert!(builder.convert_decimal_slow(&mantissa, 0).is_err());
+    fn test_bigint_to_i256_negative() {
+        let value = BigInt::from(-123_456_i64);
+        assert_eq!(bigint_to_i256(&value), Some(i256::from_i128(-123_456)));
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn proptest_i128_and_bigint_paths_agree(
+            mantissa in proptest::num::i128::ANY,
+            scale_diff in -80_i64..80,
+        ) {
+            let big = BigInt::from(mantissa);
+            let slow = rescale_bigint(&big, scale_diff);
+
+            proptest::prop_assert_eq!(
+                rescale_i128(mantissa, scale_diff),
+                slow.clone().and_then(|v| v.to_i128().ok_or(Inexact::Overflow))
+            );
+            proptest::prop_assert_eq!(
+                rescale_to_i256(&big, scale_diff),
+                slow.and_then(|v| bigint_to_i256(&v).ok_or(Inexact::Overflow))
+            );
+        }
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
@@ -641,12 +708,69 @@ mod tests {
 
         /// Helper to extract i128 value from builder after appending decimal
         fn convert_and_get_value(precision: u8, scale: i8, decimal_str: &str) -> i128 {
-            let mut builder = Decimal128BuilderWrapper::new(10, precision, scale);
+            let mut builder = decimal_builder(10, precision, scale);
             let row = MockRowBuilder::new().decimal_str(decimal_str).build();
             builder.append_hana_value(&row[0]).unwrap();
             let array = builder.finish();
             let decimal_array = array.as_any().downcast_ref::<Decimal128Array>().unwrap();
             decimal_array.value(0)
+        }
+
+        fn convert_error(precision: u8, scale: i8, text: &str) -> crate::ArrowConversionError {
+            let mut builder = decimal_builder(1, precision, scale);
+            let row = MockRowBuilder::new().decimal_str(text).build();
+            let error = builder.append_hana_value(&row[0]).unwrap_err();
+            assert_eq!(builder.len(), 0);
+            error
+        }
+
+        fn floating(text: &str) -> Result<String> {
+            let mut builder = Decimal256BuilderWrapper::new(1);
+            let row = MockRowBuilder::new().decimal_str(text).build();
+            builder.append_hana_value(&row[0])?;
+            let array = builder.finish();
+            let array = array
+                .as_any()
+                .downcast_ref::<arrow_array::Decimal256Array>()
+                .unwrap();
+            assert_eq!(array.data_type(), &DataType::Decimal256(76, 38));
+            Ok(array.value_as_string(0))
+        }
+
+        #[test]
+        fn nulls_and_values_are_counted() {
+            let mut builder = Decimal256BuilderWrapper::new(4);
+            let row = MockRowBuilder::new().decimal_str("1").build();
+            assert!(builder.capacity().is_some_and(|capacity| capacity >= 4));
+            builder.append_null();
+            builder.append_null();
+            builder.append_hana_value(&row[0]).unwrap();
+            builder.append_hana_value(&row[0]).unwrap();
+            builder.append_null();
+            assert_eq!(builder.len(), 5);
+            let array = builder.finish();
+            assert_eq!((array.len(), array.null_count()), (5, 3));
+            assert_eq!(builder.len(), 0);
+        }
+
+        #[test]
+        fn test_floating_decimal_exact() {
+            let padded = |text: &str, zeros: usize| format!("{text}{}", "0".repeat(zeros));
+            assert_eq!(floating("123.45").unwrap(), padded("123.45", 36));
+            assert_eq!(floating("0.5").unwrap(), padded("0.5", 37));
+            assert_eq!(floating("-0.5").unwrap(), padded("-0.5", 37));
+            assert_eq!(floating("1e-38").unwrap(), padded("0.", 37) + "1");
+            assert_eq!(
+                floating("1e37").unwrap(),
+                padded("1", 37) + &padded(".", 38)
+            );
+        }
+
+        #[test]
+        fn test_floating_decimal_out_of_range() {
+            assert!(floating("1e-40").unwrap_err().is_decimal_scale_loss());
+            assert!(floating("1e40").unwrap_err().is_decimal_overflow());
+            assert!(floating("-1e38").unwrap_err().is_decimal_overflow());
         }
 
         // ───────────────────────────────────────────────────────────────────────
@@ -671,7 +795,7 @@ mod tests {
         fn test_convert_decimal_large_value() {
             // 9999999.99 with scale=2 should store as 999999999
             let value = convert_and_get_value(18, 2, "9999999.99");
-            assert_eq!(value, 999999999);
+            assert_eq!(value, 999_999_999);
         }
 
         // ───────────────────────────────────────────────────────────────────────
@@ -705,23 +829,17 @@ mod tests {
 
         #[test]
         fn test_convert_decimal_scale_down_truncate() {
-            // 123.456 (scale=3) to scale=2 should become 12345 (123.45, truncated)
-            let value = convert_and_get_value(10, 2, "123.456");
-            assert_eq!(value, 12345);
+            assert!(convert_error(10, 2, "123.456").is_decimal_scale_loss());
         }
 
         #[test]
         fn test_convert_decimal_scale_down_to_integer() {
-            // 123.99 (scale=2) to scale=0 should become 123 (truncated)
-            let value = convert_and_get_value(10, 0, "123.99");
-            assert_eq!(value, 123);
+            assert!(convert_error(10, 0, "123.45").is_decimal_scale_loss());
         }
 
         #[test]
         fn test_convert_decimal_scale_down_multiple_places() {
-            // 1.23456789 (scale=8) to scale=2 should become 123 (1.23)
-            let value = convert_and_get_value(18, 2, "1.23456789");
-            assert_eq!(value, 123);
+            assert!(convert_error(18, 2, "1.23456789").is_decimal_scale_loss());
         }
 
         // ───────────────────────────────────────────────────────────────────────
@@ -762,16 +880,14 @@ mod tests {
 
         #[test]
         fn test_convert_decimal_negative_scale_down() {
-            // -123.456 (scale=3) to scale=2 should become -12345 (truncated toward zero)
-            let value = convert_and_get_value(10, 2, "-123.456");
-            assert_eq!(value, -12345);
+            assert!(convert_error(10, 2, "-123.456").is_decimal_scale_loss());
         }
 
         #[test]
         fn test_convert_decimal_negative_large() {
             // -9999999.99 with scale=2
             let value = convert_and_get_value(18, 2, "-9999999.99");
-            assert_eq!(value, -999999999);
+            assert_eq!(value, -999_999_999);
         }
 
         // ───────────────────────────────────────────────────────────────────────
@@ -827,18 +943,18 @@ mod tests {
 
         #[test]
         fn test_convert_decimal_i128_max_boundary() {
-            // Test value close to i128::MAX
-            // i128::MAX = 170141183460469231731687303715884105727
-            let value = convert_and_get_value(38, 0, "170141183460469231731687303715884105727");
-            assert_eq!(value, i128::MAX);
+            assert!(
+                convert_error(38, 0, "170141183460469231731687303715884105727")
+                    .is_decimal_overflow()
+            );
         }
 
         #[test]
         fn test_convert_decimal_i128_min_boundary() {
-            // Test value close to i128::MIN
-            // i128::MIN = -170141183460469231731687303715884105728
-            let value = convert_and_get_value(38, 0, "-170141183460469231731687303715884105728");
-            assert_eq!(value, i128::MIN);
+            assert!(
+                convert_error(38, 0, "-170141183460469231731687303715884105728")
+                    .is_decimal_overflow()
+            );
         }
 
         // ───────────────────────────────────────────────────────────────────────
@@ -849,7 +965,7 @@ mod tests {
         fn test_convert_decimal_overflow_scale_up() {
             // Scale up operation that causes overflow:
             // i128::MAX with additional scaling would overflow
-            let mut builder = Decimal128BuilderWrapper::new(10, 38, 10);
+            let mut builder = decimal_builder(10, 38, 10);
             // Create a value that when scaled up by 10^10, exceeds i128::MAX
             let row = MockRowBuilder::new()
                 .decimal_str("17014118346046923173168730371588410573")
@@ -861,7 +977,7 @@ mod tests {
         #[test]
         fn test_convert_decimal_overflow_large_value() {
             // Value already exceeding i128 range after scaling
-            let mut builder = Decimal128BuilderWrapper::new(10, 38, 0);
+            let mut builder = decimal_builder(10, 38, 0);
             // This is larger than i128::MAX
             let row = MockRowBuilder::new()
                 .decimal_str("999999999999999999999999999999999999999")
@@ -876,7 +992,7 @@ mod tests {
 
         #[test]
         fn test_convert_decimal_wrong_type_int() {
-            let mut builder = Decimal128BuilderWrapper::new(10, 18, 2);
+            let mut builder = decimal_builder(10, 18, 2);
             let row = MockRowBuilder::new().int(42).build();
             let result = builder.append_hana_value(&row[0]);
             assert!(result.is_err());
@@ -884,7 +1000,7 @@ mod tests {
 
         #[test]
         fn test_convert_decimal_wrong_type_string() {
-            let mut builder = Decimal128BuilderWrapper::new(10, 18, 2);
+            let mut builder = decimal_builder(10, 18, 2);
             let row = MockRowBuilder::new().string("123.45").build();
             let result = builder.append_hana_value(&row[0]);
             assert!(result.is_err());
@@ -892,7 +1008,7 @@ mod tests {
 
         #[test]
         fn test_convert_decimal_wrong_type_null() {
-            let mut builder = Decimal128BuilderWrapper::new(10, 18, 2);
+            let mut builder = decimal_builder(10, 18, 2);
             let row = MockRowBuilder::new().null().build();
             let result = builder.append_hana_value(&row[0]);
             // NULL should be handled via append_null, not convert_decimal
@@ -902,7 +1018,7 @@ mod tests {
 
         #[test]
         fn test_convert_decimal_wrong_type_double() {
-            let mut builder = Decimal128BuilderWrapper::new(10, 18, 2);
+            let mut builder = decimal_builder(10, 18, 2);
             let row = MockRowBuilder::new().double(123.45).build();
             let result = builder.append_hana_value(&row[0]);
             assert!(result.is_err());
@@ -952,24 +1068,9 @@ mod tests {
         // ───────────────────────────────────────────────────────────────────────
 
         #[test]
-        fn test_fast_path_boundary_i128_max() {
-            // i128::MAX with scale=0 should use fast path (no scaling needed)
-            let value = convert_and_get_value(38, 0, "170141183460469231731687303715884105727");
-            assert_eq!(value, i128::MAX);
-        }
-
-        #[test]
-        fn test_fast_path_boundary_i128_min() {
-            // i128::MIN with scale=0 should use fast path
-            let value = convert_and_get_value(38, 0, "-170141183460469231731687303715884105728");
-            assert_eq!(value, i128::MIN);
-        }
-
-        #[test]
         fn test_fast_path_boundary_scale_38() {
-            // Maximum scale difference (38)
-            let value = convert_and_get_value(38, 38, "1");
-            assert_eq!(value, POWERS_OF_10_I128[38]);
+            let value = convert_and_get_value(38, 38, "0.5");
+            assert_eq!(value, 5 * POWERS_OF_10_I128[37]);
         }
 
         // ───────────────────────────────────────────────────────────────────────
@@ -977,18 +1078,18 @@ mod tests {
         // ───────────────────────────────────────────────────────────────────────
 
         #[test]
-        fn test_slow_path_fallback_overflow_triggers_slow_path() {
-            // Large value that fits in i128 but scaling causes fast path overflow
-            // 10^37 * 10 = 10^38 which fits in i128
-            let value = convert_and_get_value(38, 1, "10000000000000000000000000000000000000");
-            assert_eq!(value, POWERS_OF_10_I128[38]);
+        fn test_precision_bound() {
+            assert_eq!(convert_and_get_value(5, 2, "999.99"), 99_999);
+            assert!(convert_error(5, 2, "1000").is_decimal_overflow());
+            assert!(convert_error(5, 2, "-1000").is_decimal_overflow());
+            assert!(convert_error(38, 38, "1").is_decimal_overflow());
         }
 
         #[test]
         fn test_slow_path_mantissa_exceeds_i128() {
             // Mantissa that exceeds i128 but result fits after scale down
             // This tests that slow path is triggered when mantissa.to_i128() returns None
-            let mut builder = Decimal128BuilderWrapper::new(10, 38, 0);
+            let mut builder = decimal_builder(10, 38, 0);
             // 10^39 / 10 = 10^38 which fits
             let row = MockRowBuilder::new()
                 .decimal_str("1000000000000000000000000000000000000000")

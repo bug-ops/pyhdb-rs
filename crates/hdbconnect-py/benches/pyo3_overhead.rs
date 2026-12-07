@@ -1,15 +1,25 @@
-//! PyO3 integration overhead benchmarks.
+//! `PyO3` integration overhead benchmarks.
 //!
 //! Run with: `cargo bench --bench pyo3_overhead --features test-utils -p hdbconnect-py`
 //!
-//! These benchmarks measure the overhead introduced by PyO3 and the Arrow
+//! These benchmarks measure the overhead introduced by `PyO3` and the Arrow
 //! C Stream protocol when transferring data from Rust to Python.
 //!
 //! Benchmarks:
-//! - RecordBatch creation overhead
-//! - pyo3-arrow PyRecordBatchReader creation
+//! - `RecordBatch` creation overhead
+//! - pyo3-arrow `PyRecordBatchReader` creation
 //! - Schema conversion overhead
 //! - Arrow C Stream protocol setup
+
+#![expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    clippy::unwrap_used,
+    clippy::significant_drop_tightening,
+    missing_docs,
+    reason = "benchmark data from small indices; criterion macros generate undocumented items"
+)]
 
 use std::hint::black_box;
 use std::sync::Arc;
@@ -150,7 +160,7 @@ fn bench_pyo3_reader_creation(c: &mut Criterion) {
         group.throughput(Throughput::Elements(size as u64));
         group.bench_with_input(
             BenchmarkId::from_parameter(size),
-            &(batches.clone(), schema.clone()),
+            &(batches, schema),
             |b, (batches, _schema)| {
                 b.iter(|| {
                     let batch_iter = batches.clone().into_iter().map(Ok);
@@ -212,7 +222,7 @@ fn bench_full_pipeline_int64(c: &mut Criterion) {
         group.bench_with_input(BenchmarkId::from_parameter(size), &rows, |b, rows| {
             b.iter(|| {
                 let config = BatchConfig::with_batch_size(8192);
-                let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config);
+                let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config).unwrap();
 
                 let mut batches: Vec<Result<RecordBatch, ArrowError>> = Vec::new();
                 for row in rows {
@@ -246,7 +256,7 @@ fn bench_full_pipeline_analytics(c: &mut Criterion) {
         group.bench_with_input(BenchmarkId::from_parameter(size), &rows, |b, rows| {
             b.iter(|| {
                 let config = BatchConfig::with_batch_size(8192);
-                let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config);
+                let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config).unwrap();
 
                 let mut batches: Vec<Result<RecordBatch, ArrowError>> = Vec::new();
                 for row in rows {
@@ -284,7 +294,7 @@ fn bench_builder_factory_vs_direct(c: &mut Criterion) {
 
     group.bench_function("factory_int64_builder", |b| {
         let factory = BuilderFactory::new(capacity);
-        b.iter(|| black_box(factory.create_builder(&DataType::Int64)));
+        b.iter(|| black_box(factory.create_builder_enum(&DataType::Int64)));
     });
 
     group.bench_function("direct_string_builder", |b| {
@@ -293,19 +303,19 @@ fn bench_builder_factory_vs_direct(c: &mut Criterion) {
 
     group.bench_function("factory_string_builder", |b| {
         let factory = BuilderFactory::new(capacity);
-        b.iter(|| black_box(factory.create_builder(&DataType::Utf8)));
+        b.iter(|| black_box(factory.create_builder_enum(&DataType::Utf8)));
     });
 
     group.bench_function("factory_timestamp_builder", |b| {
         let factory = BuilderFactory::new(capacity);
         b.iter(|| {
-            black_box(factory.create_builder(&DataType::Timestamp(TimeUnit::Nanosecond, None)))
+            black_box(factory.create_builder_enum(&DataType::Timestamp(TimeUnit::Nanosecond, None)))
         });
     });
 
     group.bench_function("factory_decimal128_builder", |b| {
         let factory = BuilderFactory::new(capacity);
-        b.iter(|| black_box(factory.create_builder(&DataType::Decimal128(38, 10))));
+        b.iter(|| black_box(factory.create_builder_enum(&DataType::Decimal128(38, 10))));
     });
 
     group.finish();
@@ -328,7 +338,7 @@ fn bench_batch_size_impact(c: &mut Criterion) {
         group.bench_with_input(BenchmarkId::from_parameter(batch_size), &rows, |b, rows| {
             b.iter(|| {
                 let config = BatchConfig::with_batch_size(batch_size);
-                let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config);
+                let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config).unwrap();
 
                 let mut batch_count = 0usize;
                 for row in rows {
@@ -364,11 +374,11 @@ fn bench_batch_reuse_vs_new(c: &mut Criterion) {
         b.iter(|| {
             for _ in 0..iterations {
                 let config = BatchConfig::with_batch_size(batch_size);
-                let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config);
+                let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config).unwrap();
                 for row in &rows {
                     let _ = processor.process_row_generic(row);
                 }
-                black_box(processor.flush());
+                black_box(processor.flush().unwrap());
             }
         });
     });
@@ -376,13 +386,13 @@ fn bench_batch_reuse_vs_new(c: &mut Criterion) {
     group.bench_function("reuse_processor_with_reset", |b| {
         let rows = create_int64_rows(batch_size);
         let config = BatchConfig::with_batch_size(batch_size);
-        let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config);
+        let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config).unwrap();
         b.iter(|| {
             for _ in 0..iterations {
                 for row in &rows {
                     let _ = processor.process_row_generic(row);
                 }
-                black_box(processor.flush());
+                black_box(processor.flush().unwrap());
             }
         });
     });

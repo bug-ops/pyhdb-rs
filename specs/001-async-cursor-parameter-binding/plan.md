@@ -16,7 +16,9 @@ related:
 > [!info] References
 > **Spec**: [[spec]]. All changes are in `crates/hdbconnect-py` and `python/pyhdb_rs`.
 
-> [!note]
+> [!note] Implemented
+> Delivered with the deviations in [[spec]] section 10: execution lives in `session.rs` and `async_support/session_source.rs` (there is no `common.rs`), the `CALL` builder in `utils/procedure.rs`.
+>
 > After #336 the converter is in `cursor/params.rs`, response handling in `statement.rs`, and async `execute` without parameters already tracks `description` and `rowcount`. Read the file layout and data model below against that code.
 
 ## 1. Architecture
@@ -149,9 +151,8 @@ Checked against [[constitution]]. Rules applied: strict typing (newtypes, enum),
 
 ### Open Questions
 
-- [NEEDS CLARIFICATION: empty `seq_of_parameters`: sync-like error or no-op?]
-- [NEEDS CLARIFICATION: reject `str` as `parameters` in both APIs?]
-- [NEEDS CLARIFICATION: is a live HANA instance available for verification?]
+- Empty `seq_of_parameters` and `str` parameters follow sync behavior.
+- Live HANA verification is pending (#354).
 
 ## 12. Contracts
 

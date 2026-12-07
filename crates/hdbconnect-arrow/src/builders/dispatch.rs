@@ -9,7 +9,7 @@
 use arrow_array::ArrayRef;
 
 use super::boolean::BooleanBuilderWrapper;
-use super::decimal::Decimal128BuilderWrapper;
+use super::decimal::{Decimal128BuilderWrapper, Decimal256BuilderWrapper};
 use super::primitive::{
     Float32BuilderWrapper, Float64BuilderWrapper, Int16BuilderWrapper, Int32BuilderWrapper,
     Int64BuilderWrapper, UInt8BuilderWrapper,
@@ -44,6 +44,8 @@ pub enum BuilderKind {
     Float64,
     /// `Decimal128` builder (HANA DECIMAL)
     Decimal128,
+    /// `Decimal256` builder (HANA floating-point DECIMAL, SMALLDECIMAL)
+    Decimal256,
     /// `Boolean` builder (HANA BOOLEAN)
     Boolean,
     /// `Utf8` builder (HANA VARCHAR, NVARCHAR)
@@ -105,6 +107,8 @@ pub enum BuilderEnum {
     // ═══════════════════════════════════════════════════════════════════════════
     /// `Decimal128` builder variant (boxed)
     Decimal128(Box<Decimal128BuilderWrapper>),
+    /// `Decimal256` builder variant (boxed)
+    Decimal256(Box<Decimal256BuilderWrapper>),
     /// `Utf8` builder variant (boxed)
     Utf8(Box<StringBuilderWrapper>),
     /// `LargeUtf8` builder variant (boxed)
@@ -115,6 +119,31 @@ pub enum BuilderEnum {
     LargeBinary(Box<LargeBinaryBuilderWrapper>),
     /// `FixedSizeBinary` builder variant (boxed)
     FixedSizeBinary(Box<FixedSizeBinaryBuilderWrapper>),
+}
+
+/// Run `$body` with `$b` bound to the concrete builder of any variant.
+macro_rules! dispatch {
+    ($builder:expr, $b:ident => $body:expr) => {
+        match $builder {
+            BuilderEnum::UInt8($b) => $body,
+            BuilderEnum::Int16($b) => $body,
+            BuilderEnum::Int32($b) => $body,
+            BuilderEnum::Int64($b) => $body,
+            BuilderEnum::Float32($b) => $body,
+            BuilderEnum::Float64($b) => $body,
+            BuilderEnum::Boolean($b) => $body,
+            BuilderEnum::Date32($b) => $body,
+            BuilderEnum::Time64Nanosecond($b) => $body,
+            BuilderEnum::TimestampNanosecond($b) => $body,
+            BuilderEnum::Decimal128($b) => $body,
+            BuilderEnum::Decimal256($b) => $body,
+            BuilderEnum::Utf8($b) => $body,
+            BuilderEnum::LargeUtf8($b) => $body,
+            BuilderEnum::Binary($b) => $body,
+            BuilderEnum::LargeBinary($b) => $body,
+            BuilderEnum::FixedSizeBinary($b) => $body,
+        }
+    };
 }
 
 impl BuilderEnum {
@@ -128,16 +157,17 @@ impl BuilderEnum {
             Self::Int64(_) => BuilderKind::Int64,
             Self::Float32(_) => BuilderKind::Float32,
             Self::Float64(_) => BuilderKind::Float64,
-            Self::Decimal128(_) => BuilderKind::Decimal128,
             Self::Boolean(_) => BuilderKind::Boolean,
+            Self::Date32(_) => BuilderKind::Date32,
+            Self::Time64Nanosecond(_) => BuilderKind::Time64Nanosecond,
+            Self::TimestampNanosecond(_) => BuilderKind::TimestampNanosecond,
+            Self::Decimal128(_) => BuilderKind::Decimal128,
+            Self::Decimal256(_) => BuilderKind::Decimal256,
             Self::Utf8(_) => BuilderKind::Utf8,
             Self::LargeUtf8(_) => BuilderKind::LargeUtf8,
             Self::Binary(_) => BuilderKind::Binary,
             Self::LargeBinary(_) => BuilderKind::LargeBinary,
             Self::FixedSizeBinary(_) => BuilderKind::FixedSizeBinary,
-            Self::Date32(_) => BuilderKind::Date32,
-            Self::Time64Nanosecond(_) => BuilderKind::Time64Nanosecond,
-            Self::TimestampNanosecond(_) => BuilderKind::TimestampNanosecond,
         }
     }
 
@@ -148,94 +178,26 @@ impl BuilderEnum {
     /// Returns an error if the value cannot be converted to the target type.
     #[inline]
     pub fn append_hana_value(&mut self, value: &hdbconnect_async::HdbValue) -> Result<()> {
-        match self {
-            Self::UInt8(b) => b.append_hana_value(value),
-            Self::Int16(b) => b.append_hana_value(value),
-            Self::Int32(b) => b.append_hana_value(value),
-            Self::Int64(b) => b.append_hana_value(value),
-            Self::Float32(b) => b.append_hana_value(value),
-            Self::Float64(b) => b.append_hana_value(value),
-            Self::Decimal128(b) => b.append_hana_value(value),
-            Self::Boolean(b) => b.append_hana_value(value),
-            Self::Utf8(b) => b.append_hana_value(value),
-            Self::LargeUtf8(b) => b.append_hana_value(value),
-            Self::Binary(b) => b.append_hana_value(value),
-            Self::LargeBinary(b) => b.append_hana_value(value),
-            Self::FixedSizeBinary(b) => b.append_hana_value(value),
-            Self::Date32(b) => b.append_hana_value(value),
-            Self::Time64Nanosecond(b) => b.append_hana_value(value),
-            Self::TimestampNanosecond(b) => b.append_hana_value(value),
-        }
+        dispatch!(self, b => b.append_hana_value(value))
     }
 
     /// Append a null value to this builder.
     #[inline]
     pub fn append_null(&mut self) {
-        match self {
-            Self::UInt8(b) => b.append_null(),
-            Self::Int16(b) => b.append_null(),
-            Self::Int32(b) => b.append_null(),
-            Self::Int64(b) => b.append_null(),
-            Self::Float32(b) => b.append_null(),
-            Self::Float64(b) => b.append_null(),
-            Self::Decimal128(b) => b.append_null(),
-            Self::Boolean(b) => b.append_null(),
-            Self::Utf8(b) => b.append_null(),
-            Self::LargeUtf8(b) => b.append_null(),
-            Self::Binary(b) => b.append_null(),
-            Self::LargeBinary(b) => b.append_null(),
-            Self::FixedSizeBinary(b) => b.append_null(),
-            Self::Date32(b) => b.append_null(),
-            Self::Time64Nanosecond(b) => b.append_null(),
-            Self::TimestampNanosecond(b) => b.append_null(),
-        }
+        dispatch!(self, b => b.append_null());
     }
 
     /// Finish building and return the Arrow array.
     ///
     /// After calling this method, the builder is reset and can be reused.
     pub fn finish(&mut self) -> ArrayRef {
-        match self {
-            Self::UInt8(b) => b.finish(),
-            Self::Int16(b) => b.finish(),
-            Self::Int32(b) => b.finish(),
-            Self::Int64(b) => b.finish(),
-            Self::Float32(b) => b.finish(),
-            Self::Float64(b) => b.finish(),
-            Self::Decimal128(b) => b.finish(),
-            Self::Boolean(b) => b.finish(),
-            Self::Utf8(b) => b.finish(),
-            Self::LargeUtf8(b) => b.finish(),
-            Self::Binary(b) => b.finish(),
-            Self::LargeBinary(b) => b.finish(),
-            Self::FixedSizeBinary(b) => b.finish(),
-            Self::Date32(b) => b.finish(),
-            Self::Time64Nanosecond(b) => b.finish(),
-            Self::TimestampNanosecond(b) => b.finish(),
-        }
+        dispatch!(self, b => b.finish())
     }
 
     /// Returns the number of values (including nulls) appended so far.
     #[must_use]
     pub fn len(&self) -> usize {
-        match self {
-            Self::UInt8(b) => b.len(),
-            Self::Int16(b) => b.len(),
-            Self::Int32(b) => b.len(),
-            Self::Int64(b) => b.len(),
-            Self::Float32(b) => b.len(),
-            Self::Float64(b) => b.len(),
-            Self::Decimal128(b) => b.len(),
-            Self::Boolean(b) => b.len(),
-            Self::Utf8(b) => b.len(),
-            Self::LargeUtf8(b) => b.len(),
-            Self::Binary(b) => b.len(),
-            Self::LargeBinary(b) => b.len(),
-            Self::FixedSizeBinary(b) => b.len(),
-            Self::Date32(b) => b.len(),
-            Self::Time64Nanosecond(b) => b.len(),
-            Self::TimestampNanosecond(b) => b.len(),
-        }
+        dispatch!(self, b => b.len())
     }
 
     /// Returns true if no values have been appended.
@@ -246,6 +208,7 @@ impl BuilderEnum {
 }
 
 #[cfg(test)]
+#[expect(clippy::approx_constant, reason = "3.14 is arbitrary test data")]
 mod tests {
     use arrow_array::{
         Array, BinaryArray, BooleanArray, Date32Array, Float32Array, Float64Array, Int16Array,
@@ -255,6 +218,7 @@ mod tests {
     use hdbconnect_async::HdbValue;
 
     use super::*;
+    use crate::builders::decimal::DecimalConfig;
 
     // ═══════════════════════════════════════════════════════════════════════════
     // BuilderEnum Size Tests
@@ -344,7 +308,10 @@ mod tests {
 
     #[test]
     fn test_builder_enum_decimal128() {
-        let builder = BuilderEnum::Decimal128(Box::new(Decimal128BuilderWrapper::new(10, 18, 2)));
+        let builder = BuilderEnum::Decimal128(Box::new(Decimal128BuilderWrapper::new(
+            10,
+            DecimalConfig::new(18, 2).unwrap(),
+        )));
         assert_eq!(builder.kind(), BuilderKind::Decimal128);
     }
 
@@ -677,7 +644,10 @@ mod tests {
             BuilderEnum::Int64(Int64BuilderWrapper::new(1)),
             BuilderEnum::Float32(Float32BuilderWrapper::new(1)),
             BuilderEnum::Float64(Float64BuilderWrapper::new(1)),
-            BuilderEnum::Decimal128(Box::new(Decimal128BuilderWrapper::new(1, 18, 2))),
+            BuilderEnum::Decimal128(Box::new(Decimal128BuilderWrapper::new(
+                1,
+                DecimalConfig::new(18, 2).unwrap(),
+            ))),
             BuilderEnum::Boolean(BooleanBuilderWrapper::new(1)),
             BuilderEnum::Utf8(Box::new(StringBuilderWrapper::new(1, 10))),
             BuilderEnum::LargeUtf8(Box::new(LargeStringBuilderWrapper::new(1, 100))),

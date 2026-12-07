@@ -1,0 +1,4 @@
+# PyO3 internals only.
+pyhdb_rs._core.__all__
+# `None` is a Python keyword and cannot be declared; the stub declares the alias `None_`.
+pyhdb_rs._core.CursorHoldability.None

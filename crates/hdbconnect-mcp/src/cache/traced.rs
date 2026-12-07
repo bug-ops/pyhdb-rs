@@ -15,7 +15,6 @@ use super::provider::{CacheEntryMeta, CacheProvider, CacheStats};
 /// Cache keys may reveal database schema information (table names, columns).
 pub struct TracedCache<C> {
     inner: C,
-    #[allow(dead_code)]
     service_name: String,
 }
 
@@ -38,6 +37,7 @@ impl<C: Clone> Clone for TracedCache<C> {
 }
 
 impl<C> TracedCache<C> {
+    /// Trace the operations of `cache` under `service_name`.
     pub fn new(cache: C, service_name: impl Into<String>) -> Self {
         Self {
             inner: cache,

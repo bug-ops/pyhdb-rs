@@ -122,7 +122,7 @@ import polars as pl
 
 conn = pyhdb_rs.connect("hdbsql://user:pass@host:30015")
 reader = conn.execute_arrow("SELECT * FROM customers")
-df = pl.from_arrow(reader)
+df = pl.DataFrame(reader)
 ```
 
 ### With Builder API
@@ -149,7 +149,7 @@ pool = (ConnectionPoolBuilder()
 
 async with pool.acquire() as conn:
     reader = await conn.execute_arrow("SELECT * FROM orders")
-    df = pl.from_arrow(reader)
+    df = pl.DataFrame(reader)
 ```
 
 ## Tips

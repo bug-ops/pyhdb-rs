@@ -119,6 +119,7 @@ impl_primitive_builder!(Float32BuilderWrapper, Float32Builder, f32, REAL);
 impl_primitive_builder!(Float64BuilderWrapper, Float64Builder, f64, DOUBLE);
 
 #[cfg(test)]
+#[expect(clippy::approx_constant, reason = "3.14 is arbitrary test data")]
 mod tests {
     use arrow_array::{Array, Float32Array, Int16Array, Int32Array, Int64Array, UInt8Array};
     use hdbconnect_async::HdbValue;

@@ -41,16 +41,14 @@ allow = [
     "OpenSSL",
 ]
 
-[[licenses.clarify]]
-name = "ring"
-expression = "MIT AND ISC AND OpenSSL"
-license-files = [{ path = "LICENSE", hash = 0xbd0eed23 }]
-
 [bans]
 multiple-versions = "warn"
 wildcards = "allow"
 highlight = "all"
-deny = []
+deny = [
+    # No post-quantum key exchange; use aws-lc-rs.
+    { crate = "ring" },
+]
 skip = []
 skip-tree = []
 

@@ -52,6 +52,7 @@ impl std::fmt::Debug for JwtConfig {
 }
 
 impl Default for JwtConfig {
+    #[expect(clippy::expect_used, reason = "a constant URL always parses")]
     fn default() -> Self {
         Self {
             issuer: Url::parse("https://example.com").expect("valid default URL"),
@@ -66,6 +67,7 @@ impl Default for JwtConfig {
 }
 
 impl JwtConfig {
+    /// Settings for `issuer` with default skew and key refresh intervals.
     #[must_use]
     pub fn new(issuer: Url) -> Self {
         Self {
@@ -74,18 +76,21 @@ impl JwtConfig {
         }
     }
 
+    /// Require one of these audiences; without any, the audience is not checked.
     #[must_use]
     pub fn with_audience(mut self, audience: Vec<String>) -> Self {
         self.audience = audience;
         self
     }
 
+    /// Fetch the verification keys from this JWKS endpoint.
     #[must_use]
     pub fn with_jwks_uri(mut self, uri: Url) -> Self {
         self.jwks_uri = Some(uri);
         self
     }
 
+    /// Verify HMAC-signed tokens with this shared secret.
     #[must_use]
     pub fn with_hs_secret(mut self, secret: String) -> Self {
         self.hs_secret = Some(secret);
@@ -173,6 +178,7 @@ pub struct AuthConfig {
 }
 
 impl AuthConfig {
+    /// Authentication switched off.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -194,16 +200,19 @@ impl AuthConfig {
         }
     }
 
+    /// Whether requests must authenticate.
     #[must_use]
     pub const fn is_enabled(&self) -> bool {
         !matches!(self.mode, AuthMode::None)
     }
 
+    /// Whether bearer JWTs are expected.
     #[must_use]
     pub const fn is_jwt_mode(&self) -> bool {
         matches!(self.mode, AuthMode::Jwt(_))
     }
 
+    /// JWT settings, if the mode uses them.
     #[must_use]
     pub const fn jwt_config(&self) -> Option<&JwtConfig> {
         match &self.mode {
@@ -230,7 +239,7 @@ mod tests {
         let issuer = Url::parse("https://auth.example.com").unwrap();
         let config = JwtConfig::new(issuer);
 
-        assert!(config.audience.is_empty());
+        assert_eq!(config.audience, [] as [String; 0]);
         assert_eq!(config.clock_skew, Duration::from_secs(60));
     }
 
@@ -315,7 +324,7 @@ mod tests {
         let issuer = Url::parse("https://auth.example.com").unwrap();
         let config = JwtConfig::new(issuer).with_hs_secret("super_secret_key".to_string());
 
-        let debug_str = format!("{:?}", config);
+        let debug_str = format!("{config:?}");
         assert!(!debug_str.contains("super_secret_key"));
         assert!(debug_str.contains("issuer"));
     }
@@ -323,7 +332,7 @@ mod tests {
     #[test]
     fn test_jwt_config_default() {
         let config = JwtConfig::default();
-        assert!(config.audience.is_empty());
+        assert_eq!(config.audience, [] as [String; 0]);
         assert!(config.jwks_uri.is_none());
         assert!(config.hs_secret.is_none());
         assert_eq!(config.clock_skew, Duration::from_secs(60));

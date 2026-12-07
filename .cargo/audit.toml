@@ -1,0 +1,6 @@
+# Mirrors the ignore list of deny.toml.
+[advisories]
+ignore = [
+    # RSA Marvin attack: private-key operations only; we verify signatures with public keys.
+    "RUSTSEC-2023-0071",
+]

@@ -3,10 +3,9 @@
 This module provides async/await support for HANA database operations.
 Requires the package to be built with the 'async' feature.
 
-.. warning::
-    The async ``execute_arrow()`` method loads ALL rows into memory before
-    returning the RecordBatchReader. For large datasets (>100K rows), use the
-    sync API instead which provides true streaming with O(batch_size) memory.
+``execute_arrow()`` streams: rows are fetched in the background while the
+reader is consumed, with a few batches buffered, so memory use depends on the
+batch size and not on the number of rows.
 
 Basic async usage (builder-first API)::
 
@@ -22,7 +21,7 @@ Basic async usage (builder-first API)::
 
         async with conn:
             reader = await conn.execute_arrow("SELECT * FROM sales")
-            df = pl.from_arrow(reader)
+            df = pl.DataFrame(reader)
             print(df)
 
     asyncio.run(main())
@@ -41,7 +40,7 @@ Connection pooling::
 
     async with pool.acquire() as conn:
         reader = await conn.execute_arrow("SELECT * FROM sales")
-        df = pl.from_arrow(reader)
+        df = pl.DataFrame(reader)
 """
 
 try:

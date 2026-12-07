@@ -92,8 +92,9 @@ impl FromHanaValue for i8 {
     fn from_hana(value: &hdbconnect_async::HdbValue) -> crate::Result<Self> {
         use hdbconnect_async::HdbValue;
         match value {
-            #[allow(clippy::cast_possible_wrap)]
-            HdbValue::TINYINT(v) => Ok(*v as Self),
+            HdbValue::TINYINT(v) => Self::try_from(*v).map_err(|_| {
+                crate::ArrowConversionError::value_conversion("i8", "value out of range")
+            }),
             HdbValue::SMALLINT(v) => Self::try_from(*v).map_err(|_| {
                 crate::ArrowConversionError::value_conversion("i8", "value out of range")
             }),
@@ -184,7 +185,10 @@ impl FromHanaValue for f32 {
         use hdbconnect_async::HdbValue;
         match value {
             HdbValue::REAL(v) => Ok(*v),
-            #[allow(clippy::cast_possible_truncation)]
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "asking for f32 accepts rounding of DOUBLE values"
+            )]
             HdbValue::DOUBLE(v) => Ok(*v as Self),
             other => Err(crate::ArrowConversionError::value_conversion(
                 "f32",
@@ -266,6 +270,7 @@ impl FromHanaValue for Vec<u8> {
 }
 
 #[cfg(test)]
+#[expect(clippy::approx_constant, reason = "3.14 is arbitrary test data")]
 mod tests {
     use hdbconnect_async::HdbValue;
 
@@ -605,7 +610,7 @@ mod tests {
     fn test_vec_u8_from_empty_binary() {
         let value = HdbValue::BINARY(vec![]);
         let result = Vec::<u8>::from_hana(&value).unwrap();
-        assert!(result.is_empty());
+        assert_eq!(result, Vec::<u8>::new());
     }
 
     #[test]
@@ -613,5 +618,11 @@ mod tests {
         let value = HdbValue::STRING("hello".to_string());
         let result = Vec::<u8>::from_hana(&value);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn tinyint_outside_i8_is_an_error_not_a_wrap() {
+        assert_eq!(i8::from_hana(&HdbValue::TINYINT(127)).unwrap(), 127);
+        assert!(i8::from_hana(&HdbValue::TINYINT(200)).is_err());
     }
 }

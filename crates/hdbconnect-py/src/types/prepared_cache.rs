@@ -1,9 +1,6 @@
 //! True prepared statement LRU cache implementation.
 //!
-//! Provides `PreparedStatementCache<S>` for storing and reusing actual
-//! `PreparedStatement` handles from hdbconnect. Unlike the deprecated
-//! tracking-only cache, this implementation provides real performance
-//! benefits by avoiding repeated statement preparation on the server.
+//! Statement handles are reused to avoid preparing the same SQL again on the server.
 //!
 //! # Design
 //!
@@ -14,10 +11,7 @@
 //!
 //! # Thread Safety
 //!
-//! The cache itself is not thread-safe. Callers must wrap it in appropriate
-//! synchronization primitives:
-//! - Sync: `parking_lot::Mutex<PreparedStatementCache<...>>`
-//! - Async: `tokio::sync::Mutex<PreparedStatementCache<...>>`
+//! The cache is not thread-safe; a connection keeps it behind a `parking_lot::Mutex`.
 
 use std::num::NonZeroUsize;
 use std::time::Instant;
@@ -141,12 +135,9 @@ impl<S> PreparedStatementCache<S> {
     ///
     /// Panics if capacity is 0 after defaulting (should not happen with default).
     pub fn new(capacity: usize) -> Self {
-        let capacity = if capacity == 0 {
-            DEFAULT_CACHE_CAPACITY
-        } else {
-            capacity
-        };
-        let cap = NonZeroUsize::new(capacity).expect("capacity must be > 0");
+        const DEFAULT: NonZeroUsize = NonZeroUsize::new(DEFAULT_CACHE_CAPACITY).unwrap();
+        let cap = NonZeroUsize::new(capacity).unwrap_or(DEFAULT);
+        let capacity = cap.get();
         Self {
             cache: LruCache::new(cap),
             capacity,
@@ -154,11 +145,6 @@ impl<S> PreparedStatementCache<S> {
             misses: 0,
             evictions: 0,
         }
-    }
-
-    /// Creates a cache with the default capacity.
-    pub fn with_default_capacity() -> Self {
-        Self::new(DEFAULT_CACHE_CAPACITY)
     }
 
     /// Returns the maximum capacity of the cache.
@@ -192,7 +178,10 @@ impl<S> PreparedStatementCache<S> {
     }
 
     /// Returns the cache hit rate as a value between 0.0 and 1.0.
-    #[allow(clippy::cast_precision_loss)]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a ratio does not need full precision"
+    )]
     pub fn hit_rate(&self) -> f64 {
         let total = self.hits + self.misses;
         if total == 0 {
@@ -251,6 +240,22 @@ impl<S> PreparedStatementCache<S> {
         evicted
     }
 
+    /// Takes a statement out for exclusive use, counting a hit or a miss.
+    pub fn checkout(&mut self, sql: &str) -> Option<S> {
+        let statement = self.remove(sql);
+        if statement.is_some() {
+            self.hits += 1;
+        } else {
+            self.misses += 1;
+        }
+        statement
+    }
+
+    /// Drops every statement but keeps the statistics, after the schema may have changed.
+    pub fn invalidate(&mut self) {
+        self.cache.clear();
+    }
+
     /// Removes a statement from the cache.
     ///
     /// Useful for invalidating stale statements after schema changes.
@@ -288,13 +293,6 @@ impl<S> PreparedStatementCache<S> {
             hit_rate: self.hit_rate(),
         }
     }
-
-    /// Resets statistics without clearing the cache.
-    pub const fn reset_stats(&mut self) {
-        self.hits = 0;
-        self.misses = 0;
-        self.evictions = 0;
-    }
 }
 
 #[cfg(test)]
@@ -324,7 +322,7 @@ mod tests {
 
     #[test]
     fn test_cache_default_capacity() {
-        let cache = PreparedStatementCache::<MockStatement>::with_default_capacity();
+        let cache = PreparedStatementCache::<MockStatement>::new(DEFAULT_CACHE_CAPACITY);
         assert_eq!(cache.capacity(), DEFAULT_CACHE_CAPACITY);
     }
 
@@ -434,22 +432,6 @@ mod tests {
         assert_eq!(stats.misses, 1);
         assert_eq!(stats.evictions, 0);
         assert!((stats.hit_rate - 0.5).abs() < 0.01);
-    }
-
-    #[test]
-    fn test_cache_reset_stats() {
-        let mut cache = PreparedStatementCache::new(10);
-
-        cache.insert("SELECT 1".to_string(), MockStatement::new("SELECT 1"));
-        let _ = cache.get_mut("SELECT 1");
-        let _ = cache.get_mut("SELECT 2");
-
-        cache.reset_stats();
-        assert_eq!(cache.hits(), 0);
-        assert_eq!(cache.misses(), 0);
-        assert_eq!(cache.evictions(), 0);
-        // Cache contents should remain
-        assert_eq!(cache.len(), 1);
     }
 
     #[test]

@@ -16,8 +16,8 @@ static TRACER_PROVIDER: std::sync::OnceLock<SdkTracerProvider> = std::sync::Once
 
 /// Initialize OpenTelemetry tracing
 pub fn init_telemetry(config: &TelemetryConfig) -> Result<()> {
-    let filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&config.log_level));
+    // `log_level` already reflects `RUST_LOG` and the command line, in that order.
+    let filter = EnvFilter::new(config.log_level.as_str());
 
     // Write logs to stderr to avoid mixing with JSON-RPC on stdout
     let fmt_layer = if config.json_logs {
@@ -44,7 +44,7 @@ pub fn init_telemetry(config: &TelemetryConfig) -> Result<()> {
             .with_tonic()
             .with_endpoint(endpoint)
             .build()
-            .map_err(|e| crate::Error::Config(format!("Failed to create OTLP exporter: {e}")))?;
+            .map_err(|e| crate::ConfigError::unusable("Failed to create OTLP exporter", e))?;
 
         let provider = SdkTracerProvider::builder()
             .with_resource(resource)

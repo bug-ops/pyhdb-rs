@@ -55,5 +55,4 @@ pub use middleware::{AuthState, jwt_auth_middleware};
 pub use oidc::{CachedOidcClient, IdTokenClaims, OidcClient, OidcConfig, TenantClaims};
 pub use rbac::{Permission, RbacEnforcer};
 pub use tenant::{TenantResolver, effective_schema_filter};
-#[cfg(feature = "cache")]
 pub use user_context::extract_user_id;

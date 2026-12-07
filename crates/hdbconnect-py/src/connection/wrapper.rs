@@ -1,36 +1,23 @@
 //! `PyO3` Connection wrapper for Python.
 //!
-//! Provides thread-safe connection sharing via `Arc<Mutex>`.
+//! The state lives in a `Session`, shared with cursors and readers.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use parking_lot::Mutex;
 use pyo3::prelude::*;
 
-use crate::config::{DEFAULT_ARROW_BATCH_SIZE, PyArrowConfig, PyConnectionConfig};
+use crate::config::{PyArrowConfig, PyConnectionConfig};
+use crate::connect_spec::ConnectSpecBuilder;
+use crate::connection_statistics::PyConnectionStatistics;
 use crate::cursor::PyCursor;
 use crate::error::PyHdbError;
 use crate::reader::PyRecordBatchReader;
-use crate::runtime::{InRuntime, block_on};
-use crate::statement::StatementOutcome;
-use crate::types::prepared_cache::{
-    CacheStatistics, DEFAULT_CACHE_CAPACITY, PreparedStatementCache, StatementCache,
-};
+use crate::runtime::blocking;
+use crate::session::{self, OpenResult, Session};
+use crate::types::prepared_cache::CacheStatistics;
 use crate::utils::{VALIDATION_QUERY, validate_non_negative_f64, validate_positive_u32};
-
-/// Shared connection type for thread-safe access.
-pub type SharedConnection = Arc<Mutex<ConnectionInner>>;
-
-/// Internal connection state.
-#[derive(Debug)]
-pub enum ConnectionInner {
-    /// Active connection.
-    Connected(InRuntime<hdbconnect_async::Connection>),
-    /// Disconnected state.
-    Disconnected,
-}
 
 /// Python-exposed cache statistics.
 #[pyclass(name = "CacheStats", module = "pyhdb_rs._core", frozen)]
@@ -86,9 +73,9 @@ impl PyCacheStats {
 /// # Example
 ///
 /// ```python
-/// import hdbconnect
+/// import pyhdb_rs
 ///
-/// conn = hdbconnect.connect("hdbsql://user:pass@host:30015")
+/// conn = pyhdb_rs.connect("hdbsql://user:pass@host:30015")
 /// cursor = conn.cursor()
 /// cursor.execute("SELECT * FROM DUMMY")
 /// result = cursor.fetchone()
@@ -97,60 +84,27 @@ impl PyCacheStats {
 #[pyclass(name = "Connection", module = "pyhdb_rs._core")]
 #[derive(Debug)]
 pub struct PyConnection {
-    /// Shared connection for thread safety.
-    inner: SharedConnection,
-    /// Auto-commit mode.
-    autocommit: bool,
-    /// Prepared statement cache.
-    stmt_cache: Mutex<StatementCache>,
+    session: Arc<Session>,
 }
 
 impl PyConnection {
-    /// Create a `PyConnection` from pre-built components.
-    ///
-    /// Used by `PyConnectionBuilder` to construct connections without going
-    /// through URL parsing.
-    #[allow(clippy::missing_const_for_fn)]
-    pub fn from_parts(
-        inner: SharedConnection,
-        autocommit: bool,
-        stmt_cache: Mutex<StatementCache>,
-    ) -> Self {
-        Self {
-            inner,
-            autocommit,
-            stmt_cache,
-        }
-    }
-
-    /// Create a connection with custom configuration.
-    pub fn with_config(url: &str, config: &PyConnectionConfig) -> PyResult<Self> {
-        let params = crate::connection::ConnectionBuilder::from_url(url)?.build()?;
-        let hdb_config = config.to_hdbconnect_config();
-
-        let conn = block_on(hdbconnect_async::Connection::with_configuration(
-            params,
-            &hdb_config,
-        ))
-        .map_err(|e| PyHdbError::operational(e.to_string()))?;
-
-        let cache_size = config.statement_cache_size();
-
+    /// Open a connection with the GIL released.
+    pub(crate) fn open(py: Python<'_>, spec: &ConnectSpecBuilder) -> PyResult<Self> {
+        let spec = spec.build()?;
         Ok(Self {
-            inner: Arc::new(Mutex::new(ConnectionInner::Connected(InRuntime::new(conn)))),
-            autocommit: true,
-            stmt_cache: Mutex::new(PreparedStatementCache::new(cache_size)),
+            session: blocking(py, spec.connect())?,
         })
     }
 
-    /// Get the shared connection reference.
-    pub fn shared(&self) -> SharedConnection {
-        Arc::clone(&self.inner)
-    }
-
-    /// Get the statement cache reference (for cursor integration).
-    pub const fn statement_cache(&self) -> &Mutex<StatementCache> {
-        &self.stmt_cache
+    /// Create a connection with custom configuration.
+    pub(crate) fn with_config(
+        py: Python<'_>,
+        url: &str,
+        config: &PyConnectionConfig,
+    ) -> PyResult<Self> {
+        let mut spec = ConnectSpecBuilder::from_url(url)?;
+        spec.config = Some(config.clone());
+        Self::open(py, &spec)
     }
 }
 
@@ -169,16 +123,8 @@ impl PyConnection {
     ///     `OperationalError`: If connection fails
     #[new]
     #[pyo3(signature = (url))]
-    pub fn new(url: &str) -> PyResult<Self> {
-        let params = crate::connection::ConnectionBuilder::from_url(url)?.build()?;
-        let conn = block_on(hdbconnect_async::Connection::new(params))
-            .map_err(|e| PyHdbError::operational(e.to_string()))?;
-
-        Ok(Self {
-            inner: Arc::new(Mutex::new(ConnectionInner::Connected(InRuntime::new(conn)))),
-            autocommit: true,
-            stmt_cache: Mutex::new(PreparedStatementCache::new(DEFAULT_CACHE_CAPACITY)),
-        })
+    pub fn new(py: Python<'_>, url: &str) -> PyResult<Self> {
+        Self::open(py, &ConnectSpecBuilder::from_url(url)?)
     }
 
     /// Create a new cursor.
@@ -186,51 +132,34 @@ impl PyConnection {
     /// Returns:
     ///     New cursor object
     fn cursor(&self) -> PyCursor {
-        PyCursor::new(Arc::clone(&self.inner))
+        PyCursor::new(Arc::clone(&self.session))
     }
 
     /// Close the connection.
-    fn close(&self) {
-        let mut cache = self.stmt_cache.lock();
-        let evicted = cache.clear();
-        drop(evicted);
-        drop(cache);
-
-        *self.inner.lock() = ConnectionInner::Disconnected;
+    ///
+    /// Cursors and readers of this connection stop working.
+    fn close(&self, py: Python<'_>) {
+        py.detach(|| self.session.close());
     }
 
     /// Commit the current transaction.
-    fn commit(&self) -> PyResult<()> {
-        let mut guard = self.inner.lock();
-        match &mut *guard {
-            ConnectionInner::Connected(conn) => {
-                block_on(conn.commit()).map_err(PyHdbError::from)?;
-                Ok(())
-            }
-            ConnectionInner::Disconnected => {
-                Err(PyHdbError::operational("connection is closed").into())
-            }
-        }
+    fn commit(&self, py: Python<'_>) -> PyResult<()> {
+        let connection = self.session.connection()?;
+        blocking(py, connection.commit()).map_err(PyHdbError::from)?;
+        Ok(())
     }
 
     /// Rollback the current transaction.
-    fn rollback(&self) -> PyResult<()> {
-        let mut guard = self.inner.lock();
-        match &mut *guard {
-            ConnectionInner::Connected(conn) => {
-                block_on(conn.rollback()).map_err(PyHdbError::from)?;
-                Ok(())
-            }
-            ConnectionInner::Disconnected => {
-                Err(PyHdbError::operational("connection is closed").into())
-            }
-        }
+    fn rollback(&self, py: Python<'_>) -> PyResult<()> {
+        let connection = self.session.connection()?;
+        blocking(py, connection.rollback()).map_err(PyHdbError::from)?;
+        Ok(())
     }
 
     /// Check if connection is open.
     #[getter]
     fn is_connected(&self) -> bool {
-        matches!(*self.inner.lock(), ConnectionInner::Connected(_))
+        !self.session.is_closed()
     }
 
     /// Check if connection is valid.
@@ -251,52 +180,32 @@ impl PyConnection {
     ///     conn = pyhdb_rs.connect(uri)  # Reconnect
     /// ```
     #[pyo3(signature = (check_connection=true))]
-    fn is_valid(&self, check_connection: bool) -> bool {
-        let mut guard = self.inner.lock();
-        match &mut *guard {
-            ConnectionInner::Connected(conn) => {
-                if check_connection {
-                    block_on(async { conn.query(VALIDATION_QUERY).await.map(drop) }).is_ok()
-                } else {
-                    true
-                }
-            }
-            ConnectionInner::Disconnected => false,
-        }
+    fn is_valid(&self, py: Python<'_>, check_connection: bool) -> bool {
+        let Ok(connection) = self.session.connection() else {
+            return false;
+        };
+        !check_connection
+            || blocking(py, async {
+                connection.query(VALIDATION_QUERY).await.map(drop)
+            })
+            .is_ok()
     }
 
     /// Get/set autocommit mode.
     #[getter]
-    const fn autocommit(&self) -> bool {
-        self.autocommit
+    fn autocommit(&self) -> bool {
+        self.session.autocommit()
     }
 
     #[setter]
-    fn set_autocommit(&mut self, value: bool) -> PyResult<()> {
-        let mut guard = self.inner.lock();
-        match &mut *guard {
-            ConnectionInner::Connected(conn) => {
-                block_on(conn.set_auto_commit(value));
-                drop(guard);
-                self.autocommit = value;
-                Ok(())
-            }
-            ConnectionInner::Disconnected => {
-                Err(PyHdbError::operational("connection is closed").into())
-            }
-        }
+    fn set_autocommit(&self, value: bool) -> PyResult<()> {
+        Ok(self.session.set_autocommit(value)?)
     }
 
-    /// Get current fetch size (rows per network round-trip).
     #[getter]
-    fn fetch_size(&self) -> PyResult<u32> {
-        let guard = self.inner.lock();
-        match &*guard {
-            ConnectionInner::Connected(conn) => Ok(block_on(conn.fetch_size())),
-            ConnectionInner::Disconnected => {
-                Err(PyHdbError::operational("connection is closed").into())
-            }
-        }
+    fn fetch_size(&self, py: Python<'_>) -> PyResult<u32> {
+        let connection = self.session.connection()?;
+        Ok(blocking(py, connection.fetch_size()))
     }
 
     /// Set fetch size at runtime.
@@ -308,34 +217,19 @@ impl PyConnection {
     ///     `ProgrammingError`: If value is 0
     ///     `OperationalError`: If connection is closed
     #[setter]
-    fn set_fetch_size(&self, value: u32) -> PyResult<()> {
+    fn set_fetch_size(&self, py: Python<'_>, value: u32) -> PyResult<()> {
         validate_positive_u32(value, "fetch_size")?;
-        let mut guard = self.inner.lock();
-        match &mut *guard {
-            ConnectionInner::Connected(conn) => {
-                block_on(conn.set_fetch_size(value));
-                Ok(())
-            }
-            ConnectionInner::Disconnected => {
-                Err(PyHdbError::operational("connection is closed").into())
-            }
-        }
+        let connection = self.session.connection()?;
+        blocking(py, connection.set_fetch_size(value));
+        Ok(())
     }
 
     /// Get current read timeout in seconds (None = no timeout).
     #[getter]
-    fn read_timeout(&self) -> PyResult<Option<f64>> {
-        let guard = self.inner.lock();
-        match &*guard {
-            ConnectionInner::Connected(conn) => {
-                let timeout: Option<Duration> =
-                    block_on(conn.read_timeout()).map_err(PyHdbError::from)?;
-                Ok(timeout.map(|d| d.as_secs_f64()))
-            }
-            ConnectionInner::Disconnected => {
-                Err(PyHdbError::operational("connection is closed").into())
-            }
-        }
+    fn read_timeout(&self, py: Python<'_>) -> PyResult<Option<f64>> {
+        let connection = self.session.connection()?;
+        let timeout = blocking(py, connection.read_timeout()).map_err(PyHdbError::from)?;
+        Ok(timeout.map(|d| d.as_secs_f64()))
     }
 
     /// Set read timeout at runtime.
@@ -347,31 +241,19 @@ impl PyConnection {
     ///     `ProgrammingError`: If value is negative
     ///     `OperationalError`: If connection is closed
     #[setter]
-    fn set_read_timeout(&self, value: Option<f64>) -> PyResult<()> {
+    fn set_read_timeout(&self, py: Python<'_>, value: Option<f64>) -> PyResult<()> {
         validate_non_negative_f64(value, "read_timeout")?;
-        let mut guard = self.inner.lock();
-        match &mut *guard {
-            ConnectionInner::Connected(conn) => {
-                let duration = value.filter(|&v| v > 0.0).map(Duration::from_secs_f64);
-                block_on(conn.set_read_timeout(duration)).map_err(PyHdbError::from)?;
-                Ok(())
-            }
-            ConnectionInner::Disconnected => {
-                Err(PyHdbError::operational("connection is closed").into())
-            }
-        }
+        let connection = self.session.connection()?;
+        let duration = value.filter(|&v| v > 0.0).map(Duration::from_secs_f64);
+        blocking(py, connection.set_read_timeout(duration)).map_err(PyHdbError::from)?;
+        Ok(())
     }
 
     /// Get current LOB read length.
     #[getter]
-    fn lob_read_length(&self) -> PyResult<u32> {
-        let guard = self.inner.lock();
-        match &*guard {
-            ConnectionInner::Connected(conn) => Ok(block_on(conn.lob_read_length())),
-            ConnectionInner::Disconnected => {
-                Err(PyHdbError::operational("connection is closed").into())
-            }
-        }
+    fn lob_read_length(&self, py: Python<'_>) -> PyResult<u32> {
+        let connection = self.session.connection()?;
+        Ok(blocking(py, connection.lob_read_length()))
     }
 
     /// Set LOB read length at runtime.
@@ -383,30 +265,18 @@ impl PyConnection {
     ///     `ProgrammingError`: If value is 0
     ///     `OperationalError`: If connection is closed
     #[setter]
-    fn set_lob_read_length(&self, value: u32) -> PyResult<()> {
+    fn set_lob_read_length(&self, py: Python<'_>, value: u32) -> PyResult<()> {
         validate_positive_u32(value, "lob_read_length")?;
-        let mut guard = self.inner.lock();
-        match &mut *guard {
-            ConnectionInner::Connected(conn) => {
-                block_on(conn.set_lob_read_length(value));
-                Ok(())
-            }
-            ConnectionInner::Disconnected => {
-                Err(PyHdbError::operational("connection is closed").into())
-            }
-        }
+        let connection = self.session.connection()?;
+        blocking(py, connection.set_lob_read_length(value));
+        Ok(())
     }
 
     /// Get current LOB write length.
     #[getter]
-    fn lob_write_length(&self) -> PyResult<u32> {
-        let guard = self.inner.lock();
-        match &*guard {
-            ConnectionInner::Connected(conn) => Ok(block_on(conn.lob_write_length())),
-            ConnectionInner::Disconnected => {
-                Err(PyHdbError::operational("connection is closed").into())
-            }
-        }
+    fn lob_write_length(&self, py: Python<'_>) -> PyResult<u32> {
+        let connection = self.session.connection()?;
+        Ok(blocking(py, connection.lob_write_length()))
     }
 
     /// Set LOB write length at runtime.
@@ -418,23 +288,12 @@ impl PyConnection {
     ///     `ProgrammingError`: If value is 0
     ///     `OperationalError`: If connection is closed
     #[setter]
-    fn set_lob_write_length(&self, value: u32) -> PyResult<()> {
+    fn set_lob_write_length(&self, py: Python<'_>, value: u32) -> PyResult<()> {
         validate_positive_u32(value, "lob_write_length")?;
-        let mut guard = self.inner.lock();
-        match &mut *guard {
-            ConnectionInner::Connected(conn) => {
-                block_on(conn.set_lob_write_length(value));
-                Ok(())
-            }
-            ConnectionInner::Disconnected => {
-                Err(PyHdbError::operational("connection is closed").into())
-            }
-        }
+        let connection = self.session.connection()?;
+        blocking(py, connection.set_lob_write_length(value));
+        Ok(())
     }
-
-    // ═══════════════════════════════════════════════════════════════════════════════
-    // Application Metadata Methods
-    // ═══════════════════════════════════════════════════════════════════════════════
 
     /// Set the application name for monitoring.
     ///
@@ -450,17 +309,10 @@ impl PyConnection {
     ///     ```python
     ///     conn.set_application(`OrderProcessingService`)
     ///     ```
-    fn set_application(&self, name: &str) -> PyResult<()> {
-        let guard = self.inner.lock();
-        match &*guard {
-            ConnectionInner::Connected(conn) => {
-                block_on(conn.set_application(name));
-                Ok(())
-            }
-            ConnectionInner::Disconnected => {
-                Err(PyHdbError::operational("connection is closed").into())
-            }
-        }
+    fn set_application(&self, py: Python<'_>, name: &str) -> PyResult<()> {
+        let connection = self.session.connection()?;
+        blocking(py, connection.set_application(name));
+        Ok(())
     }
 
     /// Set the application user for monitoring.
@@ -478,17 +330,10 @@ impl PyConnection {
     ///     ```python
     ///     conn.set_application_user("alice@company.com")
     ///     ```
-    fn set_application_user(&self, user: &str) -> PyResult<()> {
-        let guard = self.inner.lock();
-        match &*guard {
-            ConnectionInner::Connected(conn) => {
-                block_on(conn.set_application_user(user));
-                Ok(())
-            }
-            ConnectionInner::Disconnected => {
-                Err(PyHdbError::operational("connection is closed").into())
-            }
-        }
+    fn set_application_user(&self, py: Python<'_>, user: &str) -> PyResult<()> {
+        let connection = self.session.connection()?;
+        blocking(py, connection.set_application_user(user));
+        Ok(())
     }
 
     /// Set the application version for monitoring.
@@ -503,17 +348,10 @@ impl PyConnection {
     ///     ```python
     ///     conn.set_application_version("2.3.1")
     ///     ```
-    fn set_application_version(&self, version: &str) -> PyResult<()> {
-        let guard = self.inner.lock();
-        match &*guard {
-            ConnectionInner::Connected(conn) => {
-                block_on(conn.set_application_version(version));
-                Ok(())
-            }
-            ConnectionInner::Disconnected => {
-                Err(PyHdbError::operational("connection is closed").into())
-            }
-        }
+    fn set_application_version(&self, py: Python<'_>, version: &str) -> PyResult<()> {
+        let connection = self.session.connection()?;
+        blocking(py, connection.set_application_version(version));
+        Ok(())
     }
 
     /// Set the application source location for debugging.
@@ -528,17 +366,10 @@ impl PyConnection {
     ///     ```python
     ///     conn.set_application_source("orders/process.py:42")
     ///     ```
-    fn set_application_source(&self, source: &str) -> PyResult<()> {
-        let guard = self.inner.lock();
-        match &*guard {
-            ConnectionInner::Connected(conn) => {
-                block_on(conn.set_application_source(source));
-                Ok(())
-            }
-            ConnectionInner::Disconnected => {
-                Err(PyHdbError::operational("connection is closed").into())
-            }
-        }
+    fn set_application_source(&self, py: Python<'_>, source: &str) -> PyResult<()> {
+        let connection = self.session.connection()?;
+        blocking(py, connection.set_application_source(source));
+        Ok(())
     }
 
     /// Get client context information sent to server.
@@ -557,22 +388,10 @@ impl PyConnection {
     ///     info = conn.client_info()
     ///     print(f"Application: {info.get('APPLICATION')}")
     ///     ```
-    fn client_info(&self) -> PyResult<HashMap<String, String>> {
-        let guard = self.inner.lock();
-        match &*guard {
-            ConnectionInner::Connected(conn) => {
-                let info = block_on(conn.client_info());
-                Ok(info.into_iter().collect())
-            }
-            ConnectionInner::Disconnected => {
-                Err(PyHdbError::operational("connection is closed").into())
-            }
-        }
+    fn client_info(&self, py: Python<'_>) -> PyResult<HashMap<String, String>> {
+        let connection = self.session.connection()?;
+        Ok(blocking(py, connection.client_info()).into_iter().collect())
     }
-
-    // ═══════════════════════════════════════════════════════════════════════════════
-    // Connection Statistics Methods
-    // ═══════════════════════════════════════════════════════════════════════════════
 
     /// Get the connection ID assigned by SAP HANA server.
     ///
@@ -588,18 +407,9 @@ impl PyConnection {
     ///     conn_id = conn.connection_id()
     ///     print(f"Connected with ID: {conn_id}")
     ///     ```
-    #[allow(clippy::cast_possible_wrap)]
-    fn connection_id(&self) -> PyResult<i32> {
-        let guard = self.inner.lock();
-        match &*guard {
-            ConnectionInner::Connected(conn) => {
-                let id = block_on(conn.id());
-                Ok(id as i32)
-            }
-            ConnectionInner::Disconnected => {
-                Err(PyHdbError::operational("connection is closed").into())
-            }
-        }
+    fn connection_id(&self, py: Python<'_>) -> PyResult<u32> {
+        let connection = self.session.connection()?;
+        Ok(blocking(py, connection.id()))
     }
 
     /// Get current server memory usage for this connection.
@@ -616,18 +426,9 @@ impl PyConnection {
     ///     memory = conn.server_memory_usage()
     ///     print(f"Server memory: {memory / 1024 / 1024:.2f} MB")
     ///     ```
-    #[allow(clippy::cast_possible_wrap)]
-    fn server_memory_usage(&self) -> PyResult<i64> {
-        let guard = self.inner.lock();
-        match &*guard {
-            ConnectionInner::Connected(conn) => {
-                let usage = block_on(conn.server_usage());
-                Ok(*usage.server_memory_usage() as i64)
-            }
-            ConnectionInner::Disconnected => {
-                Err(PyHdbError::operational("connection is closed").into())
-            }
-        }
+    fn server_memory_usage(&self, py: Python<'_>) -> PyResult<u64> {
+        let connection = self.session.connection()?;
+        Ok(blocking(py, session::server_memory_usage(&connection)))
     }
 
     /// Get cumulative server processing time for this connection.
@@ -647,18 +448,9 @@ impl PyConnection {
     ///     proc_time = conn.server_processing_time()
     ///     print(f"Server processing time: {proc_time} microseconds")
     ///     ```
-    #[allow(clippy::cast_possible_wrap)]
-    fn server_processing_time(&self) -> PyResult<i64> {
-        let guard = self.inner.lock();
-        match &*guard {
-            ConnectionInner::Connected(conn) => {
-                let usage = block_on(conn.server_usage());
-                Ok(usage.accum_proc_time().as_micros() as i64)
-            }
-            ConnectionInner::Disconnected => {
-                Err(PyHdbError::operational("connection is closed").into())
-            }
-        }
+    fn server_processing_time(&self, py: Python<'_>) -> PyResult<u64> {
+        let connection = self.session.connection()?;
+        Ok(blocking(py, session::server_processing_time(&connection)))
     }
 
     /// Get connection performance statistics.
@@ -681,17 +473,9 @@ impl PyConnection {
     ///     print(f"Avg latency: {stats.avg_wait_time:.2f}ms")
     ///     print(f"Request compression: {stats.request_compression_ratio:.1%}")
     ///     ```
-    fn statistics(&self) -> PyResult<crate::connection_statistics::PyConnectionStatistics> {
-        let guard = self.inner.lock();
-        match &*guard {
-            ConnectionInner::Connected(conn) => {
-                let stats = block_on(conn.statistics());
-                Ok(stats.into())
-            }
-            ConnectionInner::Disconnected => {
-                Err(PyHdbError::operational("connection is closed").into())
-            }
-        }
+    fn statistics(&self, py: Python<'_>) -> PyResult<PyConnectionStatistics> {
+        let connection = self.session.connection()?;
+        Ok(blocking(py, connection.statistics()).into())
     }
 
     /// Reset connection statistics to zero.
@@ -708,22 +492,11 @@ impl PyConnection {
     ///     stats = conn.statistics()
     ///     print(f"Queries executed: {stats.call_count}")
     ///     ```
-    fn reset_statistics(&self) -> PyResult<()> {
-        let mut guard = self.inner.lock();
-        match &mut *guard {
-            ConnectionInner::Connected(conn) => {
-                block_on(conn.reset_statistics());
-                Ok(())
-            }
-            ConnectionInner::Disconnected => {
-                Err(PyHdbError::operational("connection is closed").into())
-            }
-        }
+    fn reset_statistics(&self, py: Python<'_>) -> PyResult<()> {
+        let connection = self.session.connection()?;
+        blocking(py, connection.reset_statistics());
+        Ok(())
     }
-
-    // ═══════════════════════════════════════════════════════════════════════════════
-    // Arrow Methods
-    // ═══════════════════════════════════════════════════════════════════════════════
 
     /// Execute a query and return Arrow `RecordBatchReader`.
     ///
@@ -741,7 +514,7 @@ impl PyConnection {
     ///
     /// # With default config
     /// reader = conn.execute_arrow("SELECT * FROM T")
-    /// df = pl.from_arrow(reader)
+    /// df = pl.DataFrame(reader)
     ///
     /// # With custom batch size
     /// config = ArrowConfig(batch_size=10000)
@@ -750,24 +523,21 @@ impl PyConnection {
     #[pyo3(signature = (sql, config=None))]
     fn execute_arrow(
         &self,
+        py: Python<'_>,
         sql: &str,
         config: Option<&PyArrowConfig>,
     ) -> PyResult<PyRecordBatchReader> {
-        let batch_size = config.map_or(DEFAULT_ARROW_BATCH_SIZE, PyArrowConfig::batch_size);
-        let mut guard = self.inner.lock();
-        match &mut *guard {
-            ConnectionInner::Connected(conn) => {
-                let outcome =
-                    block_on(async { conn.statement(sql).await.map(StatementOutcome::from) })
-                        .map_err(PyHdbError::from)?;
-                drop(guard);
-                let rs = outcome.into_result_set()?;
-                Ok(PyRecordBatchReader::from_resultset(rs, batch_size))
-            }
-            ConnectionInner::Disconnected => {
-                Err(PyHdbError::operational("connection is closed").into())
-            }
-        }
+        let executed = blocking(py, self.session.execute(sql, None))?;
+        let Some(result_set) = executed.outcome.into_result_set()? else {
+            return Ok(PyRecordBatchReader::empty());
+        };
+        let slot = self
+            .session
+            .open_result(OpenResult::rows(result_set, executed.statement))?;
+        Ok(PyRecordBatchReader::from_slot(
+            Arc::new(slot),
+            PyArrowConfig::batch_config(config),
+        )?)
     }
 
     /// Get prepared statement cache statistics.
@@ -782,8 +552,7 @@ impl PyConnection {
     ///     print(f"Size: {stats.size}/{stats.capacity}")
     ///     ```
     fn cache_stats(&self) -> PyCacheStats {
-        let cache = self.stmt_cache.lock();
-        cache.stats().into()
+        self.session.cache_stats().into()
     }
 
     /// Clear the prepared statement cache.
@@ -791,8 +560,7 @@ impl PyConnection {
     /// Drops all cached prepared statements. Useful after schema changes
     /// or to free server resources.
     fn clear_cache(&self) {
-        let evicted = self.stmt_cache.lock().clear();
-        drop(evicted);
+        self.session.clear_cache();
     }
 
     // Context manager protocol
@@ -802,39 +570,34 @@ impl PyConnection {
 
     fn __exit__(
         &self,
+        py: Python<'_>,
         _exc_type: Option<&Bound<'_, PyAny>>,
         _exc_val: Option<&Bound<'_, PyAny>>,
         _exc_tb: Option<&Bound<'_, PyAny>>,
     ) -> bool {
-        self.close();
+        self.close(py);
         false
     }
 
     fn __repr__(&self) -> String {
-        let conn_state = if self.is_connected() {
+        let state = if self.is_connected() {
             "connected"
         } else {
             "closed"
         };
-        let cache_stats = self.stmt_cache.lock().stats();
+        let cache = self.session.cache_stats();
         format!(
-            "Connection(state={conn_state}, autocommit={}, cache_size={}/{})",
-            self.autocommit, cache_stats.size, cache_stats.capacity
+            "Connection(state={state}, autocommit={}, cache_size={}/{})",
+            self.autocommit(),
+            cache.size,
+            cache.capacity
         )
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::assert_matches;
-
     use super::*;
-
-    #[test]
-    fn test_connection_inner_disconnected() {
-        let inner = ConnectionInner::Disconnected;
-        assert_matches!(inner, ConnectionInner::Disconnected);
-    }
 
     #[test]
     fn test_py_cache_stats_from_cache_statistics() {
@@ -891,39 +654,5 @@ mod tests {
         let cloned = stats.clone();
         assert_eq!(cloned.size, stats.size);
         assert_eq!(cloned.capacity, stats.capacity);
-    }
-
-    #[test]
-    fn test_from_parts() {
-        let inner = Arc::new(Mutex::new(ConnectionInner::Disconnected));
-        let cache = Mutex::new(PreparedStatementCache::new(16));
-        let conn = PyConnection::from_parts(inner, false, cache);
-
-        assert!(!conn.autocommit);
-        assert!(!conn.is_connected());
-    }
-
-    #[test]
-    fn test_application_metadata_on_disconnected() {
-        let inner = Arc::new(Mutex::new(ConnectionInner::Disconnected));
-        let cache = Mutex::new(PreparedStatementCache::new(16));
-        let conn = PyConnection::from_parts(inner, true, cache);
-
-        assert!(conn.set_application("test").is_err());
-        assert!(conn.set_application_user("test").is_err());
-        assert!(conn.set_application_version("1.0").is_err());
-        assert!(conn.set_application_source("test.py").is_err());
-        assert!(conn.client_info().is_err());
-    }
-
-    #[test]
-    fn test_connection_statistics_on_disconnected() {
-        let inner = Arc::new(Mutex::new(ConnectionInner::Disconnected));
-        let cache = Mutex::new(PreparedStatementCache::new(16));
-        let conn = PyConnection::from_parts(inner, true, cache);
-
-        assert!(conn.connection_id().is_err());
-        assert!(conn.server_memory_usage().is_err());
-        assert!(conn.server_processing_time().is_err());
     }
 }

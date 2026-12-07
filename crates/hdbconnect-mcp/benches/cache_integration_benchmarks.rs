@@ -1,9 +1,16 @@
 //! Cache integration benchmarks for Phase 3.4
 //!
 //! Measures cache performance in the context of server tools:
-//! - cached_or_fetch helper latency (hit vs miss)
+//! - `cached_or_fetch` helper latency (hit vs miss)
 //! - Cache lookup overhead on hot path
-//! - Concurrent access patterns with RwLock contention
+//! - Concurrent access patterns with `RwLock` contention
+
+#![expect(
+    clippy::unwrap_used,
+    clippy::significant_drop_tightening,
+    missing_docs,
+    reason = "benchmark setup; criterion macros generate undocumented items"
+)]
 
 use std::future::Future;
 use std::hint::black_box;
@@ -75,10 +82,10 @@ where
     Fut: Future<Output = Result<T, String>>,
 {
     // 1. Try cache first
-    if let Ok(Some(data)) = cache.get(key).await {
-        if let Ok(value) = serde_json::from_slice::<T>(&data) {
-            return Ok(value);
-        }
+    if let Ok(Some(data)) = cache.get(key).await
+        && let Ok(value) = serde_json::from_slice::<T>(&data)
+    {
+        return Ok(value);
     }
 
     // 2. Fetch from source
@@ -289,6 +296,7 @@ fn bench_cache_lookup_overhead(c: &mut Criterion) {
     group.finish();
 }
 
+#[expect(clippy::too_many_lines, reason = "one benchmark group with many cases")]
 fn bench_concurrent_cache_access(c: &mut Criterion) {
     let mut group = c.benchmark_group("concurrent_cache_access");
     group.sample_size(30);

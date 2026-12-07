@@ -6,11 +6,14 @@ use serde::Deserialize;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 pub enum OneOrMany {
+    /// A single string.
     One(String),
+    /// A list of strings.
     Many(Vec<String>),
 }
 
 impl OneOrMany {
+    /// Whether `value` is the string or one of the list.
     pub fn contains(&self, value: &str) -> bool {
         match self {
             Self::One(s) => s == value,
@@ -18,6 +21,7 @@ impl OneOrMany {
         }
     }
 
+    /// The values as a list.
     pub fn to_vec(&self) -> Vec<String> {
         match self {
             Self::One(s) => vec![s.clone()],
@@ -29,15 +33,22 @@ impl OneOrMany {
 /// Standard JWT claims we validate
 #[derive(Debug, Clone, Deserialize)]
 pub struct StandardClaims {
+    /// Subject: the identifier of the user at the issuer.
     pub sub: String,
+    /// Issuer of the token.
     pub iss: String,
+    /// Audiences the token is meant for.
     #[serde(default)]
     pub aud: Option<OneOrMany>,
+    /// Expiry as seconds since the Unix epoch.
     pub exp: i64,
+    /// Time before which the token is not valid, in Unix seconds.
     #[serde(default)]
     pub nbf: Option<i64>,
+    /// Issue time in Unix seconds.
     #[serde(default)]
     pub iat: Option<i64>,
+    /// Unique token identifier.
     #[serde(default)]
     pub jti: Option<String>,
 }
@@ -45,12 +56,16 @@ pub struct StandardClaims {
 /// Custom claims we extract
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct CustomClaims {
+    /// Tenant the user belongs to; selects the tenant schema.
     #[serde(default)]
     pub tenant_id: Option<String>,
+    /// Roles used for permission checks.
     #[serde(default)]
     pub roles: Vec<String>,
+    /// Email address of the user.
     #[serde(default)]
     pub email: Option<String>,
+    /// Display name of the user.
     #[serde(default)]
     pub name: Option<String>,
 }
@@ -58,8 +73,10 @@ pub struct CustomClaims {
 /// Complete JWT payload
 #[derive(Debug, Clone, Deserialize)]
 pub struct JwtClaims {
+    /// Registered claims.
     #[serde(flatten)]
     pub standard: StandardClaims,
+    /// Claims this server interprets.
     #[serde(flatten)]
     pub custom: CustomClaims,
 }
@@ -82,6 +99,7 @@ pub struct AuthenticatedUser {
 }
 
 impl AuthenticatedUser {
+    /// The user described by validated `claims`, bound to `tenant_schema`.
     pub fn from_claims(claims: &JwtClaims, tenant_schema: Option<String>) -> Self {
         Self {
             sub: claims.standard.sub.clone(),
@@ -93,6 +111,7 @@ impl AuthenticatedUser {
         }
     }
 
+    /// Whether the token grants `role`.
     pub fn has_role(&self, role: &str) -> bool {
         self.roles.iter().any(|r| r == role)
     }
@@ -172,7 +191,7 @@ mod tests {
         let claims: JwtClaims = serde_json::from_str(json).unwrap();
         assert_eq!(claims.standard.sub, "user123");
         assert!(claims.custom.tenant_id.is_none());
-        assert!(claims.custom.roles.is_empty());
+        assert_eq!(claims.custom.roles, [] as [String; 0]);
     }
 
     #[test]

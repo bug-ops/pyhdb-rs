@@ -175,8 +175,9 @@ STRING: Final[_TypeObject] = _TypeObject(8, 9, 10, 11, 25, 26, 51, 52, 55, 29)
 # Binary types: BINARY, VARBINARY, BLOB
 BINARY: Final[_TypeObject] = _TypeObject(12, 13, 27)
 
-# Numeric types: TINYINT, SMALLINT, INT, BIGINT, REAL, DOUBLE, DECIMAL, SMALLDECIMAL
-NUMBER: Final[_TypeObject] = _TypeObject(1, 2, 3, 4, 6, 7, 5, 47)
+# Numeric types: TINYINT, SMALLINT, INT, BIGINT, REAL, DOUBLE, DECIMAL, SMALLDECIMAL,
+# and FIXED16, FIXED8, FIXED12, the wire formats of DECIMAL columns
+NUMBER: Final[_TypeObject] = _TypeObject(1, 2, 3, 4, 6, 7, 5, 47, 76, 81, 82)
 
 # Date/time types: DATE, TIME, TIMESTAMP, SECONDDATE, DAYDATE, SECONDTIME, LONGDATE
 DATETIME: Final[_TypeObject] = _TypeObject(14, 15, 16, 61, 62, 63, 64)

@@ -208,10 +208,17 @@ SC-001 and SC-002 need confirmation against a live HANA instance, including one 
 - Build catalog queries from unvalidated, unescaped input
 - Commit credentials or connection details
 
-## 9. Open Questions
+## 9. Resolved Questions
 
-- [NEEDS CLARIFICATION: Extend `list_tables` and `describe_table` to cover views, or add separate view tools? Recommended: extend, since `table_type` already anticipates views.]
-- [NEEDS CLARIFICATION: How is truncation (FR-007) reported? A wrapper around the current list result is a breaking change, acceptable before 1.0 only if approved.]
-- [NEEDS CLARIFICATION: Should system schemas (`SYS`, `_SYS_*` other than `_SYS_BIC`) be hidden by default when no filter is configured? Recommended: no, the filter alone decides.]
-- [NEEDS CLARIFICATION: Must calculation views be distinguishable from SQL views in listings? Recommended: yes if the catalog provides the distinction at no extra query cost.]
-- [NEEDS CLARIFICATION: Is a live HANA instance with calculation views available for verification?]
+- `list_tables` and `describe_table` cover views; `list_schemas` is added (approved).
+- List results are objects with `truncated` (approved breaking change).
+- The schema filter alone decides which system schemas are visible.
+- `kind` distinguishes tables from views; `table_type` carries the catalog view type.
+
+## 10. Open Questions
+
+- Not verified against a live HANA, including activated calculation views, SC-001 and SC-002 (#354).
+
+## 11. Deviations
+
+- Schema lists are not cached; FR-008 is met for relations and columns only.

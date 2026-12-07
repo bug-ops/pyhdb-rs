@@ -89,7 +89,9 @@ impl QueryGuard {
 /// Error type returned by [`QueryGuard::execute_with_error`].
 #[derive(Debug)]
 pub enum ExecuteError<E> {
+    /// The operation exceeded the allowed time.
     Timeout(Duration),
+    /// The operation itself failed.
     Query(E),
 }
 
@@ -162,7 +164,7 @@ mod tests {
 
     #[test]
     fn test_query_guard_schema_validation() {
-        let denied: HashSet<String> = ["SYS"].iter().map(|s| (*s).to_string()).collect();
+        let denied: HashSet<String> = std::iter::once("SYS".to_string()).collect();
         let guard = QueryGuard::new(
             Duration::from_secs(30),
             SchemaFilter::Blacklist(denied),
@@ -264,9 +266,7 @@ mod tests {
         let guard = QueryGuard::new(Duration::from_secs(5), SchemaFilter::AllowAll, None);
 
         let result: Result<i32, ExecuteError<std::io::Error>> = guard
-            .execute_with_error(async {
-                Err::<i32, _>(std::io::Error::new(std::io::ErrorKind::Other, "test error"))
-            })
+            .execute_with_error(async { Err::<i32, _>(std::io::Error::other("test error")) })
             .await;
 
         assert!(result.is_err());
@@ -285,7 +285,7 @@ mod tests {
 
     #[test]
     fn test_execute_error_display_query() {
-        let io_err = std::io::Error::new(std::io::ErrorKind::Other, "test error");
+        let io_err = std::io::Error::other("test error");
         let err: ExecuteError<std::io::Error> = ExecuteError::Query(io_err);
         let display = format!("{err}");
         assert!(display.contains("test error"));
@@ -299,7 +299,7 @@ mod tests {
 
     #[test]
     fn test_execute_error_source_query() {
-        let io_err = std::io::Error::new(std::io::ErrorKind::Other, "test error");
+        let io_err = std::io::Error::other("test error");
         let err: ExecuteError<std::io::Error> = ExecuteError::Query(io_err);
         assert!(std::error::Error::source(&err).is_some());
     }

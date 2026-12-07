@@ -56,7 +56,7 @@ fn process_results(result_set: hdbconnect::ResultSet) -> Result<()> {
     ]));
 
     let config = BatchConfig::default();
-    let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config);
+    let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config)?;
 
     for row in result_set {
         if let Some(batch) = processor.process_row(&row?)? {
@@ -231,12 +231,11 @@ Enable optional features in `Cargo.toml`:
 
 ```toml
 [dependencies]
-hdbconnect-arrow = { version = "0.5", features = ["async", "test-utils", "profiling"] }
+hdbconnect-arrow = { version = "0.5", features = ["test-utils", "profiling"] }
 ```
 
 | Feature | Description | Default |
 |---------|-------------|---------|
-| `async` | Async support via `hdbconnect_async` | No |
 | `test-utils` | Expose `MockRow`/`MockRowBuilder` for testing | No |
 | `profiling` | dhat heap profiler integration for performance analysis | No |
 
@@ -256,16 +255,19 @@ hdbconnect-arrow = { version = "0.5", features = ["async", "test-utils", "profil
 | BIGINT | Int64 | |
 | REAL | Float32 | |
 | DOUBLE | Float64 | |
-| DECIMAL(p,s) | Decimal128(p,s) | Full precision preserved |
-| CHAR, VARCHAR | Utf8 | |
-| NCHAR, NVARCHAR | Utf8 | Unicode strings |
+| DECIMAL(p,s), FIXED8/12/16 | Decimal128(p,s) | |
+| DECIMAL, SMALLDECIMAL (floating) | Decimal256(76,38) | Not readable by Polars; `CAST` to `DECIMAL(p,s)` |
+| CHAR, VARCHAR, NCHAR, NVARCHAR, NSTRING | Utf8 | |
+| BINARY, VARBINARY, BSTRING | Binary | |
 | CLOB, NCLOB | LargeUtf8 | Large text |
-| BLOB | LargeBinary | Large binary |
-| DATE | Date32 | Days since epoch |
-| TIME | Time64(Nanosecond) | |
-| TIMESTAMP | Timestamp(Nanosecond) | |
+| BLOB, BINTEXT | LargeBinary | Large binary |
+| DAYDATE | Date32 | Days since epoch |
+| SECONDTIME | Time64(Nanosecond) | |
+| SECONDDATE, LONGDATE | Timestamp(Nanosecond) | Out-of-range values are errors |
 | BOOLEAN | Boolean | |
 | GEOMETRY, POINT | Binary | WKB format |
+
+Conversions are exact or fail: a decimal that does not fit the column's precision and scale, or a non-string value in a string column, returns an error.
 
 </details>
 

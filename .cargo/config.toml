@@ -1,0 +1,3 @@
+[build]
+# Warnings fail local builds as they do in CI; override with `--config build.warnings="warn"`.
+warnings = "deny"

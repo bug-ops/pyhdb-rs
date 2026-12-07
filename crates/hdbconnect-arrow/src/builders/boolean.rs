@@ -253,7 +253,7 @@ mod tests {
     #[test]
     fn test_boolean_builder_debug() {
         let builder = BooleanBuilderWrapper::new(10);
-        let debug_str = format!("{:?}", builder);
+        let debug_str = format!("{builder:?}");
         assert!(debug_str.contains("BooleanBuilderWrapper"));
     }
 

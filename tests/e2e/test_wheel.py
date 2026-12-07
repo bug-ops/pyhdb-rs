@@ -42,7 +42,7 @@ def raises(call, error=Exception):
 
 def run(url: str, script: str, *, stdout: str | None = None, stderr: str | None = None) -> None:
     result = subprocess.run(
-        [sys.executable, "-u", "-c", PRELUDE + textwrap.dedent(script)],
+        [sys.executable, "-P", "-u", "-c", PRELUDE + textwrap.dedent(script)],
         # faulthandler prints the Python stacks when the interpreter dies from a signal.
         env={**os.environ, "STANDIN_URL": url, "PYTHONFAULTHANDLER": "1", "RUST_BACKTRACE": "1"},
         capture_output=True,

@@ -26,7 +26,7 @@ async def basic_pool():
 
     async with pool.acquire() as conn:
         reader = await conn.execute_arrow("SELECT * FROM DUMMY")
-        df = pl.from_arrow(reader)
+        df = pl.DataFrame(reader)
         print(df)
 
     status = pool.status
@@ -76,7 +76,7 @@ async def pool_with_network_group():
                FROM SYS.M_SERVICES
                WHERE SERVICE_NAME = 'indexserver'"""
         )
-        df = pl.from_arrow(reader)
+        df = pl.DataFrame(reader)
         print("Connected to HANA cluster:")
         print(df)
 
@@ -102,7 +102,7 @@ async def concurrent_queries():
                     FROM SYS.TABLES
                     WHERE SCHEMA_NAME = '{schema}'"""
             )
-            return pl.from_arrow(reader)
+            return pl.DataFrame(reader)
 
     # Run queries concurrently
     schemas = ["SYS", "SYSTEM", "_SYS_BIC"]

@@ -7,19 +7,15 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use pyo3::prelude::*;
 use pyo3::types::PyList;
-use tokio::sync::Mutex as TokioMutex;
 
-use super::common::{ConnectionState, execute_statement_impl};
-use super::connection::{AsyncConnectionInner, SharedAsyncConnection};
-use super::pool::PooledObject;
-use crate::cursor::state::ColumnDescription;
+use super::future_into_py;
+use super::session_source::SessionSource;
+use crate::cursor::description::ColumnDescription;
 use crate::error::PyHdbError;
-use crate::statement::{StatementOutcome, build_description};
-
-enum CursorConnection {
-    Direct(SharedAsyncConnection),
-    Pooled(Arc<TokioMutex<Option<PooledObject>>>),
-}
+use crate::session::{Executed, Session};
+use crate::statement::{StatementOutcome, build_description, description_list};
+use crate::types::params::{ParameterBatch, ParameterRow};
+use crate::utils::procedure_call;
 
 /// What the cursor remembers about the last executed statement.
 struct LastStatement {
@@ -36,25 +32,31 @@ impl Default for LastStatement {
     }
 }
 
-impl From<StatementOutcome> for LastStatement {
-    fn from(outcome: StatementOutcome) -> Self {
-        match outcome {
-            StatementOutcome::Rows(rs) => Self {
-                description: Some(build_description(&rs)),
-                ..Self::default()
-            },
-            StatementOutcome::RowCount(rowcount) => Self {
-                rowcount,
-                ..Self::default()
-            },
-            StatementOutcome::Multiple(_) => Self::default(),
-        }
+/// Remember the outcome, discarding any result set so the statement can be reused.
+fn settle(session: &Session, executed: Executed) -> LastStatement {
+    let Executed { outcome, statement } = executed;
+    let last = match &outcome {
+        StatementOutcome::Rows(result_set) => LastStatement {
+            description: Some(build_description(result_set)),
+            ..LastStatement::default()
+        },
+        StatementOutcome::RowCount(rowcount) => LastStatement {
+            rowcount: *rowcount,
+            ..LastStatement::default()
+        },
+        StatementOutcome::Success | StatementOutcome::Multiple(_) => LastStatement::default(),
+    };
+    drop(outcome);
+    if let Some(statement) = statement {
+        session.check_in(statement);
     }
+    last
 }
 
-#[pyclass(name = "AsyncCursor", module = "hdbconnect.aio")]
+/// Cursor of the async API.
+#[pyclass(name = "AsyncCursor", module = "pyhdb_rs._core")]
 pub struct AsyncPyCursor {
-    connection: CursorConnection,
+    source: SessionSource,
     last: Arc<Mutex<LastStatement>>,
     #[pyo3(get, set)]
     arraysize: usize,
@@ -70,80 +72,31 @@ impl std::fmt::Debug for AsyncPyCursor {
 }
 
 impl AsyncPyCursor {
-    pub fn new(connection: SharedAsyncConnection) -> Self {
+    pub(crate) fn new(source: SessionSource) -> Self {
         Self {
-            connection: CursorConnection::Direct(connection),
+            source,
             last: Arc::default(),
             arraysize: 1,
         }
     }
 
-    pub fn from_pooled(pooled: Arc<TokioMutex<Option<PooledObject>>>) -> Self {
-        Self {
-            connection: CursorConnection::Pooled(pooled),
-            last: Arc::default(),
-            arraysize: 1,
-        }
+    fn reset(&self) {
+        *self.last.lock() = LastStatement::default();
     }
-}
 
-impl AsyncPyCursor {
-    /// Execute a statement and remember its description and row count.
-    fn run<'py>(&self, py: Python<'py>, sql: String) -> PyResult<Bound<'py, PyAny>> {
+    fn run<'py>(
+        &self,
+        py: Python<'py>,
+        sql: String,
+        parameters: Option<ParameterRow>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let last = Arc::clone(&self.last);
-        match &self.connection {
-            CursorConnection::Direct(conn) => {
-                let connection = Arc::clone(conn);
-                crate::async_support::future_into_py(py, async move {
-                    let mut conn_guard = connection.lock().await;
-                    match &mut *conn_guard {
-                        AsyncConnectionInner::Connected { connection } => {
-                            let outcome = execute_statement_impl(connection, &sql).await?;
-                            *last.lock() = outcome.into();
-                            Ok(())
-                        }
-                        AsyncConnectionInner::Disconnected => Err(ConnectionState::Closed.into()),
-                    }
-                })
-            }
-            CursorConnection::Pooled(pooled) => {
-                let pooled = Arc::clone(pooled);
-                crate::async_support::future_into_py(py, async move {
-                    let mut guard = pooled.lock().await;
-                    let obj = guard
-                        .as_mut()
-                        .ok_or_else(|| ConnectionState::ReturnedToPool.into_error())?;
-                    let outcome = execute_statement_impl(&obj.connection, &sql).await?;
-                    *last.lock() = outcome.into();
-                    Ok(())
-                })
-            }
-        }
+        self.source.run(py, |lease| async move {
+            let executed = lease.session.execute(&sql, parameters.as_ref()).await?;
+            *last.lock() = settle(&lease.session, executed);
+            Ok(())
+        })
     }
-}
-
-/// Validate procedure name for safety and correctness.
-fn validate_procedure_name(name: &str) -> PyResult<()> {
-    if name.is_empty() {
-        return Err(PyHdbError::programming("procedure name cannot be empty").into());
-    }
-
-    // Basic validation: allow alphanumeric, underscores, dots (for schema.procedure)
-    // and reject SQL injection patterns
-    let is_valid = name
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '$' || c == '#');
-
-    if !is_valid {
-        return Err(PyHdbError::programming(format!("invalid procedure name: {name}")).into());
-    }
-
-    // Check for consecutive dots or starting/ending with dot
-    if name.starts_with('.') || name.ends_with('.') || name.contains("..") {
-        return Err(PyHdbError::programming(format!("invalid procedure name: {name}")).into());
-    }
-
-    Ok(())
 }
 
 #[pymethods]
@@ -154,29 +107,15 @@ impl AsyncPyCursor {
     }
 
     #[getter]
-    fn description<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        match self.last.lock().description.as_deref() {
-            Some(descs) => {
-                let rows: Vec<_> = descs
-                    .iter()
-                    .map(|col| {
-                        (
-                            col.name.clone(),
-                            col.type_code,
-                            col.display_size,
-                            col.internal_size,
-                            col.precision,
-                            col.scale,
-                            col.nullable,
-                        )
-                    })
-                    .collect();
-                Ok(PyList::new(py, rows)?.into_any())
-            }
-            None => Ok(py.None().into_bound(py)),
-        }
+    fn description<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyList>>> {
+        let last = self.last.lock();
+        last.description
+            .as_deref()
+            .map(|columns| description_list(py, columns))
+            .transpose()
     }
 
+    /// Execute a statement, binding `parameters` to its `?` placeholders.
     #[pyo3(signature = (sql, parameters=None))]
     fn execute<'py>(
         &self,
@@ -184,65 +123,77 @@ impl AsyncPyCursor {
         sql: String,
         parameters: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        *self.last.lock() = LastStatement::default();
-        if parameters.is_some() {
-            return Err(PyHdbError::not_supported(
-                "parameterized queries are not supported in async cursor; \
-                 use connection.execute_arrow() or construct SQL directly",
-            )
-            .into());
-        }
-        self.run(py, sql)
+        self.reset();
+        let row = parameters.map(ParameterRow::from_python).transpose()?;
+        self.run(py, sql, row)
     }
 
-    /// Call a stored database procedure (async).
+    /// Execute a statement once per row of `seq_of_parameters`, as one batch.
     ///
-    /// Note: Parameters not supported in async cursor.
-    /// Use `connection.execute_arrow()` for data retrieval.
+    /// Without a sequence the statement is executed once. `rowcount` is the number of
+    /// affected rows.
+    #[pyo3(signature = (sql, seq_of_parameters=None))]
+    fn executemany<'py>(
+        &self,
+        py: Python<'py>,
+        sql: String,
+        seq_of_parameters: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        self.reset();
+        let Some(sequence) = seq_of_parameters else {
+            return self.run(py, sql, None);
+        };
+        let batch = ParameterBatch::from_python(sequence)?;
+        let last = Arc::clone(&self.last);
+        self.source.run(py, |lease| async move {
+            let executed = lease.session.execute_batch(&sql, &batch).await?;
+            *last.lock() = settle(&lease.session, executed);
+            Ok(())
+        })
+    }
+
+    /// Call a stored database procedure.
     ///
-    /// Args:
-    ///     procname: Procedure name
-    ///     parameters: Not supported, raises `NotSupportedError`
-    ///
-    /// Returns:
-    ///     None (parameters not supported)
+    /// Resolves to the input parameters unchanged. Result sets are not accessible, so
+    /// `description` stays `None`.
     ///
     /// Raises:
-    ///     `NotSupportedError`: If parameters provided
-    ///     `ProgrammingError`: If procedure name is invalid
+    ///     `ProgrammingError`: If the procedure name is invalid
     #[pyo3(signature = (procname, parameters=None))]
     fn callproc<'py>(
         &self,
         py: Python<'py>,
         procname: &str,
-        parameters: Option<&Bound<'py, PyAny>>,
+        parameters: Option<Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        *self.last.lock() = LastStatement::default();
-        if parameters.is_some() {
-            return Err(PyHdbError::not_supported(
-                "parameterized procedures are not supported in async cursor; \
-                 use connection.execute_arrow() or construct SQL directly",
-            )
-            .into());
-        }
-
-        validate_procedure_name(procname)?;
-        self.run(py, format!("CALL {procname}()"))
+        self.reset();
+        let (sql, row) = procedure_call(procname, parameters.as_ref())?;
+        let inputs = parameters.map(Bound::unbind);
+        let last = Arc::clone(&self.last);
+        self.source.run(py, |lease| async move {
+            let executed = lease.session.execute(&sql, row.as_ref()).await?;
+            *last.lock() = LastStatement {
+                description: None,
+                ..settle(&lease.session, executed)
+            };
+            Ok(inputs)
+        })
     }
 
     /// Skip to next result set.
     ///
     /// Returns:
-    ///     False (stub implementation)
-    // PyO3 #[pymethods] cannot be const fn; clippy suggestion not applicable.
-    #[allow(clippy::unused_self, clippy::missing_const_for_fn)]
+    ///     False (multiple result sets are not supported)
+    #[expect(
+        clippy::unused_self,
+        clippy::missing_const_for_fn,
+        reason = "Python method"
+    )]
     fn nextset(&self) -> bool {
-        // MVP: stub implementation - multiple result sets deferred to Phase 4
         false
     }
 
-    // PyO3 requires &self for Python method binding; returns NotSupportedError.
-    #[allow(clippy::unused_self)]
+    #[expect(clippy::unused_self, reason = "Python method")]
     fn fetchone(&self) -> PyResult<()> {
         Err(
             PyHdbError::not_supported("fetchone() not supported; use connection.execute_arrow()")
@@ -250,18 +201,17 @@ impl AsyncPyCursor {
         )
     }
 
-    // PyO3 requires &self for Python method binding; returns NotSupportedError.
-    #[allow(clippy::unused_self)]
-    #[pyo3(signature = (_size=None))]
-    fn fetchmany(&self, _size: Option<usize>) -> PyResult<()> {
+    #[expect(clippy::unused_self, reason = "Python method")]
+    #[pyo3(signature = (size=None))]
+    fn fetchmany(&self, size: Option<i64>) -> PyResult<()> {
+        let _ = size;
         Err(
             PyHdbError::not_supported("fetchmany() not supported; use connection.execute_arrow()")
                 .into(),
         )
     }
 
-    // PyO3 requires &self for Python method binding; returns NotSupportedError.
-    #[allow(clippy::unused_self)]
+    #[expect(clippy::unused_self, reason = "Python method")]
     fn fetchall(&self) -> PyResult<()> {
         Err(
             PyHdbError::not_supported("fetchall() not supported; use connection.execute_arrow()")
@@ -269,43 +219,46 @@ impl AsyncPyCursor {
         )
     }
 
-    fn close(&mut self) {
-        *self.last.lock() = LastStatement::default();
+    fn close(&self) {
+        self.reset();
     }
 
-    // PyO3 requires &self for Python __aiter__ protocol binding.
-    #[allow(clippy::unused_self)]
-    fn __aiter__(slf: Py<Self>) -> Py<Self> {
+    const fn __aiter__(slf: Py<Self>) -> Py<Self> {
         slf
     }
 
-    // PyO3 requires &self for Python __anext__ protocol binding.
-    #[allow(clippy::unused_self)]
-    fn __anext__(&self) -> Option<()> {
-        None
+    // ASSUMPTION: iteration fails like `fetchone` rather than looking like an empty result.
+    #[expect(clippy::unused_self, reason = "Python method")]
+    fn __anext__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        future_into_py(py, async {
+            Err::<(), _>(
+                PyHdbError::not_supported(
+                    "async iteration not supported; use connection.execute_arrow()",
+                )
+                .into(),
+            )
+        })
     }
 
-    // PyO3 requires &self for Python __aenter__ protocol binding.
-    #[allow(clippy::unused_self)]
-    fn __aenter__(slf: Py<Self>) -> Py<Self> {
-        slf
+    fn __aenter__(slf: Py<Self>, py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
+        future_into_py(py, async move { Ok(slf) })
     }
 
     fn __aexit__<'py>(
-        &mut self,
+        &self,
         py: Python<'py>,
         _exc_type: Option<&Bound<'py, PyAny>>,
         _exc_val: Option<&Bound<'py, PyAny>>,
         _exc_tb: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         self.close();
-        crate::async_support::future_into_py(py, async move { Ok(false) })
+        future_into_py(py, async move { Ok(false) })
     }
 
     fn __repr__(&self) -> String {
         format!(
             "AsyncCursor(rowcount={}, arraysize={})",
-            self.last.lock().rowcount,
+            self.rowcount(),
             self.arraysize
         )
     }

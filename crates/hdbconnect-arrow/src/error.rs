@@ -58,6 +58,14 @@ pub(crate) enum ErrorKind {
     #[error("decimal overflow: precision {precision}, scale {scale}")]
     DecimalOverflow { precision: u8, scale: i8 },
 
+    /// Decimal value has more fractional digits than the column holds.
+    #[error("decimal scale loss: precision {precision}, scale {scale}")]
+    DecimalScaleLoss { precision: u8, scale: i8 },
+
+    /// An Arrow type without a HANA value builder.
+    #[error("unsupported Arrow type: {0:?}")]
+    UnsupportedArrowType(arrow_schema::DataType),
+
     /// Error from Arrow library operations.
     #[error("arrow error")]
     Arrow(
@@ -147,6 +155,22 @@ impl ArrowConversionError {
         }
     }
 
+    /// Create error for a decimal that would lose fractional digits.
+    #[must_use]
+    pub const fn decimal_scale_loss(precision: u8, scale: i8) -> Self {
+        Self {
+            kind: ErrorKind::DecimalScaleLoss { precision, scale },
+        }
+    }
+
+    /// Create error for an Arrow type without a builder.
+    #[must_use]
+    pub const fn unsupported_arrow_type(data_type: arrow_schema::DataType) -> Self {
+        Self {
+            kind: ErrorKind::UnsupportedArrowType(data_type),
+        }
+    }
+
     /// Create error for LOB streaming failure.
     #[must_use]
     pub fn lob_streaming(message: impl Into<String>) -> Self {
@@ -193,6 +217,18 @@ impl ArrowConversionError {
     #[must_use]
     pub const fn is_value_conversion(&self) -> bool {
         matches!(self.kind, ErrorKind::ValueConversion { .. })
+    }
+
+    /// Returns true if a decimal had more fractional digits than its column.
+    #[must_use]
+    pub const fn is_decimal_scale_loss(&self) -> bool {
+        matches!(self.kind, ErrorKind::DecimalScaleLoss { .. })
+    }
+
+    /// Returns true if a schema field has an Arrow type without a builder.
+    #[must_use]
+    pub const fn is_unsupported_arrow_type(&self) -> bool {
+        matches!(self.kind, ErrorKind::UnsupportedArrowType(_))
     }
 
     /// Returns true if this is a decimal overflow error.
@@ -258,7 +294,7 @@ impl ArrowConversionError {
     /// }
     /// ```
     #[must_use]
-    #[allow(clippy::match_same_arms)]
+    #[expect(clippy::match_same_arms, reason = "arms are grouped by error category")]
     pub const fn is_recoverable(&self) -> bool {
         match &self.kind {
             // Configuration/data errors - not recoverable
@@ -266,6 +302,8 @@ impl ArrowConversionError {
             ErrorKind::SchemaMismatch { .. } => false,
             ErrorKind::ValueConversion { .. } => false,
             ErrorKind::DecimalOverflow { .. } => false,
+            ErrorKind::DecimalScaleLoss { .. } => false,
+            ErrorKind::UnsupportedArrowType(_) => false,
             ErrorKind::InvalidPrecision(_) => false,
             ErrorKind::InvalidScale(_) => false,
 
@@ -290,6 +328,7 @@ impl ArrowConversionError {
         matches!(
             &self.kind,
             ErrorKind::UnsupportedType { .. }
+                | ErrorKind::UnsupportedArrowType(_)
                 | ErrorKind::SchemaMismatch { .. }
                 | ErrorKind::InvalidPrecision(_)
                 | ErrorKind::InvalidScale(_)
@@ -303,7 +342,9 @@ impl ArrowConversionError {
     pub const fn is_data_error(&self) -> bool {
         matches!(
             &self.kind,
-            ErrorKind::ValueConversion { .. } | ErrorKind::DecimalOverflow { .. }
+            ErrorKind::ValueConversion { .. }
+                | ErrorKind::DecimalOverflow { .. }
+                | ErrorKind::DecimalScaleLoss { .. }
         )
     }
 }
@@ -617,7 +658,7 @@ mod tests {
 
     #[test]
     fn test_value_conversion_with_source() {
-        let source = std::io::Error::new(std::io::ErrorKind::Other, "parse failed");
+        let source = std::io::Error::other("parse failed");
         let err = ArrowConversionError::value_conversion_with_source("col1", "failed", source);
         assert!(err.is_value_conversion());
         assert!(err.is_data_error());

@@ -1,0 +1,1 @@
+DELETE FROM "S"."T" /* c */ WHERE ID = 1;

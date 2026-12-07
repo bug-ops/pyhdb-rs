@@ -2,19 +2,26 @@
 
 #[cfg(feature = "auth")]
 pub mod auth;
-#[cfg(feature = "cache")]
 pub mod cache;
+mod call;
+mod catalog;
 pub mod config;
 mod constants;
+mod drain;
 mod error;
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzzing;
 mod helpers;
+mod identifier;
 pub mod observability;
 mod pool;
 pub mod security;
 pub mod server;
+mod sql;
 pub mod transport;
+mod trust;
 pub mod types;
-mod validation;
 
 #[cfg(feature = "auth")]
 pub use auth::{
@@ -25,15 +32,18 @@ pub use auth::{
 #[cfg(all(feature = "auth", feature = "http"))]
 pub use auth::{AuthState, jwt_auth_middleware};
 #[cfg(feature = "cache")]
+#[cfg_attr(docsrs, doc(cfg(feature = "cache")))]
+pub use cache::InMemoryCache;
 pub use cache::{
     CacheBackend, CacheConfig, CacheError, CacheKey, CacheNamespace, CacheProvider, CacheResult,
-    CacheStats, CacheTtlConfig, InMemoryCache, NoopCache, TracedCache, create_cache,
+    CacheStats, CacheTtlConfig, NoopCache, TracedCache, create_cache,
 };
 pub use config::{
-    AllowedOperations, Config, ConfigBuilder, DmlConfig, DmlOperation, ProcedureConfig,
+    AllowedOperations, Config, ConfigBuilder, DmlConfig, DmlOperation, LogFilter, ProcedureConfig,
     TelemetryConfig, TransportConfig, TransportMode,
 };
-pub use error::{Error, Result};
+pub use error::{Cause, ConfigError, DriverError, Error, PoolError, Result, TransportError};
+pub use identifier::{CatalogName, Identifier, QualifiedName};
 pub use pool::{Pool, PooledConnection, close_pool, create_pool, install_crypto_provider};
 pub use security::{QueryGuard, SchemaFilter};
 pub use server::ServerHandler;

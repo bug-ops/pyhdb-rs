@@ -11,9 +11,12 @@ import json
 import os
 import queue
 import signal
+import socket
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -295,3 +298,201 @@ def test_tls_offers_post_quantum_key_exchange(tmp_path: Path) -> None:
             assert "error" in reply or reply["result"].get("isError"), reply
 
     assert X25519MLKEM768 in offered_key_shares(connect)
+
+
+def _free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return int(probe.getsockname()[1])
+
+
+def _http(
+    port: int,
+    path: str,
+    body: dict[str, Any] | None = None,
+    session: str = "",
+    host: str = "",
+) -> Any:
+    headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+    if session:
+        headers["Mcp-Session-Id"] = session
+    if host:
+        headers["Host"] = host
+    data = None if body is None else json.dumps({"jsonrpc": "2.0", **body}).encode()
+    request = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data, headers)
+    return urllib.request.urlopen(request, timeout=TIMEOUT)
+
+
+def _reply(response: Any) -> None:
+    """Read an event stream up to the reply to the request."""
+    for line in response:
+        if line.startswith(b"data:") and b'"id"' in line:
+            assert b'"error"' not in line, line
+            return
+    pytest.fail("no reply")
+
+
+INITIALIZE = {
+    "id": 1,
+    "method": "initialize",
+    "params": {
+        "protocolVersion": "2025-06-18",
+        "capabilities": {},
+        "clientInfo": {"name": "e2e", "version": "0"},
+    },
+}
+
+
+@contextlib.contextmanager
+def http_mcp(
+    tmp_path: Path, url: str, *flags: str, **env: str
+) -> Iterator[tuple[int, subprocess.Popen[bytes]]]:
+    """Run the binary with the HTTP transport and yield its port and process."""
+    assert BINARY is not None
+    port = _free_port()
+    stderr = tmp_path / "mcp.stderr"
+    arguments = ["--transport", "http", "--http-port", str(port), "--url", url, *flags]
+    with stderr.open("w") as sink:
+        process = subprocess.Popen([BINARY, *arguments], stderr=sink, env={**os.environ, **env})
+
+    def listening() -> bool:
+        if process.poll() is not None:
+            return True
+        with socket.socket() as probe:
+            return probe.connect_ex(("127.0.0.1", port)) == 0
+
+    try:
+        assert wait_for(listening)
+        if process.poll() is not None and "requires the 'http' feature" in stderr.read_text():
+            pytest.skip("binary built without the http feature")
+        yield port, process
+    finally:
+        process.kill()
+        process.wait()
+
+
+@pytest.mark.parametrize("allowed", [False, True])
+def test_foreign_host_header_needs_to_be_allowed(
+    standin: Server, tmp_path: Path, allowed: bool
+) -> None:
+    env = {"MCP_HTTP_ALLOWED_HOSTS": "mcp.example"} if allowed else {}
+    with http_mcp(tmp_path, standin.url, **env) as (port, _):
+        try:
+            with _http(port, "/mcp", INITIALIZE, host="mcp.example") as response:
+                status = response.status
+        except urllib.error.HTTPError as error:
+            status = error.code
+    assert status == (200 if allowed else 403)
+
+
+def test_metrics_count_requests_and_queries(standin: Server, tmp_path: Path) -> None:
+    with http_mcp(tmp_path, standin.url) as (port, _):
+        with _http(port, "/mcp", INITIALIZE) as response:
+            session = response.headers["Mcp-Session-Id"]
+            _reply(response)
+        _http(port, "/mcp", {"method": "notifications/initialized"}, session).close()
+        call = {
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "execute_sql", "arguments": {"sql": "SELECT * FROM ROWS_3"}},
+        }
+        with _http(port, "/mcp", call, session) as response:
+            _reply(response)
+        try:
+            with _http(port, "/metrics") as response:
+                metrics = response.read().decode()
+        except urllib.error.HTTPError:
+            pytest.skip("binary built without the metrics feature")
+    for series in (
+        'hdbconnect_mcp_requests_total{method="execute_sql"} 1',
+        'hdbconnect_mcp_query_rows_total{tool="execute_sql"} 3',
+        "hdbconnect_mcp_pool_wait_seconds",
+        "hdbconnect_mcp_pool_connections",
+    ):
+        assert series in metrics, metrics
+
+
+def test_execute_dml_is_recorded_as_a_query(standin: Server, tmp_path: Path) -> None:
+    with http_mcp(tmp_path, standin.url, *DML_FLAGS) as (port, _):
+        with _http(port, "/mcp", INITIALIZE) as response:
+            session = response.headers["Mcp-Session-Id"]
+            _reply(response)
+        _http(port, "/mcp", {"method": "notifications/initialized"}, session).close()
+        call = _tool_call(2, "execute_dml", sql="UPDATE T SET A = AFFECT_4 WHERE B = 1")
+        with _http(port, "/mcp", call, session) as response:
+            _reply(response)
+        try:
+            with _http(port, "/metrics") as response:
+                metrics = response.read().decode()
+        except urllib.error.HTTPError:
+            pytest.skip("binary built without the metrics feature")
+    assert 'hdbconnect_mcp_query_rows_total{tool="execute_dml"} 4' in metrics, metrics
+
+
+def _tool_call(request_id: int, tool: str, **arguments: object) -> dict[str, Any]:
+    params = {"name": tool, "arguments": arguments}
+    return {"id": request_id, "method": "tools/call", "params": params}
+
+
+def _executed(server: Server, sql: str) -> bool:
+    return any(entry.get("sql") == sql for entry in server.entries())
+
+
+def _committed(server: Server) -> bool:
+    return any((entry.get("sql") or "").lower() == "commit" for entry in server.entries()) or bool(
+        server.requests(MessageType.COMMIT)
+    )
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGUSR1"), reason="needs POSIX signals")
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
+def test_stdio_answers_requests_in_flight_at_shutdown(
+    standin: Server, tmp_path: Path, signum: signal.Signals
+) -> None:
+    sql = "UPDATE T SET A = AFFECT_1 WHERE SLEEP_3000 = 1"
+    with mcp(tmp_path, *DML_FLAGS, HANA_URL=standin.url) as client:
+        client.send(_tool_call(100, "execute_dml", sql=sql))
+        assert wait_for(lambda: _executed(standin, sql))
+        client.process.send_signal(signum)
+        time.sleep(0.5)
+        client.send(_tool_call(101, "ping"))
+        replies = {}
+        while len(replies) < 2:
+            line = client.lines.get(timeout=TIMEOUT)
+            assert line, f"server exited with replies {replies}"
+            message = json.loads(line)
+            replies[message["id"]] = message
+        assert client.process.wait(timeout=TIMEOUT) == 0
+    assert replies[100]["result"]["structuredContent"]["affected_rows"] == 1, replies
+    assert "shutting down" in replies[101]["error"]["message"], replies
+    assert _committed(standin)
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGUSR1"), reason="needs POSIX signals")
+def test_a_request_cut_off_at_shutdown_does_not_commit(standin: Server, tmp_path: Path) -> None:
+    sql = "UPDATE T SET A = AFFECT_1 WHERE SLEEP_13000 = 1"
+    flags = (*DML_FLAGS, "--query-timeout", "60")
+    with mcp(tmp_path, *flags, HANA_URL=standin.url) as client:
+        client.send(_tool_call(100, "execute_dml", sql=sql))
+        assert wait_for(lambda: _executed(standin, sql))
+        client.process.send_signal(signal.SIGTERM)
+        reply = json.loads(client.lines.get(timeout=TIMEOUT))
+        assert client.process.wait(timeout=TIMEOUT) == 0
+    assert "shutting down" in reply["error"]["message"], reply
+    assert not _committed(standin)
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGUSR1"), reason="needs POSIX signals")
+def test_http_answers_requests_in_flight_at_shutdown(standin: Server, tmp_path: Path) -> None:
+    sql = "SELECT * FROM ROWS_3 WHERE SLEEP_3000 = 1"
+    with http_mcp(tmp_path, standin.url) as (port, process):
+        with _http(port, "/mcp", INITIALIZE) as response:
+            session = response.headers["Mcp-Session-Id"]
+            _reply(response)
+        _http(port, "/mcp", {"method": "notifications/initialized"}, session).close()
+        call = _tool_call(2, "execute_sql", sql=sql)
+        with _http(port, "/mcp", call, session) as response:
+            assert wait_for(lambda: _executed(standin, sql))
+            process.send_signal(signal.SIGTERM)
+            _reply(response)
+        assert process.wait(timeout=TIMEOUT) == 0

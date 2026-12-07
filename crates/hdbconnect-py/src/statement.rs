@@ -1,8 +1,10 @@
 //! Interpretation of statement responses, shared by the sync and async APIs.
 
 use hdbconnect_async::{HdbResponse, HdbReturnValue, ResultSet};
+use pyo3::prelude::*;
+use pyo3::types::PyList;
 
-use crate::cursor::state::ColumnDescription;
+use crate::cursor::description::ColumnDescription;
 use crate::error::PyHdbError;
 use crate::runtime::InRuntime;
 
@@ -11,8 +13,10 @@ use crate::runtime::InRuntime;
 pub enum StatementOutcome {
     /// A query: exactly one result set.
     Rows(InRuntime<ResultSet>),
-    /// DML (affected rows) or DDL (`-1`, as PEP 249 requires for "undetermined").
+    /// DML: the affected rows.
     RowCount(i64),
+    /// DDL and other statements without a count.
+    Success,
     /// Procedure calls: any mix of result sets, counts and output parameters.
     Multiple(InRuntime<Vec<HdbReturnValue>>),
 }
@@ -26,7 +30,7 @@ impl From<HdbResponse> for StatementOutcome {
         match values.remove(0) {
             HdbReturnValue::ResultSet(rs) => Self::Rows(InRuntime::new(rs)),
             HdbReturnValue::AffectedRows(counts) => Self::RowCount(total_row_count(&counts)),
-            HdbReturnValue::Success => Self::RowCount(-1),
+            HdbReturnValue::Success => Self::Success,
             other @ HdbReturnValue::OutputParameters(_) => {
                 Self::Multiple(InRuntime::new(vec![other]))
             }
@@ -35,13 +39,24 @@ impl From<HdbResponse> for StatementOutcome {
 }
 
 impl StatementOutcome {
+    /// Whether a result set is still to be read.
+    pub fn has_result_set(&self) -> bool {
+        match self {
+            Self::Rows(_) => true,
+            Self::RowCount(_) | Self::Success => false,
+            Self::Multiple(values) => values
+                .iter()
+                .any(|value| matches!(value, HdbReturnValue::ResultSet(_))),
+        }
+    }
+
     /// The result set for Arrow export, `None` if the statement produced no rows.
     ///
     /// The statement has already been applied, so DML and DDL are not errors here.
     pub fn into_result_set(self) -> Result<Option<InRuntime<ResultSet>>, PyHdbError> {
         match self {
             Self::Rows(rs) => Ok(Some(rs)),
-            Self::RowCount(_) => Ok(None),
+            Self::RowCount(_) | Self::Success => Ok(None),
             Self::Multiple(mut values) => {
                 let mut result_sets = std::mem::take(&mut *values)
                     .into_iter()
@@ -81,6 +96,27 @@ pub fn build_description(rs: &ResultSet) -> Vec<ColumnDescription> {
             }
         })
         .collect()
+}
+
+/// `Cursor.description` as Python objects.
+pub fn description_list<'py>(
+    py: Python<'py>,
+    columns: &[ColumnDescription],
+) -> PyResult<Bound<'py, PyList>> {
+    PyList::new(
+        py,
+        columns.iter().map(|col| {
+            (
+                col.name.as_str(),
+                col.type_code,
+                col.display_size,
+                col.internal_size,
+                col.precision,
+                col.scale,
+                col.nullable,
+            )
+        }),
+    )
 }
 
 #[cfg(test)]

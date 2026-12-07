@@ -1,7 +1,7 @@
 //! TOML configuration file loading
 
 use std::net::IpAddr;
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -9,7 +9,7 @@ use serde::Deserialize;
 use url::Url;
 
 use super::builder::{ConfigBuilder, TransportMode};
-use crate::Result;
+use crate::{ConfigError, Result};
 
 /// Configuration file locations checked in order
 const CONFIG_PATHS: &[&str] = &[
@@ -41,19 +41,11 @@ pub fn find_config_file() -> Option<PathBuf> {
 /// Load configuration from a TOML file
 pub fn load_from_file(path: &Path, mut builder: ConfigBuilder) -> Result<ConfigBuilder> {
     let content = std::fs::read_to_string(path).map_err(|e| {
-        crate::Error::Config(format!(
-            "Failed to read config file {}: {}",
-            path.display(),
-            e
-        ))
+        ConfigError::unusable(format!("Failed to read config file {}", path.display()), e)
     })?;
 
     let file_config: FileConfig = toml::from_str(&content).map_err(|e| {
-        crate::Error::Config(format!(
-            "Failed to parse config file {}: {}",
-            path.display(),
-            e
-        ))
+        ConfigError::unusable(format!("Failed to parse config file {}", path.display()), e)
     })?;
 
     builder = apply_file_config(builder, file_config)?;
@@ -65,14 +57,12 @@ fn apply_file_config(mut builder: ConfigBuilder, config: FileConfig) -> Result<C
     if let Some(conn) = config.connection {
         if let Some(url_str) = conn.url {
             let url = Url::parse(&url_str)
-                .map_err(|e| crate::Error::Config(format!("Invalid connection URL: {e}")))?;
+                .map_err(|e| ConfigError::unusable("Invalid connection URL", e))?;
             builder = builder.connection_url(url);
         }
 
-        if let Some(size) = conn.pool_size
-            && let Some(nz) = NonZeroUsize::new(size)
-        {
-            builder = builder.pool_size(nz);
+        if let Some(size) = conn.pool_size {
+            builder = builder.pool_size(size);
         }
     }
 
@@ -83,11 +73,11 @@ fn apply_file_config(mut builder: ConfigBuilder, config: FileConfig) -> Result<C
         }
 
         if let Some(limit) = sec.row_limit {
-            builder = builder.row_limit(NonZeroU32::new(limit));
+            builder = builder.row_limit(Some(limit));
         }
 
         if let Some(timeout) = sec.query_timeout_secs {
-            builder = builder.query_timeout(Duration::from_secs(timeout));
+            builder = builder.query_timeout(Duration::from_secs(timeout.get()));
         }
 
         if let Some(filter_config) = sec.schema_filter {
@@ -102,14 +92,11 @@ fn apply_file_config(mut builder: ConfigBuilder, config: FileConfig) -> Result<C
 
     // Transport settings
     if let Some(transport) = config.transport {
-        if let Some(mode_str) = transport.mode {
-            let mode: TransportMode = mode_str.parse().unwrap_or_default();
-            builder = builder.transport_mode(mode);
+        if let Some(mode) = transport.mode {
+            builder = builder.transport_mode(mode.parse::<TransportMode>()?);
         }
 
-        if let Some(host_str) = transport.http_host
-            && let Ok(host) = host_str.parse::<IpAddr>()
-        {
+        if let Some(host) = transport.http_host {
             builder = builder.http_host(host);
         }
 
@@ -129,7 +116,7 @@ fn apply_file_config(mut builder: ConfigBuilder, config: FileConfig) -> Result<C
         }
 
         if let Some(level) = obs.log_level {
-            builder = builder.log_level(level);
+            builder = builder.log_level(level.parse()?);
         }
 
         if let Some(json) = obs.json_logs {
@@ -137,6 +124,35 @@ fn apply_file_config(mut builder: ConfigBuilder, config: FileConfig) -> Result<C
         }
     }
 
+    if let Some(cache) = config.cache {
+        builder = apply_cache_config(builder, cache)?;
+    }
+
+    Ok(builder)
+}
+
+fn apply_cache_config(mut builder: ConfigBuilder, cache: CacheFileConfig) -> Result<ConfigBuilder> {
+    if let Some(enabled) = cache.enabled {
+        builder = builder.cache_enabled(enabled);
+    }
+    if let Some(backend) = cache.backend {
+        builder = builder.cache_backend(backend.parse()?);
+    }
+    if let Some(secs) = cache.default_ttl_secs {
+        builder = builder.cache_default_ttl(Duration::from_secs(secs));
+    }
+    if let Some(secs) = cache.schema_ttl_secs {
+        builder = builder.cache_schema_ttl(Duration::from_secs(secs));
+    }
+    if let Some(secs) = cache.query_ttl_secs {
+        builder = builder.cache_query_ttl(Duration::from_secs(secs));
+    }
+    if let Some(max) = cache.max_entries {
+        builder = builder.cache_max_entries(Some(max));
+    }
+    if let Some(max) = cache.max_value_size {
+        builder = builder.cache_max_value_size(max);
+    }
     Ok(builder)
 }
 
@@ -147,19 +163,31 @@ struct FileConfig {
     security: Option<SecurityConfig>,
     transport: Option<TransportFileConfig>,
     observability: Option<ObservabilityConfig>,
+    cache: Option<CacheFileConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CacheFileConfig {
+    enabled: Option<bool>,
+    backend: Option<String>,
+    default_ttl_secs: Option<u64>,
+    schema_ttl_secs: Option<u64>,
+    query_ttl_secs: Option<u64>,
+    max_entries: Option<usize>,
+    max_value_size: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ConnectionConfig {
     url: Option<String>,
-    pool_size: Option<usize>,
+    pool_size: Option<NonZeroUsize>,
 }
 
 #[derive(Debug, Deserialize)]
 struct SecurityConfig {
     read_only: Option<bool>,
-    row_limit: Option<u32>,
-    query_timeout_secs: Option<u64>,
+    row_limit: Option<NonZeroU32>,
+    query_timeout_secs: Option<NonZeroU64>,
     schema_filter: Option<SchemaFilterConfig>,
 }
 
@@ -172,7 +200,7 @@ struct SchemaFilterConfig {
 #[derive(Debug, Deserialize)]
 struct TransportFileConfig {
     mode: Option<String>,
-    http_host: Option<String>,
+    http_host: Option<IpAddr>,
     http_port: Option<u16>,
 }
 
@@ -241,11 +269,11 @@ json_logs = true
             conn.url,
             Some("hdbsql://user:pass@localhost:30015".to_string())
         );
-        assert_eq!(conn.pool_size, Some(8));
+        assert_eq!(conn.pool_size, NonZeroUsize::new(8));
 
         let sec = config.security.unwrap();
         assert_eq!(sec.read_only, Some(true));
-        assert_eq!(sec.row_limit, Some(5000));
+        assert_eq!(sec.row_limit, NonZeroU32::new(5000));
     }
 
     #[test]
@@ -346,26 +374,6 @@ http_port = 8888
     }
 
     #[test]
-    fn test_load_invalid_http_host_ignored() {
-        let toml_content = r#"
-[connection]
-url = "hdbsql://user:pass@localhost:30015"
-
-[transport]
-http_host = "not_an_ip"
-"#;
-        let temp_file = create_temp_config(toml_content);
-
-        let builder = load_from_file(temp_file.path(), ConfigBuilder::new()).unwrap();
-        let config = builder.build().unwrap();
-
-        assert_eq!(
-            config.transport.http_host,
-            "127.0.0.1".parse::<IpAddr>().unwrap()
-        );
-    }
-
-    #[test]
     fn test_load_observability_config() {
         let toml_content = r#"
 [connection]
@@ -387,7 +395,7 @@ json_logs = true
             Some("http://jaeger:4317".to_string())
         );
         assert_eq!(config.telemetry.service_name, "my-service");
-        assert_eq!(config.telemetry.log_level, "trace");
+        assert_eq!(config.telemetry.log_level.as_str(), "trace");
         assert!(config.telemetry.json_logs);
     }
 
@@ -433,21 +441,6 @@ mode = "none"
     }
 
     #[test]
-    fn test_load_zero_pool_size_ignored() {
-        let toml_content = r#"
-[connection]
-url = "hdbsql://user:pass@localhost:30015"
-pool_size = 0
-"#;
-        let temp_file = create_temp_config(toml_content);
-
-        let builder = load_from_file(temp_file.path(), ConfigBuilder::new()).unwrap();
-        let config = builder.build().unwrap();
-
-        assert_eq!(config.pool_size.get(), 4);
-    }
-
-    #[test]
     fn test_load_query_timeout() {
         let toml_content = r#"
 [connection]
@@ -477,5 +470,33 @@ query_timeout_secs = 300
     fn test_find_config_file_not_found() {
         let result = find_config_file();
         assert!(result.is_none() || result.unwrap().exists());
+    }
+
+    #[test]
+    fn cache_section_enables_the_memory_backend() {
+        let file = create_temp_config("[cache]\nenabled = true\nquery_ttl_secs = 5\n");
+        let builder = load_from_file(file.path(), ConfigBuilder::new()).unwrap();
+        let url = Url::parse("hdbsql://u:p@h:1").unwrap();
+        let config = builder.connection_url(url).build().unwrap();
+        assert!(config.cache.enabled);
+        assert_eq!(config.cache.backend, crate::cache::CacheBackend::Memory);
+        assert_eq!(config.cache.ttl.query, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn invalid_values_are_rejected() {
+        for content in [
+            "[connection]\npool_size = 0\n",
+            "[security]\nrow_limit = 0\n",
+            "[transport]\nmode = \"htp\"\n",
+            "[transport]\nhttp_host = \"nowhere\"\n",
+            "[cache]\nbackend = \"redis\"\n",
+        ] {
+            let file = create_temp_config(content);
+            assert!(
+                load_from_file(file.path(), ConfigBuilder::new()).is_err(),
+                "{content}"
+            );
+        }
     }
 }

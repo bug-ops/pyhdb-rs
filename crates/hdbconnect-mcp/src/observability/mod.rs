@@ -45,8 +45,8 @@ fn init_basic_logging(config: &TelemetryConfig) {
     use tracing_subscriber::util::SubscriberInitExt;
     use tracing_subscriber::{EnvFilter, Layer};
 
-    let filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&config.log_level));
+    // `log_level` already reflects `RUST_LOG` and the command line, in that order.
+    let filter = EnvFilter::new(config.log_level.as_str());
 
     // Write logs to stderr to avoid mixing with JSON-RPC on stdout
     let fmt_layer = if config.json_logs {
@@ -69,7 +69,10 @@ fn init_basic_logging(config: &TelemetryConfig) {
 }
 
 /// Shutdown observability stack
-#[allow(clippy::missing_const_for_fn)]
+#[cfg_attr(
+    not(feature = "telemetry"),
+    expect(clippy::missing_const_for_fn, reason = "not const with telemetry")
+)]
 pub fn shutdown_observability() {
     #[cfg(feature = "telemetry")]
     {
@@ -85,8 +88,8 @@ mod tests {
     fn test_telemetry_config_default() {
         let config = TelemetryConfig::default();
         assert!(config.otlp_endpoint.is_none());
-        assert!(config.service_name.is_empty());
-        assert!(config.log_level.is_empty());
+        assert_eq!(config.service_name, "");
+        assert_eq!(config.log_level.as_str(), "info");
         assert!(!config.json_logs);
     }
 
@@ -95,7 +98,7 @@ mod tests {
         let config = TelemetryConfig {
             otlp_endpoint: Some("http://localhost:4317".to_string()),
             service_name: "test-service".to_string(),
-            log_level: "debug".to_string(),
+            log_level: "debug".parse().unwrap(),
             json_logs: true,
         };
 
@@ -104,7 +107,7 @@ mod tests {
             Some("http://localhost:4317".to_string())
         );
         assert_eq!(config.service_name, "test-service");
-        assert_eq!(config.log_level, "debug");
+        assert_eq!(config.log_level.as_str(), "debug");
         assert!(config.json_logs);
     }
 
@@ -118,24 +121,12 @@ mod tests {
         let config = TelemetryConfig {
             otlp_endpoint: None,
             service_name: "svc".to_string(),
-            log_level: "warn".to_string(),
+            log_level: "warn".parse().unwrap(),
             json_logs: false,
         };
 
         assert!(!config.json_logs);
-        assert_eq!(config.log_level, "warn");
-    }
-
-    #[test]
-    fn test_telemetry_config_empty_log_level() {
-        let config = TelemetryConfig {
-            otlp_endpoint: None,
-            service_name: "svc".to_string(),
-            log_level: String::new(),
-            json_logs: false,
-        };
-
-        assert!(config.log_level.is_empty());
+        assert_eq!(config.log_level.as_str(), "warn");
     }
 
     #[test]
@@ -150,7 +141,7 @@ mod tests {
         let config = TelemetryConfig {
             otlp_endpoint: Some("http://localhost:4317".to_string()),
             service_name: "test".to_string(),
-            log_level: "info".to_string(),
+            log_level: "info".parse().unwrap(),
             json_logs: true,
         };
         let cloned = config.clone();

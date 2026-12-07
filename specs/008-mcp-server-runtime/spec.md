@@ -18,7 +18,7 @@ related:
 > [!info] Metadata
 > **Baseline**: version 0.5.0, commit bc9eea8
 > **Nature**: requirements state intended behavior. Implementation status is not asserted except where section 7 lists a gap.
-> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA.
+> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA. The backlog sweep delta (`changes/archive/2026-12-07-p0-p3-backlog-sweep.md`) is applied with the same level of evidence.
 
 ## 1. Overview
 
@@ -48,7 +48,7 @@ THEN it serves HTTP and answers /health
 
 ### FR-001
 
-THE SYSTEM SHALL resolve configuration with the precedence: command-line flag, environment variable, configuration file, built-in default. An unset flag SHALL NOT override a lower layer. The schema filter mode and schema list are resolved separately by the same precedence, a blank value counting as unset. IF schemas are given without a mode, or mode `whitelist` or `blacklist` without schemas, THEN THE SYSTEM SHALL refuse to start.
+THE SYSTEM SHALL resolve configuration with the precedence: command-line flag, environment variable, configuration file, built-in default. An unset flag SHALL NOT override a lower layer. The schema filter mode and schema list are resolved separately by the same precedence, a blank value counting as unset. IF schemas are given without a mode, or mode `whitelist` or `blacklist` without schemas, THEN THE SYSTEM SHALL refuse to start. `HANA_USER` and `HANA_PASSWORD` apply to every URL source, except for a credential part already present in `--url`. `--verbose` wins over `RUST_LOG`.
 
 **Priority**: must
 
@@ -66,13 +66,13 @@ THE SYSTEM SHALL support stdio (default) and, with feature `http`, streamable HT
 
 ### FR-004
 
-WHEN the HTTP transport is exposed on a network THE SYSTEM SHALL accept requests for the configured host names.
+WHEN the HTTP transport is exposed on a network THE SYSTEM SHALL accept requests for the host names in `MCP_HTTP_ALLOWED_HOSTS` (default loopback).
 
 **Priority**: must
 
 ### FR-005
 
-WHEN SIGINT or SIGTERM arrives THE SYSTEM SHALL stop accepting requests, finish or cancel in-flight work within a bound, and exit.
+WHEN SIGINT or SIGTERM arrives THE SYSTEM SHALL stop accepting requests, finish or cancel in-flight work within a bound, and exit. In-flight tool calls get 10 s and are answered; calls still running then, and new calls, receive a shutting-down error. Exit can follow the signal by about 11 s, so a supervisor's stop timeout must be longer.
 
 **Priority**: must
 
@@ -84,7 +84,7 @@ THE SYSTEM SHALL authenticate and authorize every network request according to t
 
 ### FR-007
 
-WHERE feature `cache` is enabled and configured THE SYSTEM SHALL cache metadata and query results with separate lifetimes, size bounds, and keys that isolate callers and policies. Enabling the cache SHALL require one documented setting.
+WHERE feature `cache` is enabled and configured THE SYSTEM SHALL cache metadata and query results with separate lifetimes, size bounds, and keys that isolate callers and policies. Enabling the cache SHALL require one documented setting; the backend defaults to memory.
 
 **Priority**: should
 
@@ -97,12 +97,6 @@ WHERE feature `metrics` is enabled THE SYSTEM SHALL export Prometheus request, q
 ### FR-009
 
 WHERE feature `telemetry` is enabled THE SYSTEM SHALL export traces over OTLP to `http` and `https` endpoints.
-
-**Priority**: should
-
-### FR-010
-
-WHEN configuration reload is requested THE SYSTEM SHALL apply reloadable settings (row limit, query timeout, log level, cache lifetimes) and report what changed, or report that reload is unsupported.
 
 **Priority**: should
 
@@ -137,7 +131,7 @@ THE SYSTEM SHALL establish TLS to HANA, identity providers and telemetry collect
 | Schema policy | `MCP_SCHEMA_FILTER_MODE` (none), `MCP_SCHEMA_FILTER_SCHEMAS` |
 | DML | `HANA_ALLOW_DML` (false), `HANA_DML_CONFIRM` (true), `HANA_DML_MAX_ROWS` (1000), `HANA_DML_REQUIRE_WHERE` (true), `HANA_DML_OPERATIONS` (all) |
 | Procedures | `HANA_ALLOW_PROCEDURES` (false), `HANA_PROCEDURE_CONFIRM` (true), `HANA_PROCEDURE_MAX_RESULT_SETS` (10), `HANA_PROCEDURE_MAX_ROWS` (1000) |
-| Transport | `MCP_TRANSPORT` (stdio), `MCP_HTTP_HOST`, `MCP_HTTP_PORT`, `MCP_CORS_ORIGIN`, `MCP_HTTP_BEARER_TOKEN` |
+| Transport | `MCP_TRANSPORT` (stdio), `MCP_HTTP_HOST`, `MCP_HTTP_PORT`, `MCP_CORS_ORIGIN`, `MCP_HTTP_BEARER_TOKEN`, `MCP_HTTP_ALLOWED_HOSTS` |
 | Cache | `MCP_CACHE_ENABLED` (false), `MCP_CACHE_BACKEND`, `MCP_CACHE_DEFAULT_TTL_SECS` (300), `MCP_CACHE_SCHEMA_TTL_SECS` (3600), `MCP_CACHE_QUERY_TTL_SECS` (60), `MCP_CACHE_MAX_ENTRIES` (10000), `MCP_CACHE_MAX_VALUE_SIZE` (1 MiB) |
 | Observability | `RUST_LOG`, `MCP_JSON_LOGS`, `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_SERVICE_NAME` |
 
@@ -155,18 +149,9 @@ Features: `auth`, `cache`, `http`, `metrics`, `telemetry`; all off by default.
 
 | Gap | Requirement | Evidence | Reference |
 |-----|-------------|----------|-----------|
-| `HANA_USER`/`HANA_PASSWORD` apply only when the URL comes from `HANA_URL` | FR-001 | code reading | #330 |
-| `--verbose` has no effect when `RUST_LOG` is set | FR-001 | code reading | #333 |
-| Invalid values silently replaced | FR-002 | observed | #286 |
-| Non-loopback `Host` rejected | FR-004 | code reading | #312 |
-| HTTP ignores Ctrl-C | FR-005 | observed | #283 |
-| Cache caches nothing unless two variables are set; non-additive feature | FR-007 | observed, code reading | #289, #305 |
-| Request, query and pool metrics not exported; exporter versions must move together; no end-to-end assertion on `/metrics` | FR-008 | observed | #287, #250, #327 |
-| `https` OTLP rejected | FR-009 | observed | #249 |
-| Reload reports success without reloading | FR-010 | observed | #288 |
-| OIDC client uses `ring`, without post-quantum key exchange | FR-013 | dependency graph | #322 |
 | Server authentication uses classical signatures | NFR-SEC-002 | dependency and server support | #335 |
-| JWT algorithm coverage: no ML-DSA, PS*, EdDSA | FR-006 | code reading | #248, #272 |
+| Post-quantum key exchange with HANA is unverified | FR-013 | no live HANA | #353 |
+| No ML-DSA JWT algorithms | FR-006 | code reading | #248 |
 
 ## 8. Success Criteria
 

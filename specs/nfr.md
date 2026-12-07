@@ -16,23 +16,23 @@ Quality attributes that apply to all capability specs. A listed issue is a known
 
 ## NFR-REL-001
 
-No data from the server, arguments from a caller or order of object release SHALL abort or panic the host process. Gap: #299.
+No data from the server, arguments from a caller or order of object release SHALL abort or panic the host process. Gap: #344.
 
 ## NFR-REL-002
 
-An operation that fails SHALL surface an error and leave the object in a defined state; a connection that cannot be proven usable SHALL be discarded rather than reused. Gap: #331.
+An operation that fails SHALL surface an error and leave the object in a defined state; a connection that cannot be proven usable SHALL be discarded rather than reused.
 
 ## NFR-REL-003
 
-Network operations SHALL be bounded by a configurable timeout.
+Network operations SHALL be bounded by a configurable timeout. Gap: #343.
 
 ## NFR-PERF-001
 
-Fetch memory SHALL be proportional to the batch size, not the result size, wherever an interface is described as streaming. Gap: #253.
+Fetch memory SHALL be proportional to the batch size, not the result size, wherever an interface is described as streaming.
 
 ## NFR-PERF-002
 
-Blocking database I/O SHALL NOT hold the Python GIL or block an async runtime worker. Gap: #304.
+Blocking database I/O SHALL NOT hold the Python GIL or block an async runtime worker.
 
 ## NFR-PERF-003
 
@@ -40,15 +40,15 @@ Performance regressions are tracked with the CodSpeed benchmarks. [NEEDS CLARIFI
 
 ## NFR-SEC-001
 
-Credentials and tokens SHALL be redacted in every textual representation. Gap: #252.
+Credentials and tokens SHALL be redacted in every textual representation.
 
 ## NFR-SEC-002
 
-TLS SHALL verify the server certificate unless the user explicitly disables verification, and SHALL prefer hybrid post-quantum key exchange (`X25519MLKEM768`). Gaps: #322, #325, #335.
+TLS SHALL verify the server certificate unless the user explicitly disables verification, and SHALL prefer hybrid post-quantum key exchange (`X25519MLKEM768`). Gaps: #335, #353.
 
 ## NFR-SEC-003
 
-Dependency advisories SHALL fail CI unless an exception is recorded with a reason; third-party CI actions are pinned to commit SHAs. Gaps: #238, #239, #251, #276.
+Dependency advisories SHALL fail CI unless an exception is recorded with a reason; third-party CI actions are pinned to commit SHAs. Gaps: #238, #251.
 
 ## NFR-COM-001
 
@@ -56,15 +56,15 @@ Supported: Python 3.12, 3.13, 3.14; the workspace MSRV; Linux, macOS and Windows
 
 ## NFR-MNT-001
 
-Every public item is documented; clippy runs with warnings denied. Gaps: #231, #240, #309.
+Every public item is documented; clippy runs with warnings denied.
 
 ## NFR-MNT-002
 
-Database-dependent paths SHALL be exercised in CI against a HANA stand-in or a real instance. Gaps: #327, #332, #334.
+Database-dependent paths SHALL be exercised in CI against a HANA stand-in or a real instance. Gap: #334 (pending a CI run).
 
 ## NFR-OBS-001
 
-Server errors keep the HANA error code and message through every interface. Gaps: #282, #302.
+Server errors keep the HANA error code and message through every interface.
 
 ## See Also
 

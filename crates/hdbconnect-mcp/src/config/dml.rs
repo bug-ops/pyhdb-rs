@@ -3,35 +3,42 @@
 use std::num::NonZeroU32;
 use std::str::FromStr;
 
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::{ConfigError, Error};
+
 /// DML operation type
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "UPPERCASE")]
 pub enum DmlOperation {
+    /// `INSERT`.
     Insert,
+    /// `UPDATE`.
     Update,
+    /// `DELETE`.
     Delete,
 }
 
 impl DmlOperation {
-    /// Parse DML operation from SQL statement
+    /// The operation named by an upper case SQL keyword.
     #[must_use]
-    pub fn from_sql(sql: &str) -> Option<Self> {
-        let trimmed = sql.trim_start().to_uppercase();
-        if trimmed.starts_with("INSERT") {
-            Some(Self::Insert)
-        } else if trimmed.starts_with("UPDATE") {
-            Some(Self::Update)
-        } else if trimmed.starts_with("DELETE") {
-            Some(Self::Delete)
-        } else {
-            None
+    pub fn from_keyword(keyword: &str) -> Option<Self> {
+        match keyword {
+            "INSERT" => Some(Self::Insert),
+            "UPDATE" => Some(Self::Update),
+            "DELETE" => Some(Self::Delete),
+            _ => None,
         }
     }
 
+    /// Whether the statement must carry a `WHERE` clause when that rule is on.
     #[must_use]
     pub const fn requires_where_clause(&self) -> bool {
         matches!(self, Self::Update | Self::Delete)
     }
 
+    /// The SQL keyword.
     #[must_use]
     pub const fn as_str(&self) -> &'static str {
         match self {
@@ -51,12 +58,16 @@ impl std::fmt::Display for DmlOperation {
 /// Allowed DML operation types
 #[derive(Debug, Clone, Copy)]
 pub struct AllowedOperations {
+    /// Whether `INSERT` is allowed.
     pub insert: bool,
+    /// Whether `UPDATE` is allowed.
     pub update: bool,
+    /// Whether `DELETE` is allowed.
     pub delete: bool,
 }
 
 impl AllowedOperations {
+    /// Every operation.
     #[must_use]
     pub const fn all() -> Self {
         Self {
@@ -66,6 +77,7 @@ impl AllowedOperations {
         }
     }
 
+    /// No operation.
     #[must_use]
     pub const fn none() -> Self {
         Self {
@@ -75,6 +87,7 @@ impl AllowedOperations {
         }
     }
 
+    /// Whether `op` is allowed.
     #[must_use]
     pub const fn is_allowed(&self, op: DmlOperation) -> bool {
         match op {
@@ -86,16 +99,26 @@ impl AllowedOperations {
 }
 
 impl FromStr for AllowedOperations {
-    type Err = std::convert::Infallible;
+    type Err = Error;
 
     /// Parse from comma-separated string (e.g., "insert,update")
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let s_upper = s.to_uppercase();
-        Ok(Self {
-            insert: s_upper.contains("INSERT"),
-            update: s_upper.contains("UPDATE"),
-            delete: s_upper.contains("DELETE"),
-        })
+        let unknown = || {
+            Error::from(ConfigError::UnknownValue {
+                option: "DML operations",
+                value: s.to_string(),
+                expected: "a list of insert, update, delete",
+            })
+        };
+        let mut allowed = Self::none();
+        for name in s.split(',') {
+            match DmlOperation::from_keyword(&name.trim().to_uppercase()).ok_or_else(unknown)? {
+                DmlOperation::Insert => allowed.insert = true,
+                DmlOperation::Update => allowed.update = true,
+                DmlOperation::Delete => allowed.delete = true,
+            }
+        }
+        Ok(allowed)
     }
 }
 
@@ -130,6 +153,7 @@ impl Default for DmlConfig {
 }
 
 impl DmlConfig {
+    /// The default rules: DML disabled.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -145,54 +169,6 @@ impl DmlConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_dml_operation_from_sql_insert() {
-        assert_eq!(
-            DmlOperation::from_sql("INSERT INTO t VALUES (1)"),
-            Some(DmlOperation::Insert)
-        );
-        assert_eq!(
-            DmlOperation::from_sql("  INSERT INTO t VALUES (1)"),
-            Some(DmlOperation::Insert)
-        );
-        assert_eq!(
-            DmlOperation::from_sql("insert into t values (1)"),
-            Some(DmlOperation::Insert)
-        );
-    }
-
-    #[test]
-    fn test_dml_operation_from_sql_update() {
-        assert_eq!(
-            DmlOperation::from_sql("UPDATE t SET x = 1"),
-            Some(DmlOperation::Update)
-        );
-        assert_eq!(
-            DmlOperation::from_sql("  update t set x = 1"),
-            Some(DmlOperation::Update)
-        );
-    }
-
-    #[test]
-    fn test_dml_operation_from_sql_delete() {
-        assert_eq!(
-            DmlOperation::from_sql("DELETE FROM t WHERE id = 1"),
-            Some(DmlOperation::Delete)
-        );
-        assert_eq!(
-            DmlOperation::from_sql("  delete from t"),
-            Some(DmlOperation::Delete)
-        );
-    }
-
-    #[test]
-    fn test_dml_operation_from_sql_not_dml() {
-        assert_eq!(DmlOperation::from_sql("SELECT * FROM t"), None);
-        assert_eq!(DmlOperation::from_sql("CREATE TABLE t (id INT)"), None);
-        assert_eq!(DmlOperation::from_sql("DROP TABLE t"), None);
-        assert_eq!(DmlOperation::from_sql(""), None);
-    }
 
     #[test]
     fn test_dml_operation_requires_where_clause() {
@@ -293,5 +269,14 @@ mod tests {
             from_new.allowed_operations.delete,
             from_default.allowed_operations.delete
         );
+    }
+
+    #[test]
+    fn operation_lists_need_exact_names() {
+        for invalid in ["insrt", "noinsert", "", "insert,", "insert update"] {
+            assert!(AllowedOperations::from_str(invalid).is_err(), "{invalid}");
+        }
+        let ops = AllowedOperations::from_str(" Insert , DELETE").unwrap();
+        assert!(ops.insert && ops.delete && !ops.update);
     }
 }

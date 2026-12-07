@@ -4,9 +4,6 @@
 //! This is important for applications that need to maintain open cursors across transaction
 //! boundaries, especially when using pooled connections.
 
-// pyo3 `from_py_object` expansion calls `clone` on this `Copy` type
-#![allow(clippy::clone_on_copy)]
-
 use pyo3::prelude::*;
 
 /// Controls result set behavior across transaction boundaries.
@@ -53,7 +50,7 @@ pub enum PyCursorHoldability {
 }
 
 impl From<PyCursorHoldability> for hdbconnect_async::CursorHoldability {
-    #[allow(clippy::use_self)]
+    #[expect(clippy::use_self, reason = "names both enums explicitly")]
     fn from(value: PyCursorHoldability) -> Self {
         match value {
             PyCursorHoldability::None => hdbconnect_async::CursorHoldability::None,
@@ -68,7 +65,14 @@ impl From<PyCursorHoldability> for hdbconnect_async::CursorHoldability {
 
 #[pymethods]
 impl PyCursorHoldability {
-    #[allow(clippy::trivially_copy_pass_by_ref)]
+    /// Alias of `None`, which is a keyword and cannot be written as an attribute in Python.
+    #[classattr]
+    #[pyo3(name = "None_")]
+    const fn none_alias() -> Self {
+        Self::None
+    }
+
+    #[expect(clippy::trivially_copy_pass_by_ref, reason = "Python method")]
     fn __repr__(&self) -> String {
         match self {
             Self::None => "CursorHoldability.None".to_string(),
@@ -143,7 +147,7 @@ mod tests {
     #[test]
     fn test_cursor_holdability_debug() {
         let holdability = PyCursorHoldability::Commit;
-        let debug_str = format!("{:?}", holdability);
+        let debug_str = format!("{holdability:?}");
         assert!(debug_str.contains("Commit"));
     }
 

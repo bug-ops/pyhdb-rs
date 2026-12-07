@@ -3,6 +3,9 @@
 //! Provides an async connection pool for SAP HANA with configurable size limits
 //! and TLS support.
 //!
+//! A returned connection is rolled back, put back into autocommit and into the schema it
+//! started with before it is handed out again.
+//!
 //! # Statement Cache
 //!
 //! Each pooled connection maintains its own prepared statement cache.
@@ -27,50 +30,36 @@
 //!     .tls(TlsConfig.with_system_roots())
 //!     .build())
 //! ```
-//!
-//! # Note on `min_idle`
-//!
-//! The [`deadpool`] crate's managed pool does not natively support `min_idle`.
-//! The `min_idle` configuration is exposed for API consistency and future
-//! implementation. Currently, connections are created on-demand.
-
-// Intentionally omits connection details from Debug output for security/brevity.
-#![allow(clippy::missing_fields_in_debug)]
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use deadpool::managed::{Manager, Metrics, Object, RecycleError, RecycleResult};
-use hdbconnect_async::ConnectionConfiguration;
+use deadpool::managed::{Manager, Metrics, Object, PoolError, RecycleError, RecycleResult};
+use hdbconnect_async::Connection;
+use parking_lot::Mutex;
 use pyo3::prelude::*;
-use tokio::sync::Mutex as TokioMutex;
 
-use super::common::{
-    ConnectionState, VALIDATION_QUERY, client_info_impl, commit_impl, connection_id_impl,
-    execute_arrow_impl, get_batch_size, reset_statistics_impl, rollback_impl,
-    server_memory_usage_impl, server_processing_time_impl, set_application_impl,
-    set_application_source_impl, set_application_user_impl, set_application_version_impl,
-    statistics_impl, validate_non_negative_f64, validate_positive_u32,
-};
+use super::cursor::AsyncPyCursor;
+use super::future_into_py;
+use super::session_source::{Lease, PooledSlot, SessionSource, release};
 use crate::config::{PyArrowConfig, PyConnectionConfig};
-use crate::connection::PyCacheStats;
+use crate::connect_spec::{ConnectSpec, ConnectSpecBuilder};
 use crate::error::PyHdbError;
-use crate::runtime::InRuntime;
-use crate::tls::{PyTlsConfig, TlsConfigInner};
-use crate::types::prepared_cache::{
-    CacheStatistics, DEFAULT_CACHE_CAPACITY, PreparedStatementCache, StatementCache,
-};
-use crate::utils::{ParsedConnectionUrl, apply_tls_to_async_builder};
+use crate::session::Session;
+use crate::tls::PyTlsConfig;
+use crate::types::prepared_cache::DEFAULT_CACHE_CAPACITY;
+use crate::utils::VALIDATION_QUERY;
+
+const DEFAULT_MAX_SIZE: usize = 10;
+const DEFAULT_CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Pool configuration parameters.
 #[derive(Debug, Clone)]
 pub struct PoolConfig {
     /// Maximum number of connections in the pool.
     pub max_size: usize,
-    /// Minimum number of idle connections to maintain.
-    /// Note: Currently not enforced by deadpool; connections are created on-demand.
-    pub min_idle: Option<usize>,
-    /// Connection acquisition timeout in seconds.
-    pub connection_timeout_secs: u64,
+    /// Connection acquisition timeout.
+    pub connection_timeout: Duration,
     /// Size of the prepared statement cache per connection.
     pub max_cached_statements: usize,
 }
@@ -78,158 +67,88 @@ pub struct PoolConfig {
 impl Default for PoolConfig {
     fn default() -> Self {
         Self {
-            max_size: 10,
-            min_idle: None,
-            connection_timeout_secs: 30,
+            max_size: DEFAULT_MAX_SIZE,
+            connection_timeout: DEFAULT_CONNECTION_TIMEOUT,
             max_cached_statements: DEFAULT_CACHE_CAPACITY,
         }
     }
 }
 
-/// Wrapper around async HANA connection for pool management.
-///
-/// This wrapper exists to provide a clean separation between pool management
-/// and connection logic, allowing future extensions like connection-level
-/// statement caching or connection metadata without modifying the underlying
-/// [`hdbconnect_async::Connection`].
-pub struct PooledConnectionInner {
-    pub connection: InRuntime<hdbconnect_async::Connection>,
-    pub statement_cache: StatementCache,
+/// A pooled session and the state it is reset to.
+#[derive(Debug)]
+pub struct PooledSession {
+    session: Arc<Session>,
+    schema: String,
 }
 
-impl std::fmt::Debug for PooledConnectionInner {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PooledConnectionInner")
-            .field("cache_size", &self.statement_cache.len())
-            .finish()
+impl PooledSession {
+    pub(crate) const fn session(&self) -> &Arc<Session> {
+        &self.session
     }
 }
 
+/// A connection object of the pool.
 pub type PooledObject = Object<HanaConnectionManager>;
 
+/// Creates and resets the connections of a pool.
 #[derive(Debug)]
 pub struct HanaConnectionManager {
-    url: String,
-    config: Option<ConnectionConfiguration>,
-    cache_size: usize,
-    tls_config: Option<TlsConfigInner>,
-    network_group: Option<String>,
+    spec: ConnectSpec,
 }
 
-impl HanaConnectionManager {
-    pub fn new(url: impl Into<String>) -> Self {
-        Self {
-            url: url.into(),
-            config: None,
-            cache_size: DEFAULT_CACHE_CAPACITY,
-            tls_config: None,
-            network_group: None,
-        }
-    }
+async fn current_schema(connection: &Connection) -> Result<String, PyHdbError> {
+    let result_set = connection.query("SELECT CURRENT_SCHEMA FROM DUMMY").await?;
+    Ok(result_set.try_into::<String>().await?)
+}
 
-    pub fn with_config(
-        url: impl Into<String>,
-        config: ConnectionConfiguration,
-        cache_size: usize,
-    ) -> Self {
-        Self {
-            url: url.into(),
-            config: Some(config),
-            cache_size,
-            tls_config: None,
-            network_group: None,
-        }
-    }
+fn set_schema_statement(schema: &str) -> String {
+    format!("SET SCHEMA \"{}\"", schema.replace('"', "\"\""))
+}
 
-    pub(crate) fn with_tls(
-        url: impl Into<String>,
-        config: Option<ConnectionConfiguration>,
-        cache_size: usize,
-        tls_config: TlsConfigInner,
-    ) -> Self {
-        Self {
-            url: url.into(),
-            config,
-            cache_size,
-            tls_config: Some(tls_config),
-            network_group: None,
-        }
-    }
-
-    pub(crate) fn with_network_group(mut self, network_group: String) -> Self {
-        self.network_group = Some(network_group);
-        self
-    }
+/// Undo what the previous borrower may have left behind.
+async fn reset(pooled: &PooledSession) -> Result<(), PyHdbError> {
+    let connection = pooled.session.connection()?;
+    connection.rollback().await?;
+    connection.set_auto_commit(true).await;
+    connection
+        .statement(set_schema_statement(&pooled.schema))
+        .await?;
+    pooled.session.reset_schema_state();
+    connection.query(VALIDATION_QUERY).await?;
+    Ok(())
 }
 
 impl Manager for HanaConnectionManager {
-    type Type = PooledConnectionInner;
-    type Error = hdbconnect_async::HdbError;
+    type Type = PooledSession;
+    type Error = PyHdbError;
 
     async fn create(&self) -> Result<Self::Type, Self::Error> {
-        let parsed = ParsedConnectionUrl::parse(&self.url)
-            .map_err(|e| hdbconnect_async::HdbError::from(std::io::Error::other(e.to_string())))?;
-
-        let mut builder = hdbconnect_async::ConnectParams::builder();
-        builder.hostname(&parsed.host);
-        builder.port(parsed.port);
-        builder.dbuser(&parsed.user);
-        builder.password(&parsed.password);
-
-        if let Some(db) = &parsed.database {
-            builder.dbname(db);
-        }
-
-        if let Some(ng) = &self.network_group {
-            builder.network_group(ng);
-        }
-
-        // Apply TLS from explicit config, or from URL scheme
-        if let Some(tls) = &self.tls_config {
-            apply_tls_to_async_builder(tls, &mut builder);
-        } else if parsed.use_tls {
-            builder.tls_with(hdbconnect_async::ServerCerts::RootCertificates);
-        }
-
-        let params = builder
-            .build()
-            .map_err(|e| hdbconnect_async::HdbError::from(std::io::Error::other(e.to_string())))?;
-
-        let connection = match &self.config {
-            Some(cfg) => hdbconnect_async::Connection::with_configuration(params, cfg).await?,
-            None => hdbconnect_async::Connection::new(params).await?,
-        };
-
-        Ok(PooledConnectionInner {
-            connection: InRuntime::new(connection),
-            statement_cache: PreparedStatementCache::new(self.cache_size),
-        })
+        let session = self.spec.connect().await?;
+        let schema = current_schema(&*session.connection()?).await?;
+        Ok(PooledSession { session, schema })
     }
 
     async fn recycle(
         &self,
-        conn: &mut Self::Type,
+        pooled: &mut Self::Type,
         _metrics: &Metrics,
     ) -> RecycleResult<Self::Error> {
-        conn.connection
-            .query(VALIDATION_QUERY)
-            .await
-            .map_err(RecycleError::Backend)?;
-        Ok(())
+        reset(pooled).await.map_err(RecycleError::Backend)
     }
 }
 
+/// The pool type behind `ConnectionPool`.
 pub type Pool = deadpool::managed::Pool<HanaConnectionManager>;
 
 /// Async context manager returned by `ConnectionPool.acquire()`.
 ///
 /// Acquires a `PooledConnection` on enter and returns it to the pool on exit.
 /// Shared `Arc` ensures the connection is released even if `conn` remains in scope.
-#[pyclass(name = "AcquireGuard", module = "hdbconnect.aio")]
+#[pyclass(name = "AcquireGuard", module = "pyhdb_rs._core")]
 pub struct AcquireGuard {
     pool: Pool,
     /// Slot shared with the `PooledConnection` returned by `__aenter__`.
-    shared: Arc<TokioMutex<Option<PooledObject>>>,
+    shared: PooledSlot,
 }
 
 impl std::fmt::Debug for AcquireGuard {
@@ -243,15 +162,14 @@ impl AcquireGuard {
     fn __aenter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let pool = self.pool.clone();
         let shared = Arc::clone(&self.shared);
-        crate::async_support::future_into_py(py, async move {
-            let obj = pool
-                .get()
-                .await
-                .map_err(|e| PyHdbError::operational(e.to_string()))?;
-            *shared.lock().await = Some(obj);
-            Ok(PooledConnection {
-                object: Arc::clone(&shared),
-            })
+        future_into_py(py, async move {
+            let object = Box::pin(pool.get()).await.map_err(|e| match e {
+                PoolError::Backend(e) => e,
+                other => PyHdbError::operational(other.to_string()),
+            })?;
+            release(&shared);
+            *shared.lock() = Some(Lease::new(object));
+            Ok(PooledConnection::new(shared))
         })
     }
 
@@ -263,14 +181,17 @@ impl AcquireGuard {
         _exc_tb: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let shared = Arc::clone(&self.shared);
-        crate::async_support::future_into_py(py, async move {
-            let _ = shared.lock().await.take();
+        future_into_py(py, async move {
+            release(&shared);
             Ok(false)
         })
     }
 
-    // PyO3 requires &self for Python method binding.
-    #[allow(clippy::unused_self)]
+    #[expect(
+        clippy::unused_self,
+        clippy::missing_const_for_fn,
+        reason = "Python method"
+    )]
     fn __repr__(&self) -> &'static str {
         "AcquireGuard()"
     }
@@ -295,7 +216,7 @@ impl AcquireGuard {
 ///     reader = await conn.execute_arrow(
 ///         "SELECT CUSTOMER_ID, COUNT(*) FROM SALES_ORDERS"
 ///     )
-///     df = pl.from_arrow(reader)
+///     df = pl.DataFrame(reader)
 /// ```
 ///
 /// # TLS Example
@@ -310,18 +231,16 @@ impl AcquireGuard {
 ///     .tls(TlsConfig.from_directory("/etc/hana/certs"))
 ///     .build())
 /// ```
-#[pyclass(name = "ConnectionPool", module = "hdbconnect.aio")]
+#[pyclass(name = "ConnectionPool", module = "pyhdb_rs._core")]
 pub struct PyConnectionPool {
     pool: Pool,
-    url: String,
 }
 
 impl std::fmt::Debug for PyConnectionPool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PyConnectionPool")
-            .field("url", &self.url)
             .field("max_size", &self.pool.status().max_size)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -341,7 +260,7 @@ impl PyConnectionPool {
     fn acquire(&self) -> AcquireGuard {
         AcquireGuard {
             pool: self.pool.clone(),
-            shared: Arc::new(TokioMutex::new(None)),
+            shared: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -362,7 +281,7 @@ impl PyConnectionPool {
 
     fn close<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let pool = self.pool.clone();
-        crate::async_support::future_into_py(py, async move {
+        future_into_py(py, async move {
             pool.close();
             Ok(())
         })
@@ -398,23 +317,44 @@ impl PyConnectionPool {
 /// pool = (ConnectionPoolBuilder()
 ///     .url("hdbsql://user:pass@host:30015")
 ///     .max_size(20)
-///     .min_idle(5)
 ///     .connection_timeout(60)
 ///     .tls(TlsConfig.with_system_roots())
 ///     .config(ConnectionConfig(fetch_size=50000))
 ///     .network_group("analytics_group")
 ///     .build())
 /// ```
-#[pyclass(name = "ConnectionPoolBuilder", module = "hdbconnect.aio")]
-#[derive(Debug, Clone, Default)]
+#[pyclass(name = "ConnectionPoolBuilder", module = "pyhdb_rs._core")]
+#[derive(Clone)]
 pub struct PyConnectionPoolBuilder {
     url: Option<String>,
     max_size: usize,
-    min_idle: Option<usize>,
-    connection_timeout: u64,
+    connection_timeout: Duration,
     config: Option<PyConnectionConfig>,
     tls_config: Option<PyTlsConfig>,
     network_group: Option<String>,
+}
+
+impl Default for PyConnectionPoolBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for PyConnectionPoolBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.__repr__())
+    }
+}
+
+/// The URL without its password, for `repr`.
+fn redact_password(url: &str) -> String {
+    let Ok(mut parsed) = url::Url::parse(url) else {
+        return "<unparsable>".to_string();
+    };
+    if parsed.password().is_some() && parsed.set_password(Some("***")).is_err() {
+        return "<unparsable>".to_string();
+    }
+    parsed.into()
 }
 
 #[pymethods]
@@ -423,16 +363,13 @@ impl PyConnectionPoolBuilder {
     ///
     /// Defaults:
     /// - `max_size`: 10
-    /// - `min_idle`: None
     /// - `connection_timeout`: 30 seconds
     #[new]
-    #[allow(clippy::missing_const_for_fn)]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             url: None,
-            max_size: 10,
-            min_idle: None,
-            connection_timeout: 30,
+            max_size: DEFAULT_MAX_SIZE,
+            connection_timeout: DEFAULT_CONNECTION_TIMEOUT,
             config: None,
             tls_config: None,
             network_group: None,
@@ -465,22 +402,6 @@ impl PyConnectionPoolBuilder {
         slf
     }
 
-    /// Set minimum idle connections.
-    ///
-    /// Note: Currently not enforced by the underlying pool implementation.
-    /// Exposed for API consistency and future support.
-    ///
-    /// Args:
-    ///     size: Minimum idle connections to maintain
-    ///
-    /// Returns:
-    ///     Self for method chaining.
-    #[pyo3(text_signature = "(self, size)")]
-    fn min_idle(mut slf: PyRefMut<'_, Self>, size: usize) -> PyRefMut<'_, Self> {
-        slf.min_idle = Some(size);
-        slf
-    }
-
     /// Set connection acquisition timeout.
     ///
     /// Args:
@@ -490,7 +411,7 @@ impl PyConnectionPoolBuilder {
     ///     Self for method chaining.
     #[pyo3(text_signature = "(self, seconds)")]
     fn connection_timeout(mut slf: PyRefMut<'_, Self>, seconds: u64) -> PyRefMut<'_, Self> {
-        slf.connection_timeout = seconds;
+        slf.connection_timeout = Duration::from_secs(seconds);
         slf
     }
 
@@ -555,68 +476,40 @@ impl PyConnectionPoolBuilder {
     ///     `ConnectionPool`
     ///
     /// Raises:
-    ///     `InterfaceError`: If URL not set or invalid
-    ///     `ProgrammingError`: If `min_idle` > `max_size`
+    ///     `InterfaceError`: If the URL is not set or invalid, or no trust anchor can be loaded
     #[pyo3(text_signature = "(self)")]
     fn build(&self) -> PyResult<PyConnectionPool> {
         let url = self
             .url
-            .clone()
+            .as_deref()
             .ok_or_else(|| PyHdbError::interface("url not set - call .url() before .build()"))?;
+        let mut spec = ConnectSpecBuilder::from_url(url)?;
 
-        // Validate URL at pool creation time (fail-fast instead of lazy first-connection failure)
-        ParsedConnectionUrl::parse(&url)?;
-
-        // Validate min_idle doesn't exceed max_size
-        if let Some(min) = self.min_idle
-            && min > self.max_size
-        {
-            return Err(PyHdbError::programming(format!(
-                "min_idle ({min}) cannot exceed max_size ({})",
-                self.max_size
-            ))
-            .into());
+        if let Some(tls) = &self.tls_config {
+            spec.tls = Some(tls.mode.clone());
         }
-
-        let mut manager = match (&self.config, &self.tls_config) {
-            (None, None) => HanaConnectionManager::new(&url),
-            (Some(cfg), None) => HanaConnectionManager::with_config(
-                &url,
-                cfg.to_hdbconnect_config(),
-                cfg.statement_cache_size(),
-            ),
-            (None, Some(tls)) => HanaConnectionManager::with_tls(
-                &url,
-                None,
-                DEFAULT_CACHE_CAPACITY,
-                tls.inner.clone(),
-            ),
-            (Some(cfg), Some(tls)) => HanaConnectionManager::with_tls(
-                &url,
-                Some(cfg.to_hdbconnect_config()),
-                cfg.statement_cache_size(),
-                tls.inner.clone(),
-            ),
-        };
-
-        if let Some(ng) = &self.network_group {
-            manager = manager.with_network_group(ng.clone());
+        if let Some(group) = &self.network_group {
+            spec.network_group = Some(group.clone());
         }
+        spec.config.clone_from(&self.config);
 
-        let pool = Pool::builder(manager)
-            .max_size(self.max_size)
-            .wait_timeout(Some(std::time::Duration::from_secs(
-                self.connection_timeout,
-            )))
-            .runtime(deadpool::Runtime::Tokio1)
-            .build()
-            .map_err(|e| PyHdbError::operational(e.to_string()))?;
+        let pool = Pool::builder(HanaConnectionManager {
+            spec: spec.build()?,
+        })
+        .max_size(self.max_size)
+        .wait_timeout(Some(self.connection_timeout))
+        .runtime(deadpool::Runtime::Tokio1)
+        .build()
+        .map_err(|e| PyHdbError::operational(e.to_string()))?;
 
-        Ok(PyConnectionPool { pool, url })
+        Ok(PyConnectionPool { pool })
     }
 
     fn __repr__(&self) -> String {
-        let url = self.url.as_deref().unwrap_or("<not set>");
+        let url = self
+            .url
+            .as_deref()
+            .map_or_else(|| "<not set>".to_string(), redact_password);
         format!(
             "ConnectionPoolBuilder(url={url:?}, max_size={}, tls={})",
             self.max_size,
@@ -625,13 +518,17 @@ impl PyConnectionPoolBuilder {
     }
 }
 
-#[pyclass(name = "PoolStatus", module = "hdbconnect.aio")]
+/// Sizes of a pool at one moment.
+#[pyclass(name = "PoolStatus", module = "pyhdb_rs._core")]
 #[derive(Debug, Clone)]
 pub struct PoolStatus {
+    /// Connections currently held by the pool.
     #[pyo3(get)]
     pub size: usize,
+    /// Connections ready to be borrowed.
     #[pyo3(get)]
     pub available: usize,
+    /// Upper bound of the pool.
     #[pyo3(get)]
     pub max_size: usize,
 }
@@ -649,16 +546,17 @@ impl PoolStatus {
 /// A connection borrowed from the pool.
 ///
 /// Automatically returns to the pool when dropped via deadpool's RAII mechanism.
-#[pyclass(name = "PooledConnection", module = "hdbconnect.aio")]
+#[pyclass(name = "PooledConnection", module = "pyhdb_rs._core")]
 pub struct PooledConnection {
-    // Wrapped in `Arc<TokioMutex>` for thread-safe async access. `None` = returned to pool.
-    object: Arc<TokioMutex<Option<PooledObject>>>,
+    slot: PooledSlot,
+    source: SessionSource,
 }
 
 impl PooledConnection {
-    pub fn new(obj: PooledObject) -> Self {
+    fn new(slot: PooledSlot) -> Self {
         Self {
-            object: Arc::new(TokioMutex::new(Some(obj))),
+            source: SessionSource::Pooled(Arc::clone(&slot)),
+            slot,
         }
     }
 }
@@ -671,132 +569,33 @@ impl std::fmt::Debug for PooledConnection {
 
 #[pymethods]
 impl PooledConnection {
-    /// Executes a SQL query and returns an Arrow `RecordBatchReader`.
-    ///
-    /// Args:
-    ///     sql: SQL query string
-    ///     config: Optional Arrow configuration (`batch_size`, etc.)
-    ///
-    /// Returns:
-    ///     `RecordBatchReader` for streaming results
-    ///
-    /// Example:
-    /// ```python
-    /// from pyhdb_rs import ArrowConfig
-    /// import polars as pl
-    ///
-    /// # With default config
-    /// async with pool.acquire() as conn:
-    ///     reader = await conn.execute_arrow("SELECT * FROM T")
-    ///     df = pl.from_arrow(reader)
-    ///
-    /// # With custom batch size
-    /// config = ArrowConfig(batch_size=10000)
-    /// async with pool.acquire() as conn:
-    ///     reader = await conn.execute_arrow("SELECT * FROM T", config=config)
-    /// ```
-    #[pyo3(signature = (sql, config=None))]
-    fn execute_arrow<'py>(
-        &self,
-        py: Python<'py>,
-        sql: String,
-        config: Option<&PyArrowConfig>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let batch_size = get_batch_size(config);
-        let object = Arc::clone(&self.object);
-
-        crate::async_support::future_into_py(py, async move {
-            let mut guard = object.lock().await;
-            let obj = guard
-                .as_mut()
-                .ok_or_else(|| ConnectionState::ReturnedToPool.into_error())?;
-
-            let reader = execute_arrow_impl(&mut obj.connection, &sql, batch_size).await?;
-            drop(guard);
-            Ok(reader)
-        })
-    }
-
-    fn cursor(&self) -> super::cursor::AsyncPyCursor {
-        super::cursor::AsyncPyCursor::from_pooled(Arc::clone(&self.object))
+    fn cursor(&self) -> AsyncPyCursor {
+        AsyncPyCursor::new(self.source.clone())
     }
 
     fn commit<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let object = Arc::clone(&self.object);
-
-        crate::async_support::future_into_py(py, async move {
-            let mut guard = object.lock().await;
-            let obj = guard
-                .as_mut()
-                .ok_or_else(|| ConnectionState::ReturnedToPool.into_error())?;
-
-            commit_impl(&mut obj.connection).await
-        })
+        self.source.commit(py)
     }
 
     fn rollback<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let object = Arc::clone(&self.object);
-
-        crate::async_support::future_into_py(py, async move {
-            let mut guard = object.lock().await;
-            let obj = guard
-                .as_mut()
-                .ok_or_else(|| ConnectionState::ReturnedToPool.into_error())?;
-
-            rollback_impl(&mut obj.connection).await
-        })
+        self.source.rollback(py)
     }
 
     /// Get current fetch size (rows per network round-trip).
     #[getter]
     fn fetch_size<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let object = Arc::clone(&self.object);
-
-        crate::async_support::future_into_py(py, async move {
-            let guard = object.lock().await;
-            let obj = guard
-                .as_ref()
-                .ok_or_else(|| ConnectionState::ReturnedToPool.into_error())?;
-
-            let val = obj.connection.fetch_size().await;
-            Ok(val)
-        })
+        self.source.fetch_size(py)
     }
 
     /// Set fetch size at runtime (async operation).
     fn set_fetch_size<'py>(&self, py: Python<'py>, value: u32) -> PyResult<Bound<'py, PyAny>> {
-        validate_positive_u32(value, "fetch_size")?;
-        let object = Arc::clone(&self.object);
-
-        crate::async_support::future_into_py(py, async move {
-            let mut guard = object.lock().await;
-            let obj = guard
-                .as_mut()
-                .ok_or_else(|| ConnectionState::ReturnedToPool.into_error())?;
-
-            obj.connection.set_fetch_size(value).await;
-            Ok(())
-        })
+        self.source.set_fetch_size(py, value)
     }
 
     /// Get current read timeout in seconds (`None` = no timeout).
     #[getter]
     fn read_timeout<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let object = Arc::clone(&self.object);
-
-        crate::async_support::future_into_py(py, async move {
-            let guard = object.lock().await;
-            let obj = guard
-                .as_ref()
-                .ok_or_else(|| ConnectionState::ReturnedToPool.into_error())?;
-
-            let timeout = obj
-                .connection
-                .read_timeout()
-                .await
-                .map_err(PyHdbError::from)?;
-            Ok(timeout.map(|d: std::time::Duration| d.as_secs_f64()))
-        })
+        self.source.read_timeout(py)
     }
 
     /// Set read timeout at runtime (async operation).
@@ -805,72 +604,24 @@ impl PooledConnection {
         py: Python<'py>,
         value: Option<f64>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        validate_non_negative_f64(value, "read_timeout")?;
-        let object = Arc::clone(&self.object);
-
-        crate::async_support::future_into_py(py, async move {
-            let mut guard = object.lock().await;
-            let obj = guard
-                .as_mut()
-                .ok_or_else(|| ConnectionState::ReturnedToPool.into_error())?;
-
-            let duration = value
-                .filter(|&v| v > 0.0)
-                .map(std::time::Duration::from_secs_f64);
-            obj.connection
-                .set_read_timeout(duration)
-                .await
-                .map_err(PyHdbError::from)?;
-            Ok(())
-        })
+        self.source.set_read_timeout(py, value)
     }
 
     /// Get current LOB read length.
     #[getter]
     fn lob_read_length<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let object = Arc::clone(&self.object);
-
-        crate::async_support::future_into_py(py, async move {
-            let guard = object.lock().await;
-            let obj = guard
-                .as_ref()
-                .ok_or_else(|| ConnectionState::ReturnedToPool.into_error())?;
-
-            let val = obj.connection.lob_read_length().await;
-            Ok(val)
-        })
+        self.source.lob_read_length(py)
     }
 
     /// Set LOB read length at runtime (async operation).
     fn set_lob_read_length<'py>(&self, py: Python<'py>, value: u32) -> PyResult<Bound<'py, PyAny>> {
-        validate_positive_u32(value, "lob_read_length")?;
-        let object = Arc::clone(&self.object);
-
-        crate::async_support::future_into_py(py, async move {
-            let mut guard = object.lock().await;
-            let obj = guard
-                .as_mut()
-                .ok_or_else(|| ConnectionState::ReturnedToPool.into_error())?;
-
-            obj.connection.set_lob_read_length(value).await;
-            Ok(())
-        })
+        self.source.set_lob_read_length(py, value)
     }
 
     /// Get current LOB write length.
     #[getter]
     fn lob_write_length<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let object = Arc::clone(&self.object);
-
-        crate::async_support::future_into_py(py, async move {
-            let guard = object.lock().await;
-            let obj = guard
-                .as_ref()
-                .ok_or_else(|| ConnectionState::ReturnedToPool.into_error())?;
-
-            let val = obj.connection.lob_write_length().await;
-            Ok(val)
-        })
+        self.source.lob_write_length(py)
     }
 
     /// Set LOB write length at runtime (async operation).
@@ -879,23 +630,8 @@ impl PooledConnection {
         py: Python<'py>,
         value: u32,
     ) -> PyResult<Bound<'py, PyAny>> {
-        validate_positive_u32(value, "lob_write_length")?;
-        let object = Arc::clone(&self.object);
-
-        crate::async_support::future_into_py(py, async move {
-            let mut guard = object.lock().await;
-            let obj = guard
-                .as_mut()
-                .ok_or_else(|| ConnectionState::ReturnedToPool.into_error())?;
-
-            obj.connection.set_lob_write_length(value).await;
-            Ok(())
-        })
+        self.source.set_lob_write_length(py, value)
     }
-
-    // ═══════════════════════════════════════════════════════════════════════════════
-    // Application Metadata Methods (using shared implementations from common.rs)
-    // ═══════════════════════════════════════════════════════════════════════════════
 
     /// Set the application name for monitoring.
     ///
@@ -913,15 +649,7 @@ impl PooledConnection {
     ///         await conn.set_application(`OrderProcessingService`)
     ///     ```
     fn set_application<'py>(&self, py: Python<'py>, name: String) -> PyResult<Bound<'py, PyAny>> {
-        let object = Arc::clone(&self.object);
-        crate::async_support::future_into_py(py, async move {
-            let guard = object.lock().await;
-            let obj = guard
-                .as_ref()
-                .ok_or_else(|| ConnectionState::ReturnedToPool.into_error())?;
-            set_application_impl(&obj.connection, &name).await;
-            Ok(())
-        })
+        self.source.set_application(py, name)
     }
 
     /// Set the application user for monitoring.
@@ -945,15 +673,7 @@ impl PooledConnection {
         py: Python<'py>,
         user: String,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let object = Arc::clone(&self.object);
-        crate::async_support::future_into_py(py, async move {
-            let guard = object.lock().await;
-            let obj = guard
-                .as_ref()
-                .ok_or_else(|| ConnectionState::ReturnedToPool.into_error())?;
-            set_application_user_impl(&obj.connection, &user).await;
-            Ok(())
-        })
+        self.source.set_application_user(py, user)
     }
 
     /// Set the application version for monitoring.
@@ -974,15 +694,7 @@ impl PooledConnection {
         py: Python<'py>,
         version: String,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let object = Arc::clone(&self.object);
-        crate::async_support::future_into_py(py, async move {
-            let guard = object.lock().await;
-            let obj = guard
-                .as_ref()
-                .ok_or_else(|| ConnectionState::ReturnedToPool.into_error())?;
-            set_application_version_impl(&obj.connection, &version).await;
-            Ok(())
-        })
+        self.source.set_application_version(py, version)
     }
 
     /// Set the application source location for debugging.
@@ -1003,15 +715,7 @@ impl PooledConnection {
         py: Python<'py>,
         source: String,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let object = Arc::clone(&self.object);
-        crate::async_support::future_into_py(py, async move {
-            let guard = object.lock().await;
-            let obj = guard
-                .as_ref()
-                .ok_or_else(|| ConnectionState::ReturnedToPool.into_error())?;
-            set_application_source_impl(&obj.connection, &source).await;
-            Ok(())
-        })
+        self.source.set_application_source(py, source)
     }
 
     /// Get client context information sent to server.
@@ -1032,19 +736,8 @@ impl PooledConnection {
     ///         print(f"Application: {info.get('APPLICATION')}")
     ///     ```
     fn client_info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let object = Arc::clone(&self.object);
-        crate::async_support::future_into_py(py, async move {
-            let guard = object.lock().await;
-            let obj = guard
-                .as_ref()
-                .ok_or_else(|| ConnectionState::ReturnedToPool.into_error())?;
-            Ok(client_info_impl(&obj.connection).await)
-        })
+        self.source.client_info(py)
     }
-
-    // ═══════════════════════════════════════════════════════════════════════════════
-    // Connection Statistics Methods (using shared implementations from common.rs)
-    // ═══════════════════════════════════════════════════════════════════════════════
 
     /// Get the connection ID assigned by SAP HANA server.
     ///
@@ -1061,14 +754,7 @@ impl PooledConnection {
     ///         print(f"Connected with ID: {conn_id}")
     ///     ```
     fn connection_id<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let object = Arc::clone(&self.object);
-        crate::async_support::future_into_py(py, async move {
-            let guard = object.lock().await;
-            let obj = guard
-                .as_ref()
-                .ok_or_else(|| ConnectionState::ReturnedToPool.into_error())?;
-            Ok(connection_id_impl(&obj.connection).await)
-        })
+        self.source.connection_id(py)
     }
 
     /// Get current server memory usage for this connection.
@@ -1086,14 +772,7 @@ impl PooledConnection {
     ///         print(f"Server memory: {memory / 1024 / 1024:.2f} MB")
     ///     ```
     fn server_memory_usage<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let object = Arc::clone(&self.object);
-        crate::async_support::future_into_py(py, async move {
-            let guard = object.lock().await;
-            let obj = guard
-                .as_ref()
-                .ok_or_else(|| ConnectionState::ReturnedToPool.into_error())?;
-            Ok(server_memory_usage_impl(&obj.connection).await)
-        })
+        self.source.server_memory_usage(py)
     }
 
     /// Get cumulative server processing time for this connection.
@@ -1114,14 +793,7 @@ impl PooledConnection {
     ///         print(f"Server processing time: {proc_time} microseconds")
     ///     ```
     fn server_processing_time<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let object = Arc::clone(&self.object);
-        crate::async_support::future_into_py(py, async move {
-            let guard = object.lock().await;
-            let obj = guard
-                .as_ref()
-                .ok_or_else(|| ConnectionState::ReturnedToPool.into_error())?;
-            Ok(server_processing_time_impl(&obj.connection).await)
-        })
+        self.source.server_processing_time(py)
     }
 
     /// Get connection performance statistics.
@@ -1144,14 +816,7 @@ impl PooledConnection {
     ///         print(f"Roundtrips: {stats.call_count}")
     ///     ```
     fn statistics<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let object = Arc::clone(&self.object);
-        crate::async_support::future_into_py(py, async move {
-            let guard = object.lock().await;
-            let obj = guard
-                .as_ref()
-                .ok_or_else(|| ConnectionState::ReturnedToPool.into_error())?;
-            Ok(statistics_impl(&obj.connection).await)
-        })
+        self.source.statistics(py)
     }
 
     /// Reset connection statistics to zero.
@@ -1169,20 +834,22 @@ impl PooledConnection {
     ///         stats = await conn.statistics()
     ///     ```
     fn reset_statistics<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let object = Arc::clone(&self.object);
-        crate::async_support::future_into_py(py, async move {
-            let mut guard = object.lock().await;
-            let obj = guard
-                .as_mut()
-                .ok_or_else(|| ConnectionState::ReturnedToPool.into_error())?;
-            reset_statistics_impl(&mut obj.connection).await;
-            Ok(())
-        })
+        self.source.reset_statistics(py)
     }
 
-    // ═══════════════════════════════════════════════════════════════════════════════
-    // Other Methods
-    // ═══════════════════════════════════════════════════════════════════════════════
+    /// Get prepared statement cache statistics.
+    ///
+    /// Returns an awaitable that resolves to `CacheStats`.
+    fn cache_stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.source.cache_stats(py)
+    }
+
+    /// Clear the prepared statement cache.
+    ///
+    /// Returns an awaitable that completes when the cache is cleared.
+    fn clear_cache<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.source.clear_cache(py)
+    }
 
     /// Check if pooled connection is valid.
     ///
@@ -1212,59 +879,37 @@ impl PooledConnection {
         py: Python<'py>,
         check_connection: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let object = Arc::clone(&self.object);
-
-        crate::async_support::future_into_py(py, async move {
-            let mut guard = object.lock().await;
-            match guard.as_mut() {
-                Some(obj) if check_connection => {
-                    Ok(obj.connection.query(VALIDATION_QUERY).await.is_ok())
-                }
-                Some(_) => Ok(true),
-                None => Ok(false), // Returned to pool
-            }
-        })
+        self.source.is_valid(py, check_connection)
     }
 
-    /// Get prepared statement cache statistics.
+    /// Executes a SQL query and returns an Arrow `RecordBatchReader`.
     ///
-    /// Returns an awaitable that resolves to `CacheStats`.
-    fn cache_stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let object = Arc::clone(&self.object);
-
-        crate::async_support::future_into_py(py, async move {
-            let guard = object.lock().await;
-            let obj = guard
-                .as_ref()
-                .ok_or_else(|| ConnectionState::ReturnedToPool.into_error())?;
-
-            let stats: CacheStatistics = obj.statement_cache.stats();
-            Ok(PyCacheStats::from(stats))
-        })
-    }
-
-    /// Clear the prepared statement cache.
+    /// Args:
+    ///     sql: SQL query string
+    ///     config: Optional Arrow configuration (`batch_size`, `max_lob_bytes`)
+    ///     parameters: Optional values bound to the `?` placeholders
     ///
-    /// Returns an awaitable that completes when the cache is cleared.
-    fn clear_cache<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let object = Arc::clone(&self.object);
-
-        crate::async_support::future_into_py(py, async move {
-            let mut guard = object.lock().await;
-            let obj = guard
-                .as_mut()
-                .ok_or_else(|| ConnectionState::ReturnedToPool.into_error())?;
-
-            let evicted = obj.statement_cache.clear();
-            drop(evicted);
-            Ok(())
-        })
+    /// Returns:
+    ///     `RecordBatchReader` for streaming results
+    ///
+    /// Example:
+    /// ```python
+    /// reader = await conn.execute_arrow("SELECT * FROM T WHERE ID = ?", parameters=[1])
+    /// df = pl.DataFrame(reader)
+    /// ```
+    #[pyo3(signature = (sql, config=None, *, parameters=None))]
+    fn execute_arrow<'py>(
+        &self,
+        py: Python<'py>,
+        sql: String,
+        config: Option<&PyArrowConfig>,
+        parameters: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        self.source.execute_arrow(py, sql, config, parameters)
     }
 
-    // PyO3 requires &self for Python __aenter__ protocol binding.
-    #[allow(clippy::unused_self)]
-    fn __aenter__(slf: Py<Self>) -> Py<Self> {
-        slf
+    fn __aenter__(slf: Py<Self>, py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
+        future_into_py(py, async move { Ok(slf) })
     }
 
     fn __aexit__<'py>(
@@ -1274,17 +919,18 @@ impl PooledConnection {
         _exc_val: Option<&Bound<'py, PyAny>>,
         _exc_tb: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let object = Arc::clone(&self.object);
-
-        crate::async_support::future_into_py(py, async move {
-            let mut guard = object.lock().await;
-            let _ = guard.take();
+        let slot = Arc::clone(&self.slot);
+        future_into_py(py, async move {
+            release(&slot);
             Ok(false)
         })
     }
 
-    // PyO3 requires &self for Python method binding.
-    #[allow(clippy::unused_self)]
+    #[expect(
+        clippy::unused_self,
+        clippy::missing_const_for_fn,
+        reason = "Python method"
+    )]
     fn __repr__(&self) -> &'static str {
         "PooledConnection()"
     }
@@ -1292,16 +938,14 @@ impl PooledConnection {
 
 #[cfg(test)]
 mod tests {
-    use std::assert_matches;
-
     use super::*;
+    use crate::tls::TlsMode;
 
     #[test]
     fn test_pool_config_default() {
         let config = PoolConfig::default();
         assert_eq!(config.max_size, 10);
-        assert_eq!(config.min_idle, None);
-        assert_eq!(config.connection_timeout_secs, 30);
+        assert_eq!(config.connection_timeout, Duration::from_secs(30));
         assert_eq!(config.max_cached_statements, DEFAULT_CACHE_CAPACITY);
     }
 
@@ -1309,15 +953,13 @@ mod tests {
     fn test_pool_config_clone() {
         let config = PoolConfig {
             max_size: 20,
-            min_idle: Some(5),
-            connection_timeout_secs: 60,
+            connection_timeout: Duration::from_secs(60),
             max_cached_statements: 32,
         };
 
-        let cloned = config.clone();
+        let cloned = config;
         assert_eq!(cloned.max_size, 20);
-        assert_eq!(cloned.min_idle, Some(5));
-        assert_eq!(cloned.connection_timeout_secs, 60);
+        assert_eq!(cloned.connection_timeout, Duration::from_secs(60));
         assert_eq!(cloned.max_cached_statements, 32);
     }
 
@@ -1327,58 +969,6 @@ mod tests {
         let debug_str = format!("{config:?}");
         assert!(debug_str.contains("PoolConfig"));
         assert!(debug_str.contains("max_size"));
-    }
-
-    #[test]
-    fn test_hana_connection_manager_new() {
-        let manager = HanaConnectionManager::new("hdbsql://user:pass@host:30015");
-        let debug_str = format!("{manager:?}");
-        assert!(debug_str.contains("HanaConnectionManager"));
-        assert!(manager.tls_config.is_none());
-        assert!(manager.network_group.is_none());
-    }
-
-    #[test]
-    fn test_hana_connection_manager_with_config() {
-        let config = ConnectionConfiguration::default();
-        let manager =
-            HanaConnectionManager::with_config("hdbsql://user:pass@host:30015", config, 32);
-        assert!(manager.config.is_some());
-        assert_eq!(manager.cache_size, 32);
-        assert!(manager.tls_config.is_none());
-    }
-
-    #[test]
-    fn test_hana_connection_manager_with_tls() {
-        let manager = HanaConnectionManager::with_tls(
-            "hdbsql://user:pass@host:30015",
-            None,
-            DEFAULT_CACHE_CAPACITY,
-            TlsConfigInner::RootCertificates,
-        );
-        assert!(manager.tls_config.is_some());
-        assert_matches!(manager.tls_config, Some(TlsConfigInner::RootCertificates));
-    }
-
-    #[test]
-    fn test_hana_connection_manager_with_tls_and_config() {
-        let config = ConnectionConfiguration::default();
-        let manager = HanaConnectionManager::with_tls(
-            "hdbsql://user:pass@host:30015",
-            Some(config),
-            64,
-            TlsConfigInner::Directory("/path/to/certs".to_string()),
-        );
-        assert!(manager.config.is_some());
-        assert!(manager.tls_config.is_some());
-        assert_eq!(manager.cache_size, 64);
-    }
-
-    #[test]
-    fn test_hana_connection_manager_with_network_group() {
-        let manager = HanaConnectionManager::new("hdbsql://user:pass@host:30015")
-            .with_network_group("analytics_group".to_string());
-        assert_eq!(manager.network_group, Some("analytics_group".to_string()));
     }
 
     #[test]
@@ -1403,7 +993,7 @@ mod tests {
             max_size: 10,
         };
 
-        let cloned = status.clone();
+        let cloned = status;
         assert_eq!(cloned.size, 5);
         assert_eq!(cloned.available, 3);
         assert_eq!(cloned.max_size, 10);
@@ -1430,8 +1020,7 @@ mod tests {
         let builder = PyConnectionPoolBuilder::new();
         assert!(builder.url.is_none());
         assert_eq!(builder.max_size, 10);
-        assert!(builder.min_idle.is_none());
-        assert_eq!(builder.connection_timeout, 30);
+        assert_eq!(builder.connection_timeout, Duration::from_secs(30));
         assert!(builder.config.is_none());
         assert!(builder.tls_config.is_none());
         assert!(builder.network_group.is_none());
@@ -1451,167 +1040,49 @@ mod tests {
         assert!(result.is_err());
     }
 
-    #[test]
-    fn test_pool_builder_build_min_idle_exceeds_max_size() {
-        let builder = PyConnectionPoolBuilder {
-            url: Some("hdbsql://user:pass@host:30015".to_string()),
-            max_size: 5,
-            min_idle: Some(10),
-            connection_timeout: 30,
-            config: None,
-            tls_config: None,
-            network_group: None,
-        };
+    const URL: &str = "hdbsql://user:secret@host:30015";
 
-        let result = builder.build();
-        assert!(result.is_err());
+    fn builder_with_url() -> PyConnectionPoolBuilder {
+        PyConnectionPoolBuilder {
+            url: Some(URL.to_string()),
+            ..PyConnectionPoolBuilder::new()
+        }
     }
 
     #[test]
-    fn test_pool_builder_with_tls_config() {
-        let builder = PyConnectionPoolBuilder {
-            url: Some("hdbsql://user:pass@host:30015".to_string()),
-            max_size: 10,
-            min_idle: None,
-            connection_timeout: 30,
-            config: None,
-            tls_config: Some(PyTlsConfig {
-                inner: TlsConfigInner::RootCertificates,
-            }),
-            network_group: None,
-        };
-
-        assert!(builder.tls_config.is_some());
-    }
-
-    #[test]
-    fn test_pool_builder_with_network_group() {
-        let builder = PyConnectionPoolBuilder {
-            url: Some("hdbsql://user:pass@host:30015".to_string()),
-            max_size: 10,
-            min_idle: None,
-            connection_timeout: 30,
-            config: None,
-            tls_config: None,
-            network_group: Some("ha_group".to_string()),
-        };
-
-        assert_eq!(builder.network_group, Some("ha_group".to_string()));
-    }
-
-    #[test]
-    fn test_pool_builder_clone() {
-        let builder = PyConnectionPoolBuilder {
-            url: Some("hdbsql://user:pass@host:30015".to_string()),
-            max_size: 20,
-            min_idle: Some(5),
-            connection_timeout: 60,
-            config: None,
-            tls_config: None,
-            network_group: Some("test_group".to_string()),
-        };
-
-        let cloned = builder.clone();
-        assert_eq!(cloned.url, builder.url);
-        assert_eq!(cloned.max_size, 20);
-        assert_eq!(cloned.min_idle, Some(5));
-        assert_eq!(cloned.connection_timeout, 60);
-        assert_eq!(cloned.network_group, Some("test_group".to_string()));
-    }
-
-    #[test]
-    fn test_pool_builder_debug() {
-        let builder = PyConnectionPoolBuilder::new();
-        let debug_str = format!("{builder:?}");
-        assert!(debug_str.contains("PyConnectionPoolBuilder"));
-    }
-
-    #[test]
-    fn test_pool_builder_repr() {
-        let builder = PyConnectionPoolBuilder {
-            url: Some("hdbsql://user:pass@host:30015".to_string()),
-            max_size: 10,
-            min_idle: None,
-            connection_timeout: 30,
-            config: None,
-            tls_config: None,
-            network_group: None,
-        };
-
-        let repr = builder.__repr__();
-        assert!(repr.contains("ConnectionPoolBuilder"));
-        assert!(repr.contains("max_size=10"));
-        assert!(repr.contains("tls=false"));
+    fn test_pool_builder_repr_and_debug_redact_the_password() {
+        let builder = builder_with_url();
+        for text in [builder.__repr__(), format!("{builder:?}")] {
+            assert!(text.contains("ConnectionPoolBuilder"));
+            assert!(text.contains("user:***@host"));
+            assert!(!text.contains("secret"));
+            assert!(text.contains("max_size=10"));
+            assert!(text.contains("tls=false"));
+        }
     }
 
     #[test]
     fn test_pool_builder_repr_no_url() {
-        let builder = PyConnectionPoolBuilder::new();
-        let repr = builder.__repr__();
-        assert!(repr.contains("<not set>"));
+        assert!(
+            PyConnectionPoolBuilder::new()
+                .__repr__()
+                .contains("<not set>")
+        );
     }
 
     #[test]
     fn test_pool_builder_repr_with_tls() {
         let builder = PyConnectionPoolBuilder {
-            url: Some("hdbsql://user:pass@host:30015".to_string()),
-            max_size: 10,
-            min_idle: None,
-            connection_timeout: 30,
-            config: None,
             tls_config: Some(PyTlsConfig {
-                inner: TlsConfigInner::RootCertificates,
+                mode: TlsMode::Insecure,
             }),
-            network_group: None,
+            ..builder_with_url()
         };
-
-        let repr = builder.__repr__();
-        assert!(repr.contains("tls=true"));
-    }
-
-    // ═══════════════════════════════════════════════════════════════════════════════
-    // TLS Configuration Tests
-    // ═══════════════════════════════════════════════════════════════════════════════
-
-    #[test]
-    fn test_apply_tls_directory() {
-        let mut builder = hdbconnect_async::ConnectParams::builder();
-        apply_tls_to_async_builder(
-            &TlsConfigInner::Directory("/path/to/certs".to_string()),
-            &mut builder,
-        );
-        // Builder is modified in place, no error means success
+        assert!(builder.__repr__().contains("tls=true"));
     }
 
     #[test]
-    fn test_apply_tls_environment() {
-        let mut builder = hdbconnect_async::ConnectParams::builder();
-        apply_tls_to_async_builder(
-            &TlsConfigInner::Environment("HANA_CA_CERT".to_string()),
-            &mut builder,
-        );
-    }
-
-    #[test]
-    fn test_apply_tls_direct() {
-        let mut builder = hdbconnect_async::ConnectParams::builder();
-        apply_tls_to_async_builder(
-            &TlsConfigInner::Direct(
-                "-----BEGIN CERTIFICATE-----\ntest\n-----END CERTIFICATE-----".to_string(),
-            ),
-            &mut builder,
-        );
-    }
-
-    #[test]
-    fn test_apply_tls_root_certificates() {
-        let mut builder = hdbconnect_async::ConnectParams::builder();
-        apply_tls_to_async_builder(&TlsConfigInner::RootCertificates, &mut builder);
-    }
-
-    #[test]
-    fn test_apply_tls_insecure() {
-        let mut builder = hdbconnect_async::ConnectParams::builder();
-        apply_tls_to_async_builder(&TlsConfigInner::Insecure, &mut builder);
+    fn schema_name_is_quoted() {
+        assert_eq!(set_schema_statement("A\"B"), "SET SCHEMA \"A\"\"B\"");
     }
 }

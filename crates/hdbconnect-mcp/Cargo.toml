@@ -39,16 +39,15 @@ auth = [
     "dep:openidconnect",
     "dep:reqwest",
     "dep:parking_lot",
-    "dep:tokio-util",
 ]
 cache = ["dep:parking_lot"]
+# Entry points for the targets in `fuzz/`.
+fuzzing = []
 http = [
     "rmcp/server-side-http",
     "rmcp/transport-streamable-http-server",
     "dep:axum",
     "dep:tower-http",
-    "dep:tokio-stream",
-    "dep:tokio-util",
 ]
 metrics = [
     "dep:metrics",
@@ -63,32 +62,31 @@ telemetry = [
 
 [dependencies]
 anyhow = { workspace = true }
-arc-swap = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true, optional = true }
 base64 = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 deadpool = { workspace = true, features = ["managed", "rt_tokio_1"] }
-futures = { workspace = true }
 hdbconnect_async = { workspace = true }
 jsonwebtoken = { workspace = true, optional = true }
 metrics = { workspace = true, optional = true }
 metrics-exporter-prometheus = { workspace = true, optional = true }
 openidconnect = { workspace = true, optional = true }
 opentelemetry = { workspace = true, optional = true }
-opentelemetry-otlp = { workspace = true, features = ["grpc-tonic"], optional = true }
+opentelemetry-otlp = { workspace = true, features = ["grpc-tonic", "tls-aws-lc", "tls-webpki-roots"], optional = true }
 opentelemetry_sdk = { workspace = true, features = ["rt-tokio"], optional = true }
 parking_lot = { workspace = true, optional = true }
+percent-encoding = { workspace = true }
 reqwest = { workspace = true, features = ["json"], optional = true }
 rmcp = { workspace = true, features = ["server", "macros", "transport-io", "elicitation", "schemars"] }
 rustls = { workspace = true, features = ["aws-lc-rs", "logging", "prefer-post-quantum", "std", "tls12"] }
 schemars = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "signal", "macros", "time"] }
-tokio-stream = { workspace = true, optional = true }
-tokio-util = { workspace = true, optional = true }
+tokio-util = { workspace = true, features = ["rt"] }
 toml = { workspace = true }
 tower-http = { workspace = true, features = ["cors", "trace", "timeout"], optional = true }
 tracing = { workspace = true }
@@ -100,5 +98,5 @@ url = { workspace = true }
 async-trait = { workspace = true }
 criterion = { workspace = true, features = ["async_tokio"] }
 parking_lot = { workspace = true }
-tempfile = { workspace = true }
+proptest = { workspace = true }
 tokio-test = { workspace = true }

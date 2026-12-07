@@ -6,8 +6,7 @@ use std::time::{Duration, Instant};
 use metrics::{counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram};
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 
-use crate::Result;
-use crate::error::Error;
+use crate::{ConfigError, Result};
 
 static PROMETHEUS_HANDLE: OnceLock<PrometheusHandle> = OnceLock::new();
 static START_TIME: OnceLock<Instant> = OnceLock::new();
@@ -38,7 +37,7 @@ const METRIC_POOL_ERRORS: &str = "hdbconnect_mcp_pool_errors_total";
 pub fn init_metrics() -> Result<()> {
     let handle = PrometheusBuilder::new()
         .install_recorder()
-        .map_err(|e| Error::Config(format!("Failed to install metrics recorder: {e}")))?;
+        .map_err(|e| ConfigError::unusable("Failed to install metrics recorder", e))?;
 
     PROMETHEUS_HANDLE.set(handle).ok();
     START_TIME.set(Instant::now()).ok();
@@ -155,17 +154,18 @@ pub fn record_cache_eviction(cache_type: &str) {
 }
 
 /// Update cache size gauge.
-#[allow(clippy::cast_precision_loss)]
+#[expect(clippy::cast_precision_loss, reason = "gauges are f64")]
 pub fn set_cache_size(cache_type: &str, size: u64) {
     gauge!(METRIC_CACHE_SIZE, "type" => cache_type.to_owned()).set(size as f64);
 }
 
 /// Update pool size gauges.
-#[allow(clippy::cast_precision_loss)]
-pub fn set_pool_stats(max: usize, available: usize, waiting: usize) {
+#[expect(clippy::cast_precision_loss, reason = "pool sizes are small")]
+pub fn set_pool_stats(max: usize, size: usize, available: usize, waiting: usize) {
     gauge!(METRIC_POOL_SIZE, "state" => "max".to_owned()).set(max as f64);
     gauge!(METRIC_POOL_SIZE, "state" => "available".to_owned()).set(available as f64);
-    gauge!(METRIC_POOL_SIZE, "state" => "in_use".to_owned()).set((max - available) as f64);
+    gauge!(METRIC_POOL_SIZE, "state" => "in_use".to_owned())
+        .set(size.saturating_sub(available) as f64);
     gauge!(METRIC_POOL_SIZE, "state" => "waiting".to_owned()).set(waiting as f64);
 }
 
@@ -186,7 +186,7 @@ mod tests {
     #[test]
     fn test_render_metrics_without_init() {
         let output = render_metrics();
-        assert!(output.is_empty());
+        assert_eq!(output, "");
     }
 
     #[test]
@@ -234,9 +234,8 @@ mod tests {
 
     #[test]
     fn test_set_pool_stats_does_not_panic() {
-        set_pool_stats(10, 5, 2);
-        set_pool_stats(0, 0, 0);
-        set_pool_stats(100, 100, 0);
+        set_pool_stats(10, 8, 5, 2);
+        set_pool_stats(0, 0, 0, 0);
     }
 
     #[test]
@@ -253,20 +252,42 @@ mod tests {
     }
 
     #[test]
+    fn recorded_series_are_rendered() {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        ::metrics::with_local_recorder(&recorder, || {
+            register_metrics();
+            record_request("execute_sql");
+            record_query("execute_sql", Duration::from_millis(5), 3, false);
+            record_query_error("execute_sql", "server");
+            set_pool_stats(4, 3, 1, 0);
+        });
+        let output = handle.render();
+        for line in [
+            r#"hdbconnect_mcp_requests_total{method="execute_sql"} 1"#,
+            r#"hdbconnect_mcp_query_rows_total{tool="execute_sql"} 3"#,
+            r#"hdbconnect_mcp_pool_connections{state="in_use"} 2"#,
+            "# HELP hdbconnect_mcp_query_errors_total Total query errors",
+        ] {
+            assert!(output.contains(line), "{line} missing in {output}");
+        }
+    }
+
+    #[test]
     fn test_metric_constants() {
-        assert!(!METRIC_UPTIME.is_empty());
-        assert!(!METRIC_INFO.is_empty());
-        assert!(!METRIC_REQUESTS.is_empty());
-        assert!(!METRIC_QUERY_DURATION.is_empty());
-        assert!(!METRIC_QUERY_TOTAL.is_empty());
-        assert!(!METRIC_QUERY_ERRORS.is_empty());
-        assert!(!METRIC_QUERY_ROWS.is_empty());
-        assert!(!METRIC_CACHE_HITS.is_empty());
-        assert!(!METRIC_CACHE_MISSES.is_empty());
-        assert!(!METRIC_CACHE_EVICTIONS.is_empty());
-        assert!(!METRIC_CACHE_SIZE.is_empty());
-        assert!(!METRIC_POOL_SIZE.is_empty());
-        assert!(!METRIC_POOL_WAIT_TIME.is_empty());
-        assert!(!METRIC_POOL_ERRORS.is_empty());
+        assert_ne!(METRIC_UPTIME, "");
+        assert_ne!(METRIC_INFO, "");
+        assert_ne!(METRIC_REQUESTS, "");
+        assert_ne!(METRIC_QUERY_DURATION, "");
+        assert_ne!(METRIC_QUERY_TOTAL, "");
+        assert_ne!(METRIC_QUERY_ERRORS, "");
+        assert_ne!(METRIC_QUERY_ROWS, "");
+        assert_ne!(METRIC_CACHE_HITS, "");
+        assert_ne!(METRIC_CACHE_MISSES, "");
+        assert_ne!(METRIC_CACHE_EVICTIONS, "");
+        assert_ne!(METRIC_CACHE_SIZE, "");
+        assert_ne!(METRIC_POOL_SIZE, "");
+        assert_ne!(METRIC_POOL_WAIT_TIME, "");
+        assert_ne!(METRIC_POOL_ERRORS, "");
     }
 }

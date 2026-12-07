@@ -29,10 +29,10 @@ status: moc
 | 007 | MCP tools and guardrails | [[007-mcp-tools-and-guardrails/spec\|spec]], [[007-mcp-tools-and-guardrails/plan\|plan]] |
 | 008 | MCP server runtime | [[008-mcp-server-runtime/spec\|spec]], [[008-mcp-server-runtime/plan\|plan]] |
 
-## Feature changes (planned)
+## Feature changes
 
 | ID | Feature | Issue | Extends | Documents |
 |----|---------|-------|---------|-----------|
-| 001 | Async parameter binding | #267 | 006 | [[001-async-cursor-parameter-binding/spec\|spec]], [[001-async-cursor-parameter-binding/plan\|plan]], [[001-async-cursor-parameter-binding/tasks\|tasks]] |
-| 002 | HANA vector types | #268 | 004, 005, 007 | [[002-hana-vector-types-support/spec\|spec]], [[002-hana-vector-types-support/plan\|plan]], [[002-hana-vector-types-support/tasks\|tasks]] |
-| 003 | MCP view and schema discovery | #269 | 007 | [[003-mcp-view-and-schema-discovery/spec\|spec]], [[003-mcp-view-and-schema-discovery/plan\|plan]], [[003-mcp-view-and-schema-discovery/tasks\|tasks]] |
+| 001 | Async parameter binding (implemented) | #267 | 006 | [[001-async-cursor-parameter-binding/spec\|spec]], [[001-async-cursor-parameter-binding/plan\|plan]], [[001-async-cursor-parameter-binding/tasks\|tasks]] |
+| 002 | HANA vector types (planned) | #268 | 004, 005, 007 | [[002-hana-vector-types-support/spec\|spec]], [[002-hana-vector-types-support/plan\|plan]], [[002-hana-vector-types-support/tasks\|tasks]] |
+| 003 | MCP view and schema discovery (implemented; live verification pending) | #269 | 007 | [[003-mcp-view-and-schema-discovery/spec\|spec]], [[003-mcp-view-and-schema-discovery/plan\|plan]], [[003-mcp-view-and-schema-discovery/tasks\|tasks]] |

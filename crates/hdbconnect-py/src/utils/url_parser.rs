@@ -1,6 +1,10 @@
 //! URL parsing utilities for connection strings.
 
+use std::path::PathBuf;
+
+use crate::connect_spec::DEFAULT_PORT;
 use crate::error::PyHdbError;
+use crate::tls::{TlsMode, TrustSource};
 
 fn percent_decode(s: &str) -> Result<String, PyHdbError> {
     percent_encoding::percent_decode_str(s)
@@ -25,8 +29,107 @@ pub struct ParsedConnectionUrl {
     pub password: String,
     /// Optional database/tenant name.
     pub database: Option<String>,
-    /// Whether TLS should be enabled (hdbsqls:// scheme).
-    pub use_tls: bool,
+    /// TLS settings of an `hdbsqls://` URL; `None` for a plain connection.
+    pub(crate) tls: Option<TlsMode>,
+    /// Network group of a scale-out or HA deployment.
+    pub network_group: Option<String>,
+    /// Locale announced to the server.
+    pub client_locale: Option<ClientLocale>,
+    /// Whether request compression is switched off.
+    pub no_compression: bool,
+}
+
+/// Where the client locale comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClientLocale {
+    /// The given locale.
+    Explicit(String),
+    /// The value of the `LANG` environment variable.
+    FromEnv,
+}
+
+/// Options of the URL query string.
+#[derive(Default)]
+struct UrlOptions {
+    trust: Vec<TrustSource>,
+    insecure: bool,
+    database: Option<String>,
+    network_group: Option<String>,
+    client_locale: Option<ClientLocale>,
+    no_compression: bool,
+}
+
+impl UrlOptions {
+    /// Errors name the option, never its value.
+    fn parse(url: &url::Url) -> Result<Self, PyHdbError> {
+        let mut options = Self::default();
+        for (key, value) in url.query_pairs() {
+            let text = || {
+                if value.is_empty() {
+                    Err(PyHdbError::interface(format!(
+                        "URL option {key} needs a value"
+                    )))
+                } else {
+                    Ok(value.to_string())
+                }
+            };
+            let flag = || match value.as_ref() {
+                "" | "true" => Ok(()),
+                _ => Err(PyHdbError::interface(format!(
+                    "URL option {key} takes no value"
+                ))),
+            };
+            match key.as_ref() {
+                "tls_certificate_dir" => options
+                    .trust
+                    .push(TrustSource::Directory(PathBuf::from(text()?))),
+                "tls_certificate_env" => options.trust.push(TrustSource::Environment(text()?)),
+                "use_mozillas_root_certificates" => {
+                    flag()?;
+                    options.trust.push(TrustSource::SystemRoots);
+                }
+                "insecure_omit_server_certificate_check" => {
+                    flag()?;
+                    options.insecure = true;
+                }
+                "db" => options.database = Some(text()?),
+                "network_group" => options.network_group = Some(text()?),
+                "client_locale" => options.client_locale = Some(ClientLocale::Explicit(text()?)),
+                "client_locale_from_env" => {
+                    flag()?;
+                    options.client_locale = Some(ClientLocale::FromEnv);
+                }
+                "no_compression" => {
+                    flag()?;
+                    options.no_compression = true;
+                }
+                _ => return Err(PyHdbError::interface(format!("unknown URL option: {key}"))),
+            }
+        }
+        Ok(options)
+    }
+}
+
+fn tls_mode(
+    trust: Vec<TrustSource>,
+    insecure: bool,
+    scheme: &str,
+) -> Result<Option<TlsMode>, PyHdbError> {
+    if scheme != "hdbsqls" {
+        if insecure || !trust.is_empty() {
+            return Err(PyHdbError::interface("TLS URL options require hdbsqls://"));
+        }
+        return Ok(None);
+    }
+    // ASSUMPTION: asking both to verify and not to verify is a mistake, not a preference.
+    match (insecure, trust.is_empty()) {
+        (true, true) => Ok(Some(TlsMode::Insecure)),
+        (true, false) => Err(PyHdbError::interface(
+            "insecure_omit_server_certificate_check conflicts with trust anchor options",
+        )),
+        (false, true) => Ok(Some(TlsMode::Verify(vec![TrustSource::SystemRoots]))),
+        (false, false) => Ok(Some(TlsMode::Verify(trust))),
+    }
 }
 
 impl std::fmt::Debug for ParsedConnectionUrl {
@@ -37,7 +140,10 @@ impl std::fmt::Debug for ParsedConnectionUrl {
             .field("user", &self.user)
             .field("password", &"[REDACTED]")
             .field("database", &self.database)
-            .field("use_tls", &self.use_tls)
+            .field("tls", &self.tls)
+            .field("network_group", &self.network_group)
+            .field("client_locale", &self.client_locale)
+            .field("no_compression", &self.no_compression)
             .finish()
     }
 }
@@ -61,6 +167,7 @@ impl ParsedConnectionUrl {
     /// - Host is missing
     /// - Username is missing
     /// - Password is missing
+    /// - A query option is unknown, malformed, or a TLS option on `hdbsql://`
     ///
     /// # Example
     ///
@@ -79,7 +186,7 @@ impl ParsedConnectionUrl {
             .ok_or_else(|| PyHdbError::interface("missing host in URL"))?
             .to_string();
 
-        let port = parsed.port().unwrap_or(30015);
+        let port = parsed.port().unwrap_or(DEFAULT_PORT);
 
         if parsed.username().is_empty() {
             return Err(PyHdbError::interface("missing username in URL"));
@@ -92,13 +199,22 @@ impl ParsedConnectionUrl {
                 .ok_or_else(|| PyHdbError::interface("missing password in URL"))?,
         )?;
 
-        let database = parsed
+        let path_database = parsed
             .path()
             .strip_prefix('/')
             .filter(|s| !s.is_empty())
             .map(String::from);
 
-        let use_tls = parsed.scheme() == "hdbsqls";
+        let options = UrlOptions::parse(&parsed)?;
+        let database = match (path_database, options.database) {
+            (Some(path), Some(option)) if path != option => {
+                return Err(PyHdbError::interface(
+                    "URL option db conflicts with the database in the URL path",
+                ));
+            }
+            (path, option) => path.or(option),
+        };
+        let tls = tls_mode(options.trust, options.insecure, parsed.scheme())?;
 
         Ok(Self {
             host,
@@ -106,7 +222,10 @@ impl ParsedConnectionUrl {
             user,
             password,
             database,
-            use_tls,
+            tls,
+            network_group: options.network_group,
+            client_locale: options.client_locale,
+            no_compression: options.no_compression,
         })
     }
 }
@@ -123,13 +242,13 @@ mod tests {
         assert_eq!(parsed.user, "user");
         assert_eq!(parsed.password, "pass");
         assert_eq!(parsed.database, Some("mydb".to_string()));
-        assert!(!parsed.use_tls);
+        assert!(parsed.tls.is_none());
     }
 
     #[test]
     fn test_parse_tls_url() {
         let parsed = ParsedConnectionUrl::parse("hdbsqls://user:pass@host:30015").unwrap();
-        assert!(parsed.use_tls);
+        assert!(matches!(parsed.tls, Some(TlsMode::Verify(_))));
     }
 
     #[test]
@@ -172,7 +291,7 @@ mod tests {
     fn test_debug_redacts_password() {
         let parsed =
             ParsedConnectionUrl::parse("hdbsql://user:secret_password@host:30015/mydb").unwrap();
-        let debug_output = format!("{:?}", parsed);
+        let debug_output = format!("{parsed:?}");
 
         assert!(
             debug_output.contains("[REDACTED]"),
@@ -190,5 +309,83 @@ mod tests {
             debug_output.contains("host"),
             "Debug output should still contain host"
         );
+    }
+
+    #[test]
+    fn parses_every_supported_option() {
+        let parsed = ParsedConnectionUrl::parse(
+            "hdbsqls://u:p@h?tls_certificate_dir=/certs&tls_certificate_env=CA\
+             &use_mozillas_root_certificates&db=T1&network_group=g&client_locale=de\
+             &no_compression",
+        )
+        .unwrap();
+        assert!(matches!(parsed.tls, Some(TlsMode::Verify(sources)) if sources.len() == 3));
+        assert_eq!(parsed.database.as_deref(), Some("T1"));
+        assert_eq!(parsed.network_group.as_deref(), Some("g"));
+        assert_eq!(
+            parsed.client_locale,
+            Some(ClientLocale::Explicit("de".into()))
+        );
+        assert!(parsed.no_compression);
+    }
+
+    #[test]
+    fn parses_insecure_option() {
+        let url = "hdbsqls://u:p@h?insecure_omit_server_certificate_check";
+        let parsed = ParsedConnectionUrl::parse(url).unwrap();
+        assert!(matches!(parsed.tls, Some(TlsMode::Insecure)));
+    }
+
+    #[test]
+    fn rejects_unknown_option_naming_key_but_not_value() {
+        let error = ParsedConnectionUrl::parse("hdbsql://u:p@h?passwrd=topsecret")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("passwrd"));
+        assert!(!error.contains("topsecret"));
+    }
+
+    #[test]
+    fn rejects_tls_options_without_tls_scheme_and_conflicts() {
+        for url in [
+            "hdbsql://u:p@h?tls_certificate_dir=/certs",
+            "hdbsql://u:p@h?insecure_omit_server_certificate_check",
+            "hdbsqls://u:p@h?insecure_omit_server_certificate_check&tls_certificate_env=CA",
+            "hdbsqls://u:p@h?insecure_omit_server_certificate_check=false",
+            "hdbsql://u:p@h/A?db=B",
+            "hdbsql://u:p@h?db",
+        ] {
+            assert!(ParsedConnectionUrl::parse(url).is_err(), "{url}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod properties {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn arbitrary_text_never_panics(url in any::<String>(), scheme in "(hdbsqls?://)?") {
+            let _outcome = ParsedConnectionUrl::parse(&format!("{scheme}{url}"));
+        }
+
+        #[test]
+        fn the_password_is_parsed_and_never_shown(password in "Pw9[a-zA-Z0-9]{5,20}") {
+            let url = format!("hdbsql://user:{password}@host:30015");
+            let parsed = ParsedConnectionUrl::parse(&url).unwrap();
+            prop_assert_eq!(&parsed.password, &password);
+            let debug = format!("{parsed:?}");
+            prop_assert!(!debug.contains(&password));
+        }
+
+        #[test]
+        fn unknown_options_are_reported_without_their_value(value in "Zz7[a-zA-Z0-9]{5,20}") {
+            let url = format!("hdbsql://user:pw@host:30015?no_such_option={value}");
+            let message = ParsedConnectionUrl::parse(&url).unwrap_err().to_string();
+            prop_assert!(!message.contains(&value), "{}", message);
+        }
     }
 }

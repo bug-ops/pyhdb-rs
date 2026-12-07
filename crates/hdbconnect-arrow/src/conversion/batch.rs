@@ -3,12 +3,14 @@
 //! Provides convenience functions for converting a vector of rows
 //! into a `RecordBatch` without streaming.
 
+use std::sync::Arc;
+
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 
 use crate::Result;
-use crate::builders::factory::BuilderFactory;
-use crate::traits::builder::HanaCompatibleBuilder;
+use crate::conversion::processor::HanaBatchProcessor;
+use crate::traits::streaming::BatchConfig;
 
 /// Convert a vector of HANA rows to an Arrow `RecordBatch`.
 ///
@@ -23,6 +25,7 @@ use crate::traits::builder::HanaCompatibleBuilder;
 /// # Errors
 ///
 /// Returns error if:
+/// - A schema field has an unsupported Arrow type
 /// - Schema doesn't match row structure
 /// - Value conversion fails
 /// - `RecordBatch` creation fails
@@ -40,73 +43,19 @@ pub fn rows_to_record_batch(
     rows: &[hdbconnect_async::Row],
     schema: SchemaRef,
 ) -> Result<RecordBatch> {
-    if rows.is_empty() {
-        // Return empty batch with correct schema
-        return Ok(RecordBatch::new_empty(schema));
-    }
-
-    let num_columns = schema.fields().len();
-
-    // Validate first row has correct number of columns
-    if let Some(first_row) = rows.first()
-        && first_row.len() != num_columns
-    {
-        return Err(crate::ArrowConversionError::schema_mismatch(
-            num_columns,
-            first_row.len(),
-        ));
-    }
-
-    // Create builders
-    let factory = BuilderFactory::new(rows.len());
-    let mut builders = factory.create_builders_for_schema(&schema);
-
-    // Process all rows
+    // One row of headroom keeps the processor from emitting before the flush.
+    let config = BatchConfig::with_batch_size(rows.len().saturating_add(1));
+    let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config)?;
     for row in rows {
-        append_row_to_builders(&mut builders, row)?;
+        processor.process_row(row)?;
     }
-
-    // Finish builders and create arrays
-    let arrays: Vec<_> = builders.iter_mut().map(|b| b.finish()).collect();
-
-    // Create RecordBatch
-    RecordBatch::try_new(schema, arrays)
-        .map_err(|e| crate::ArrowConversionError::value_conversion("batch", e.to_string()))
-}
-
-/// Append a single row to a vector of builders.
-///
-/// # Errors
-///
-/// Returns error if value conversion fails or column count mismatches.
-fn append_row_to_builders(
-    builders: &mut [Box<dyn HanaCompatibleBuilder>],
-    row: &hdbconnect_async::Row,
-) -> Result<()> {
-    if builders.len() != row.len() {
-        return Err(crate::ArrowConversionError::schema_mismatch(
-            builders.len(),
-            row.len(),
-        ));
-    }
-
-    for (i, builder) in builders.iter_mut().enumerate() {
-        // Use index access for row values
-        let value = &row[i];
-
-        match value {
-            hdbconnect_async::HdbValue::NULL => builder.append_null(),
-            v => builder.append_hana_value(v)?,
-        }
-    }
-
-    Ok(())
+    Ok(processor
+        .flush()?
+        .unwrap_or_else(|| RecordBatch::new_empty(schema)))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use arrow_schema::{DataType, Field, Schema};
 
     use super::*;
