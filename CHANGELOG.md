@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **`pyhdb-rs`**: `executemany_arrow` accepts dictionary-encoded columns (#PR)
+- **`pyhdb-rs`**: `executemany_arrow` accepts dictionary-encoded columns (#382)
 - **`pyhdb-rs`**: `executemany_arrow` on sync and async cursors for bulk DML from Arrow, Polars and pandas data; integer columns are refused for date/time parameters, and integer or float values reach `DOUBLE`/`REAL` only when exact (#374)
 - **`hdbconnect-arrow`**, **`pyhdb-rs`**: opt-in floating `DECIMAL` to `Decimal128` mapping and half-even `DECIMAL` rounding (#374)
 - **Tests/CI**: floating `DECIMAL` benchmark and a zizmor workflow check (#374)
@@ -21,10 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **BREAKING** **`pyhdb-rs`**: an `int` for a date/time parameter raises `ProgrammingError`; the `CursorHoldability` stub is no longer an `IntEnum` (#PR)
-- **BREAKING** **`hdbconnect-arrow`**: `BatchConfig::floating_decimal` removed; `String::from_hana` rejects non-string values (#PR)
-- **`pyhdb-rs`**: `executemany_arrow` chunk budget counts per-value overhead (#PR)
-- **CI**: Dependabot cooldown and zizmor scan of `dependabot.yml` (#PR)
+- **BREAKING** **`pyhdb-rs`**: an `int` for a date/time parameter raises `ProgrammingError`; the `CursorHoldability` stub is no longer an `IntEnum` (#382)
+- **BREAKING** **`hdbconnect-arrow`**: `BatchConfig::floating_decimal` removed; `String::from_hana` rejects non-string values (#382)
+- **`pyhdb-rs`**: `executemany_arrow` chunk budget counts per-value overhead (#382)
+- **CI**: Dependabot cooldown and zizmor scan of `dependabot.yml` (#382)
 - **BREAKING** **`hdbconnect-arrow`**: `BatchConfig::coerce_types` removed; schema mapping functions and `FieldMetadataExt` take a `FloatingDecimalType` (#374)
 - **BREAKING** **`pyhdb-rs`**: `connection_timeout(0)` and sub-nanosecond `read_timeout` are rejected; `read_timeout=0` reads back as `None` (#374)
 - **BREAKING** **`hdbconnect-mcp`**: `CacheNamespace` has a new `SchemaList` variant (#374)
@@ -55,8 +55,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **`pyhdb-rs`**: `execute`, `executemany` and `callproc` bind `float` to `REAL` and `int` to `DOUBLE`/`REAL` when exact (#PR)
-- **`hdbconnect-mcp`**: `call_procedure` errors after the call was sent say the outcome may be unknown (#PR)
+- **`pyhdb-rs`**: `execute`, `executemany` and `callproc` bind `float` to `REAL` and `int` to `DOUBLE`/`REAL` when exact (#382)
+- **`hdbconnect-mcp`**: `call_procedure` errors after the call was sent say the outcome may be unknown (#382)
 - **`pyhdb-rs`**: pooled connections restore driver settings before reuse and are discarded after client info changes (#374)
 - **`pyhdb-rs`**: `connection_timeout` bounds the whole pool acquisition; invalid `read_timeout` raises `ProgrammingError` instead of panicking (#374)
 - **`hdbconnect-arrow`**: conversion errors no longer include row values; `TypeCategory` classifies `NSTRING`, `BSTRING` and `BINTEXT` (#374)
