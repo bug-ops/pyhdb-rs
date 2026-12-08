@@ -28,7 +28,7 @@ use std::num::NonZeroUsize;
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 
-use crate::types::hana::{DecimalRounding, FloatingDecimalType};
+use crate::types::hana::DecimalRounding;
 
 /// A lending iterator that yields borrowed record batches.
 ///
@@ -131,12 +131,6 @@ pub struct BatchConfig {
     /// Default: None (no limit).
     pub max_lob_bytes: Option<usize>,
 
-    /// Arrow type of floating `DECIMAL` columns.
-    ///
-    /// The schema must be built with the same value, see
-    /// [`SchemaMapper`](crate::schema::SchemaMapper). Default: `Decimal256(76,38)`.
-    pub floating_decimal: FloatingDecimalType,
-
     /// Treatment of `DECIMAL` values finer than their column scale. Default: exact.
     pub decimal_rounding: DecimalRounding,
 }
@@ -149,7 +143,6 @@ impl Default for BatchConfig {
             string_capacity: 1024 * 1024, // 1MB
             binary_capacity: 1024 * 1024, // 1MB
             max_lob_bytes: None,
-            floating_decimal: FloatingDecimalType::Decimal256,
             decimal_rounding: DecimalRounding::Exact,
         }
     }
@@ -204,13 +197,6 @@ impl BatchConfig {
         self
     }
 
-    /// Set the Arrow type of floating `DECIMAL` columns.
-    #[must_use]
-    pub const fn floating_decimal(mut self, floating: FloatingDecimalType) -> Self {
-        self.floating_decimal = floating;
-        self
-    }
-
     /// Set the rounding of `DECIMAL` values finer than their column scale.
     #[must_use]
     pub const fn decimal_rounding(mut self, rounding: DecimalRounding) -> Self {
@@ -246,7 +232,6 @@ impl BatchConfig {
             string_capacity: 64 * 1024, // 64KB
             binary_capacity: 64 * 1024, // 64KB
             max_lob_bytes: None,
-            floating_decimal: FloatingDecimalType::Decimal256,
             decimal_rounding: DecimalRounding::Exact,
         }
     }
@@ -270,7 +255,6 @@ impl BatchConfig {
             string_capacity: 8 * 1024 * 1024, // 8MB
             binary_capacity: 8 * 1024 * 1024, // 8MB
             max_lob_bytes: None,
-            floating_decimal: FloatingDecimalType::Decimal256,
             decimal_rounding: DecimalRounding::Exact,
         }
     }

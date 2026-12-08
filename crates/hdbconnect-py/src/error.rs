@@ -114,6 +114,16 @@ impl PyHdbError {
         Self::NotSupported(msg.into())
     }
 
+    /// Name the 1-based `executemany` row of a refused value.
+    #[must_use]
+    pub(crate) fn in_row(self, row: usize) -> Self {
+        match self {
+            Self::Data(msg) => Self::Data(format!("row {row}: {msg}")),
+            Self::Programming(msg) => Self::Programming(format!("row {row}: {msg}")),
+            other => other,
+        }
+    }
+
     /// Create an internal error.
     #[must_use]
     pub fn internal(msg: impl Into<String>) -> Self {

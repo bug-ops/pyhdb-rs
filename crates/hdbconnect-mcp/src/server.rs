@@ -5,7 +5,9 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Instant;
 
-use hdbconnect_async::{HdbError, HdbResponse, HdbReturnValue, ResultSet};
+use hdbconnect_async::{
+    HdbError, HdbResponse, HdbReturnValue, HdbValue, PreparedStatement, ResultSet,
+};
 use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::model::{
@@ -22,7 +24,7 @@ use crate::catalog::Catalog;
 #[cfg(not(feature = "auth"))]
 use crate::constants::CACHE_SYSTEM_USER;
 use crate::constants::{
-    CALL_OUTCOME_UNKNOWN, DML_SQL_PLACEHOLDER, ELICIT_DML_CONFIRMATION,
+    CALL_OUTCOME_UNKNOWN, COMMIT_OUTCOME_UNKNOWN, DML_SQL_PLACEHOLDER, ELICIT_DML_CONFIRMATION,
     ELICIT_PROCEDURE_CONFIRMATION, ELICIT_SCHEMA_DESCRIBE_TABLE, ELICIT_SCHEMA_LIST_PROCEDURES,
     ELICIT_SCHEMA_LIST_TABLES, HEALTH_CHECK_QUERY, OUTPUT_PARAMETERS_OMITTED,
     PROCEDURE_NAME_PLACEHOLDER, PROCEDURE_PARAMS_PLACEHOLDER, PROCEDURE_STATUS_SUCCESS,
@@ -208,12 +210,13 @@ impl ServerHandler {
         conn.run(budget.query_result(columns, rows, max_rows)).await
     }
 
-    async fn run_call(
+    /// Everything up to sending the `CALL`; a failure here has run nothing.
+    async fn prepare_call(
         &self,
         conn: &SessionLease,
         schema: Option<&CatalogName>,
         params: &CallProcedureParams,
-    ) -> Result<ProcedureResult, ErrorData> {
+    ) -> crate::Result<(PreparedStatement, Vec<HdbValue<'static>>)> {
         let catalog = self.catalog(conn);
         let requested = CatalogName::from(params.procedure.name().clone());
         let (schema, procedure) = catalog.procedure(schema, &requested).await?;
@@ -225,7 +228,7 @@ impl ServerHandler {
             params.parameters.clone().unwrap_or_default(),
         )?;
 
-        let mut statement = conn
+        let statement = conn
             .run(self.query_guard.execute(conn.prepare(&plan.sql)))
             .await?;
         let descriptors = statement.parameter_descriptors();
@@ -236,17 +239,21 @@ impl ServerHandler {
             .collect::<crate::Result<Vec<_>>>()?;
         conn.limit_fetch(self.procedure_row_limit().saturating_add(1))
             .await;
-        // From here on the CALL has been sent, so a failure may leave it committed.
-        let outcome = async {
-            let response = conn
-                .run(self.query_guard.execute(statement.execute_row(values)))
-                .await?;
-            self.collect_response(conn, params.procedure.to_string(), response)
-                .await
-        };
-        outcome
-            .await
-            .map_err(|e| call_error(e, params.explicit_transaction))
+        Ok((statement, values))
+    }
+
+    /// Send the `CALL` and read its response.
+    async fn send_call(
+        &self,
+        conn: &SessionLease,
+        procedure: String,
+        mut statement: PreparedStatement,
+        values: Vec<HdbValue<'static>>,
+    ) -> crate::Result<ProcedureResult> {
+        let response = conn
+            .run(self.query_guard.execute(statement.execute_row(values)))
+            .await?;
+        self.collect_response(conn, procedure, response).await
     }
 
     async fn collect_response(
@@ -322,14 +329,34 @@ impl ServerHandler {
     }
 }
 
-/// The reply for a call that failed after it was sent, which says so if the database may still
-/// commit it.
-fn call_error(error: Error, explicit_transaction: bool) -> ErrorData {
-    if error.is_timeout() && !explicit_transaction {
-        ErrorData::internal_error(format!("{error}; {CALL_OUTCOME_UNKNOWN}"), None)
-    } else {
-        ErrorData::from(error)
+/// How far a procedure call got when it failed.
+#[derive(Debug, Clone, Copy)]
+enum CallStage {
+    BeforeSend,
+    SentWithAutoCommit,
+    // TODO(#378): a procedure that commits itself or runs DDL keeps those writes, with no note.
+    /// Closing the session rolls back only what the procedure has not committed itself.
+    SentInTransaction,
+    Commit,
+}
+
+impl CallStage {
+    const fn outcome_note(self) -> Option<&'static str> {
+        match self {
+            Self::BeforeSend | Self::SentInTransaction => None,
+            Self::SentWithAutoCommit => Some(CALL_OUTCOME_UNKNOWN),
+            Self::Commit => Some(COMMIT_OUTCOME_UNKNOWN),
+        }
     }
+}
+
+/// The reply for a failed call, which says so if its writes may nevertheless be committed.
+fn call_error(error: Error, stage: CallStage) -> ErrorData {
+    let mut reply = ErrorData::from(error);
+    if let Some(note) = stage.outcome_note() {
+        reply.message = format!("{}; {note}", reply.message).into();
+    }
+    reply
 }
 
 fn column_names(result_set: &ResultSet) -> Vec<String> {
@@ -710,7 +737,7 @@ impl ServerHandler {
     }
 
     #[tool(
-        description = "Execute a stored procedure, binding parameters by name. Every INOUT parameter needs a value (null is allowed). Without explicit_transaction a call that is reported to fail may nevertheless have been committed",
+        description = "Execute a stored procedure, binding parameters by name. Every INOUT parameter needs a value (null is allowed). Without explicit_transaction a call that is reported to fail may nevertheless have been committed, and so may a call whose commit failed",
         annotations(destructive_hint = true, open_world_hint = false)
     )]
     async fn call_procedure(
@@ -751,9 +778,23 @@ impl ServerHandler {
             conn.begin_transaction().await;
         }
         // On failure the lease is dropped inside its transaction, which closes the session.
-        let result = self.run_call(&conn, schema.as_ref(), &params).await?;
+        let (statement, values) = self
+            .prepare_call(&conn, schema.as_ref(), &params)
+            .await
+            .map_err(|e| call_error(e, CallStage::BeforeSend))?;
+        let sent = if params.explicit_transaction {
+            CallStage::SentInTransaction
+        } else {
+            CallStage::SentWithAutoCommit
+        };
+        let result = self
+            .send_call(&conn, params.procedure.to_string(), statement, values)
+            .await
+            .map_err(|e| call_error(e, sent))?;
         if params.explicit_transaction {
-            conn.commit().await.map_err(Error::from)?;
+            conn.commit()
+                .await
+                .map_err(|e| call_error(e.into(), CallStage::Commit))?;
             conn.end_transaction().await;
         }
 
@@ -831,15 +872,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_timed_out_autocommit_call_has_an_unknown_outcome() {
-        let timeout = || Error::QueryTimeout(Duration::from_secs(1));
-        let noted = |error, explicit| {
-            call_error(error, explicit)
-                .message
-                .contains(CALL_OUTCOME_UNKNOWN)
-        };
-        assert!(noted(timeout(), false));
-        assert!(!noted(timeout(), true));
-        assert!(!noted(Error::ProcedureCancelled, false));
+    fn the_stage_of_a_failed_call_decides_the_outcome_note() {
+        let errors: [fn() -> Error; 3] = [
+            || Error::QueryTimeout(Duration::from_secs(1)),
+            || Error::ProcedureResultSetLimitExceeded {
+                actual: 2,
+                limit: 1,
+            },
+            || HdbError::from(std::io::Error::from(std::io::ErrorKind::ConnectionReset)).into(),
+        ];
+        for error in errors {
+            let plain = ErrorData::from(error());
+            for (stage, note) in [
+                (CallStage::BeforeSend, None),
+                (CallStage::SentInTransaction, None),
+                (CallStage::SentWithAutoCommit, Some(CALL_OUTCOME_UNKNOWN)),
+                (CallStage::Commit, Some(COMMIT_OUTCOME_UNKNOWN)),
+            ] {
+                let reply = call_error(error(), stage);
+                let expected = note.map_or_else(
+                    || plain.message.to_string(),
+                    |note| format!("{}; {note}", plain.message),
+                );
+                assert_eq!(reply.message, expected, "{stage:?}");
+                assert_eq!(reply.code, plain.code, "{stage:?}");
+            }
+        }
     }
 }

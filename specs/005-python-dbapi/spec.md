@@ -18,7 +18,7 @@ related:
 > [!info] Metadata
 > **Baseline**: version 0.5.0, commit bc9eea8
 > **Scope**: `Connection`, `ConnectionBuilder`, `Cursor`, Arrow export, TLS, configuration, exceptions, type stubs.
-> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA. The backlog sweep delta (`changes/archive/2026-12-07-p0-p3-backlog-sweep.md`) is applied with the same level of evidence, as is the second sweep (`changes/archive/2026-12-08-p1-p4-backlog-sweep.md`).
+> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA. The backlog sweep delta (`changes/archive/2026-12-07-p0-p3-backlog-sweep.md`) is applied with the same level of evidence, as is the second sweep (`changes/archive/2026-12-08-p1-p4-backlog-sweep.md`) and the third (`changes/archive/2026-12-08-issue-365-backlog-sweep.md`).
 
 ## 1. Overview
 
@@ -78,7 +78,7 @@ WHEN `executemany` receives a sequence of parameter rows THE SYSTEM SHALL execut
 
 ### FR-005
 
-WHEN parameters are bound THE SYSTEM SHALL preserve `None`, `bool`, `int`, `float`, `str`, `bytes`, `Decimal`, `date`, `time` and `datetime` values exactly, and raise `DataError` for unsupported types or values it cannot represent. `bytearray` is accepted and bound like `bytes`. A timezone-aware `datetime` is converted to UTC. A `time` with microseconds or a time zone raises `DataError`.
+WHEN parameters are bound THE SYSTEM SHALL preserve `None`, `bool`, `int`, `float`, `str`, `bytes`, `Decimal`, `date`, `time` and `datetime` values exactly, and raise `DataError` for unsupported types or values it cannot represent. `bytearray` is accepted and bound like `bytes`. A timezone-aware `datetime` is converted to UTC. A `time` with microseconds or a time zone raises `DataError`. `execute`, `executemany`, `callproc` and `execute_arrow` parameters, sync and async, are checked against the parameter types of the prepared statement: an `int` for a date, time or timestamp parameter raises `ProgrammingError`; an `int` for a `DOUBLE` parameter, or an `int` or `float` for a `REAL` parameter, that cannot be held exactly raises `DataError`. `Decimal` and `str` values are left to the driver, which rounds them to the nearest float. A refused row of `executemany` sends nothing, and the error names the row.
 
 **Priority**: must
 
@@ -147,13 +147,14 @@ WHEN an exchange with the server is interrupted or fails in a way that leaves th
 WHEN `Cursor.executemany_arrow(sql, data)` is called with tabular Arrow data (`__arrow_c_stream__` or `__arrow_c_array__`) THE SYSTEM SHALL execute the statement once per row, binding columns to the `?` placeholders in order, set `rowcount` to the total affected rows and leave `description` `None`.
 
 - Only INSERT, UPSERT, REPLACE, UPDATE, DELETE and MERGE are accepted, by leading keyword; `CALL` and anything else raise `ProgrammingError`.
-- Rows are collected across input batches into chunks of at most 10,000 rows or 16 MiB of converted payload; a larger row is sent alone. The stream is read with the GIL released. Strings and bytes bound to LOB parameters are sent inline.
+- Rows are collected across input batches into chunks of at most 10,000 rows or 16 MiB of converted values, counting per-value and per-row overhead; a larger row is sent alone. The stream is read with the GIL released. Strings and bytes bound to LOB parameters are sent inline.
 - The caller's autocommit applies: under autocommit each chunk commits on its own. A failure in a later chunk leaves earlier chunks applied (committed under autocommit).
 - Empty data sends nothing, sets `rowcount` to 0 and does not check the column count.
 
 | Arrow type | Bound as |
 |------------|----------|
 | Null | NULL |
+| Dictionary of a type in this table | its value, under the rules of the value type; a null key or null value is NULL |
 | Boolean | boolean |
 | Int8 to Int64, UInt8 to UInt32 | integer |
 | UInt64 | integer; decimal text above the BIGINT maximum |
@@ -167,7 +168,7 @@ WHEN `Cursor.executemany_arrow(sql, data)` is called with tabular Arrow data (`_
 
 | Condition | Result |
 |-----------|--------|
-| Other Arrow types, including Dictionary and Float16 | `NotSupportedError` naming column and type, before anything is sent |
+| Other Arrow types, including nested types, Float16 and dictionaries of them | `NotSupportedError` naming column and type, before anything is sent |
 | Not Arrow data, or Arrow data that is not tabular | `ProgrammingError`; errors raised by the producer pass through unchanged |
 | Column count differs from placeholder count | `ProgrammingError` before any execution |
 | Integer column for a date, time or timestamp parameter | `ProgrammingError` naming the column, before any execution |
@@ -205,13 +206,12 @@ See [[nfr]]; in particular NFR-REL-001, NFR-PERF-002 and NFR-SEC-001.
 |-----|-------------|----------|-----------|
 | Server authentication uses classical signatures | NFR-SEC-002 | dependency and server support | #335 |
 | Post-quantum key exchange with HANA is unverified | NFR-SEC-002 | no live HANA | #353 |
-| `execute` and `executemany` bind an `int` to a timestamp parameter as an internal tick count | FR-005 | reproduced on the stand-in | #365 |
-| `execute` and `executemany` cannot bind a `float` to a `REAL` parameter | FR-005 | reproduced on the stand-in | #373 |
-| Dictionary-encoded columns are rejected | FR-016 | by design for now | #367 |
-| The chunk byte budget ignores per-value overhead | FR-016 | code reading | #371 |
-| The stub declares `CursorHoldability` as `IntEnum`, the runtime class is not one | FR-014 | code reading | #372 |
 | PEM anchors rely on a temporary DER directory | FR-002 (workaround) | driver code | #352 |
 | Statement reuse unconfirmed against a real server | FR-013 | stand-in only | #355 |
+| A `float` bound to a `DECIMAL` parameter is silently truncated to 15 decimal places | FR-005, FR-016 | reproduced on the stand-in | #379 |
+| A decimal or text value out of range for `REAL` or `DOUBLE` is bound as infinity | FR-005, FR-016 | reproduced on the stand-in | #380 |
+| A dictionary shared by several batches is validated again for each batch | FR-016 (performance) | code reading, not measured | #377 |
+| An `executemany` error raised by the driver for one row does not name the row | FR-005 | code reading | #381 |
 
 ## 8. Success Criteria
 

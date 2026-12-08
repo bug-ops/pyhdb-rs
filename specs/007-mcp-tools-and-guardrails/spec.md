@@ -18,7 +18,7 @@ related:
 > [!info] Metadata
 > **Baseline**: version 0.5.0, commit bc9eea8
 > **Nature**: requirements state intended behavior. Implementation status is not asserted except where section 7 lists a gap.
-> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA. The backlog sweep delta (`changes/archive/2026-12-07-p0-p3-backlog-sweep.md`) is applied with the same level of evidence, as is the second sweep (`changes/archive/2026-12-08-p1-p4-backlog-sweep.md`).
+> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA. The backlog sweep delta (`changes/archive/2026-12-07-p0-p3-backlog-sweep.md`) is applied with the same level of evidence, as is the second sweep (`changes/archive/2026-12-08-p1-p4-backlog-sweep.md`) and the third (`changes/archive/2026-12-08-issue-365-backlog-sweep.md`).
 
 ## 1. Overview
 
@@ -108,7 +108,7 @@ WHEN a result value is returned THE SYSTEM SHALL encode it as JSON that preserve
 
 ### FR-010
 
-WHEN a procedure is called THE SYSTEM SHALL bind parameters by declared name, require a value (possibly null) for every INOUT parameter, resolve procedure synonyms, return result sets and OUT values, and end with the connection in its original transaction state on success, failure and cancellation. Without `explicit_transaction`, a timeout reply for a `CALL` that was already sent states that it may have been committed (a failure before sending carries no such note), and the shutting-down reply states that a call already started has an unknown outcome. The tool description says so.
+WHEN a procedure is called THE SYSTEM SHALL bind parameters by declared name, require a value (possibly null) for every INOUT parameter, resolve procedure synonyms, return result sets and OUT values, and end with the connection in its original transaction state on success, failure and cancellation. Without `explicit_transaction`, every error raised after the `CALL` was sent states that it may have been committed (a failure before sending carries no such note). With `explicit_transaction`, a failed commit states that the call may or may not have been committed. The shutting-down reply states that a call already started has an unknown outcome. The tool description says that a call reported as failed, or whose commit failed, may have been committed.
 
 **Priority**: must
 
@@ -170,8 +170,10 @@ WHEN a request is cancelled or times out during a database exchange THE SYSTEM S
 
 | Gap | Requirement | Evidence | Reference |
 |-----|-------------|----------|-----------|
-| Other errors after a `CALL` was sent, and failed commits, do not state that the outcome is unknown | FR-010 | code reading | #366 |
 | Named-argument `CALL` unconfirmed against a real server | FR-010 | stand-in only | #355 |
+| A failed `execute_dml` commit does not state that the outcome is unknown | FR-011 | code reading | #375 |
+| The query timeout does not bound the commit in `execute_dml` and `call_procedure` | FR-007 | code reading | #376 |
+| With `explicit_transaction`, a failed procedure that commits itself or runs DDL may leave changes, and the error does not say so | FR-010 | code reading, not verified on a real server | #378 |
 
 ## 8. Success Criteria
 

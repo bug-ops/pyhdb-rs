@@ -188,7 +188,6 @@ def test_empty_stream_sends_nothing(standin: Server) -> None:
 @pytest.mark.parametrize(
     "column",
     [
-        "pa.array(['a']).dictionary_encode()",
         "pa.array([[1]])",
         "pa.array([None], pa.float16())",
     ],
@@ -258,3 +257,85 @@ def test_inexact_temporal_value_raises_data_error(standin: Server, column: str) 
         """,
     )
     assert not standin.executions()
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "cur.execute('INSERT INTO TSPARAM VALUES (?)', [20240101])",
+        "cur.executemany('INSERT INTO TSPARAM VALUES (?)', [[None], [20240101]])",
+        "cur.callproc('TSPARAM', [20240101])",
+        "asyncio.run(execute_async('INSERT INTO TSPARAM VALUES (?)', [20240101]))",
+    ],
+)
+def test_row_wise_integer_is_not_a_timestamp(standin: Server, call: str) -> None:
+    run(
+        standin.url,
+        f"""
+        async def execute_async(sql, parameters):
+            async with await aio.connect(URL) as conn:
+                await conn.cursor().execute(sql, parameters)
+
+        cur = pyhdb_rs.connect(URL).cursor()
+        raises(lambda: {call}, pyhdb_rs.ProgrammingError)
+        """,
+    )
+    assert not standin.executions()
+
+
+def test_row_wise_numbers_reach_a_real_parameter(standin: Server) -> None:
+    run(
+        standin.url,
+        """
+        cur = pyhdb_rs.connect(URL).cursor()
+        sql = "INSERT INTO REALPARAM VALUES (?)"
+        cur.execute(sql, [1.5])
+        cur.executemany(sql, [[2.5], [3]])
+        raises(lambda: cur.execute(sql, [0.1]), pyhdb_rs.DataError)
+        try:
+            cur.executemany(sql, [[1.5], [0.1]])
+        except pyhdb_rs.DataError as e:
+            assert "row 2: parameter 1" in str(e), e
+        else:
+            raise AssertionError("accepted")
+        """,
+    )
+    assert [e["parameters"] for e in standin.executions()] == [[1.5], [2.5, 3.0]]
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        "pa.table({'a': pa.array(['x', None, 'x']).dictionary_encode()})",
+        "pandas.DataFrame({'a': pandas.Series(['x', None, 'x'], dtype='category')})",
+        "polars.DataFrame({'a': ['x', None, 'x']}, schema={'a': polars.Categorical})",
+        "polars.DataFrame({'a': ['x', None, 'x']}, schema={'a': polars.Enum(['x'])})",
+    ],
+)
+def test_dictionary_columns_are_bound_as_values(standin: Server, build: str) -> None:
+    run(
+        standin.url,
+        f"""
+        import pandas, polars
+        cur = pyhdb_rs.connect(URL).cursor()
+        cur.executemany_arrow("INSERT INTO MIXPARAM VALUES (?)", {build})
+        assert cur.rowcount == 3
+        """,
+    )
+    assert standin.executions()[0]["parameters"] == ["x", None, "x"]
+
+
+def test_a_refused_execute_keeps_the_prepared_statement(standin: Server) -> None:
+    run(
+        standin.url,
+        """
+        cur = pyhdb_rs.connect(URL).cursor()
+        sql = "INSERT INTO REALPARAM VALUES (?)"
+        cur.execute(sql, [1.5])
+        raises(lambda: cur.execute(sql, [0.1]), pyhdb_rs.DataError)
+        cur.execute(sql, [2.5])
+        """,
+    )
+    assert [e["parameters"] for e in standin.executions()] == [[1.5], [2.5]]
+    prepared = [e for e in standin.requests(MessageType.PREPARE) if "REALPARAM" in e["sql"]]
+    assert len(prepared) == 1, prepared

@@ -24,9 +24,7 @@ fn convert(
 ) -> Result<Vec<String>> {
     let data_type = hana_type_to_arrow(TypeId::DECIMAL, Some(34), None, floating);
     let schema = Arc::new(Schema::new(vec![Field::new("D", data_type.clone(), true)]));
-    let config = BatchConfig::default()
-        .floating_decimal(floating)
-        .decimal_rounding(rounding);
+    let config = BatchConfig::default().decimal_rounding(rounding);
     let mut processor = HanaBatchProcessor::new(schema, config)?;
     for value in values {
         processor.process_row_generic(&MockRowBuilder::new().decimal_str(value).build())?;

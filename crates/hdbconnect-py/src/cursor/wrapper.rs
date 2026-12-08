@@ -194,11 +194,12 @@ impl PyCursor {
     /// Execute a DML statement once per row of Arrow data.
     ///
     /// Columns bind to the `?` placeholders in order. Rows are sent in chunks of at most
-    /// 10,000 rows or 16 MiB; under autocommit each chunk commits on its own, so turn
-    /// autocommit off to apply all rows or none. `rowcount` is the number of affected rows.
-    /// Integer columns are refused for date and time parameters. An integer or float
-    /// column value that a `DOUBLE` or `REAL` parameter cannot hold exactly raises
-    /// `DataError`; decimal and text values are rounded to the nearest float.
+    /// 10,000 rows or 16 MiB of converted values; under autocommit each chunk commits on
+    /// its own, so turn autocommit off to apply all rows or none. `rowcount` is the number
+    /// of affected rows. Integer columns are refused for date and time parameters.
+    /// Dictionary columns are bound as their values. An integer or float column value that
+    /// a `DOUBLE` or `REAL` parameter cannot hold exactly raises `DataError`; decimal and
+    /// text values are rounded to the nearest float.
     ///
     /// Args:
     ///     sql: INSERT, UPSERT, REPLACE, UPDATE, DELETE or MERGE statement
@@ -372,7 +373,7 @@ impl PyCursor {
             data.results = None;
             data.description = None;
         }
-        let config = PyArrowConfig::batch_config(config);
+        let config = PyArrowConfig::reader_config(config);
         Ok(py.detach(|| PyRecordBatchReader::from_slot(slot, config))?)
     }
 
@@ -418,7 +419,7 @@ impl PyCursor {
             .open_result(OpenResult::rows(result_set, statement))?;
         Ok(PyRecordBatchReader::from_slot(
             Arc::new(slot),
-            PyArrowConfig::batch_config(config),
+            PyArrowConfig::reader_config(config),
         )?)
     }
 

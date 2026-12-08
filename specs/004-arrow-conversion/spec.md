@@ -17,7 +17,7 @@ related:
 > [!info] Metadata
 > **Baseline**: version 0.5.0, commit bc9eea8
 > **Evidence**: current behavior below comes from code reading unless an issue states otherwise; no live HANA was available.
-> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA. The backlog sweep delta (`changes/archive/2026-12-07-p0-p3-backlog-sweep.md`) is applied with the same level of evidence, as is the second sweep (`changes/archive/2026-12-08-p1-p4-backlog-sweep.md`).
+> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA. The backlog sweep delta (`changes/archive/2026-12-07-p0-p3-backlog-sweep.md`) is applied with the same level of evidence, as is the second sweep (`changes/archive/2026-12-08-p1-p4-backlog-sweep.md`) and the third (`changes/archive/2026-12-08-issue-365-backlog-sweep.md`).
 
 ## 1. Overview
 
@@ -109,7 +109,7 @@ Conversion is testable offline through `RowLike` and `MockRow` (feature `test-ut
 | SMALLINT / INT / BIGINT | Int16 / Int32 / Int64 |
 | REAL / DOUBLE | Float32 / Float64 |
 | DECIMAL(p, s) | Decimal128(p, s), p capped at 38 |
-| DECIMAL without scale (floating decimal, SMALLDECIMAL) | Decimal256(76, 38), or Decimal128(38, s) when `BatchConfig::floating_decimal` selects it |
+| DECIMAL without scale (floating decimal, SMALLDECIMAL) | Decimal256(76, 38), or Decimal128(38, s) when the `FloatingDecimalType` given to the schema mapping selects it |
 | BOOLEAN | Boolean |
 | CHAR, NCHAR, VARCHAR, NVARCHAR, SHORTTEXT, ALPHANUM, STRING, NSTRING | Utf8 |
 | BINARY, VARBINARY, BSTRING, GEOMETRY, POINT | Binary |
@@ -120,7 +120,7 @@ Conversion is testable offline through `RowLike` and `MockRow` (feature `test-ut
 | SECONDDATE, LONGDATE | Timestamp(Nanosecond, no zone) |
 | FIXED8 / FIXED12 / FIXED16 (wire formats of DECIMAL) | Decimal128(p, s) |
 
-`BatchConfig`: `batch_size` (default 65536, presets 1024 and 131072), string and binary capacity hints, `max_lob_bytes`, `floating_decimal` (default `Decimal256`), `decimal_rounding` (default `Exact`). The schema mapping functions take the floating decimal type as an argument; a processor follows the schema it is given. `DecimalRounding` applies to every decimal column.
+`BatchConfig`: `batch_size` (default 65536, presets 1024 and 131072), string and binary capacity hints, `max_lob_bytes`, `decimal_rounding` (default `Exact`). The schema mapping functions take the floating decimal type as an argument (`Decimal256` or `Decimal128`); a processor follows the schema it is given. `DecimalRounding` applies to every decimal column.
 
 ## 6. Edge Cases and Error Handling
 
@@ -135,10 +135,7 @@ Conversion is testable offline through `RowLike` and `MockRow` (feature `test-ut
 
 ## 7. Current Gaps
 
-| Gap | Requirement | Evidence | Reference |
-|-----|-------------|----------|-----------|
-| `FromHanaValue for String` returns debug text for non-string values | FR-003 | code reading | #368 |
-| `BatchConfig::floating_decimal` is not read by `hdbconnect-arrow` itself | maintainability | code reading | #370 |
+None recorded.
 
 ## 8. Success Criteria
 

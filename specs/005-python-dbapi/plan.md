@@ -36,7 +36,7 @@ graph TD
 | `session.rs`, `connect_spec.rs` | Shared session state; one validated connection recipe |
 | `statement.rs` | Interpretation of server responses, shared by sync and async |
 | `reader/` | Arrow PyCapsule reader |
-| `types/` | Value and parameter conversion (`params.rs`), statement cache |
+| `types/` | Value and parameter conversion (`params.rs`), binding rules shared by row-wise and Arrow binding (`target.rs`), statement cache |
 | `config.rs`, `tls.rs`, `utils/` | Configuration, TLS, URL parsing, validation |
 | `error.rs` | Exception mapping |
 | `python/pyhdb_rs/` | Re-exports, `dbapi.py`, stubs |
