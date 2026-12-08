@@ -90,7 +90,7 @@ THE SYSTEM SHALL apply the schema access policy to all data and metadata access 
 
 ### FR-007
 
-THE SYSTEM SHALL treat operator limits (rows, timeout, result sets) as upper bounds, fetch no more than needed to apply them, and mark truncated results. The rows requested per round trip are bounded by the row limit. `list_schemas` without a schema filter reads at most limit plus one rows; with a whitelist or blacklist it reads all schemas before filtering. Its result is cached when caching is enabled.
+THE SYSTEM SHALL treat operator limits (rows, timeout, result sets) as upper bounds, fetch no more than needed to apply them, and mark truncated results. The rows requested per round trip are bounded by the row limit. `list_schemas` without a schema filter reads at most limit plus one rows; with a whitelist or blacklist it reads all schemas before filtering. Its result is cached when caching is enabled. The query timeout also bounds the commit in `execute_dml` and `call_procedure`; a connection whose commit timed out is discarded.
 
 **Priority**: must
 
@@ -108,13 +108,13 @@ WHEN a result value is returned THE SYSTEM SHALL encode it as JSON that preserve
 
 ### FR-010
 
-WHEN a procedure is called THE SYSTEM SHALL bind parameters by declared name, require a value (possibly null) for every INOUT parameter, resolve procedure synonyms, return result sets and OUT values, and end with the connection in its original transaction state on success, failure and cancellation. Without `explicit_transaction`, every error raised after the `CALL` was sent states that it may have been committed (a failure before sending carries no such note). With `explicit_transaction`, a failed commit states that the call may or may not have been committed. The shutting-down reply states that a call already started has an unknown outcome. The tool description says that a call reported as failed, or whose commit failed, may have been committed.
+WHEN a procedure is called THE SYSTEM SHALL bind parameters by declared name, require a value (possibly null) for every INOUT parameter, resolve procedure synonyms, return result sets and OUT values, and end with the connection in its original transaction state on success, failure and cancellation. Without `explicit_transaction`, every error raised after the `CALL` was sent states that it may have been committed (a failure before sending carries no such note). With `explicit_transaction`, every error raised after the `CALL` was sent and before the commit states that the transaction was not committed but that a procedure that commits itself or runs DDL may have left changes; a failed or timed out commit states that the call may or may not have been committed. The shutting-down reply states that a call already started has an unknown outcome. The tool description says that a call reported as failed, or whose commit failed or timed out, may have been committed, and that `explicit_transaction` does not undo a `COMMIT` or DDL run by the procedure.
 
 **Priority**: must
 
 ### FR-011
 
-IF an operation fails THEN THE SYSTEM SHALL return an error that distinguishes connection, permission, policy and SQL failures and includes the HANA code and message, without credentials.
+IF an operation fails THEN THE SYSTEM SHALL return an error that distinguishes connection, permission, policy and SQL failures and includes the HANA code and message, without credentials. A failed or timed out `execute_dml` commit states that the statement may or may not have been committed.
 
 **Priority**: must
 
@@ -171,9 +171,8 @@ WHEN a request is cancelled or times out during a database exchange THE SYSTEM S
 | Gap | Requirement | Evidence | Reference |
 |-----|-------------|----------|-----------|
 | Named-argument `CALL` unconfirmed against a real server | FR-010 | stand-in only | #355 |
-| A failed `execute_dml` commit does not state that the outcome is unknown | FR-011 | code reading | #375 |
-| The query timeout does not bound the commit in `execute_dml` and `call_procedure` | FR-007 | code reading | #376 |
-| With `explicit_transaction`, a failed procedure that commits itself or runs DDL may leave changes, and the error does not say so | FR-010 | code reading, not verified on a real server | #378 |
+| The query timeout does not bound the rollback in `execute_dml` | FR-007 | code reading | #383 |
+| `call_procedure` binds a number too large for `REAL` or `DOUBLE` as infinity | FR-010 | code reading, not verified on a real server | #386 |
 
 ## 8. Success Criteria
 

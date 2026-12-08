@@ -24,11 +24,11 @@ use crate::catalog::Catalog;
 #[cfg(not(feature = "auth"))]
 use crate::constants::CACHE_SYSTEM_USER;
 use crate::constants::{
-    CALL_OUTCOME_UNKNOWN, COMMIT_OUTCOME_UNKNOWN, DML_SQL_PLACEHOLDER, ELICIT_DML_CONFIRMATION,
-    ELICIT_PROCEDURE_CONFIRMATION, ELICIT_SCHEMA_DESCRIBE_TABLE, ELICIT_SCHEMA_LIST_PROCEDURES,
-    ELICIT_SCHEMA_LIST_TABLES, HEALTH_CHECK_QUERY, OUTPUT_PARAMETERS_OMITTED,
-    PROCEDURE_NAME_PLACEHOLDER, PROCEDURE_PARAMS_PLACEHOLDER, PROCEDURE_STATUS_SUCCESS,
-    SHUTTING_DOWN, STATUS_OK,
+    CALL_OUTCOME_UNKNOWN, COMMIT_OUTCOME_UNKNOWN, DML_COMMIT_OUTCOME_UNKNOWN, DML_SQL_PLACEHOLDER,
+    ELICIT_DML_CONFIRMATION, ELICIT_PROCEDURE_CONFIRMATION, ELICIT_SCHEMA_DESCRIBE_TABLE,
+    ELICIT_SCHEMA_LIST_PROCEDURES, ELICIT_SCHEMA_LIST_TABLES, HEALTH_CHECK_QUERY,
+    OUTPUT_PARAMETERS_OMITTED, PROCEDURE_NAME_PLACEHOLDER, PROCEDURE_PARAMS_PLACEHOLDER,
+    PROCEDURE_STATUS_SUCCESS, SHUTTING_DOWN, STATUS_OK, TRANSACTION_CALL_OUTCOME_UNKNOWN,
 };
 use crate::drain::Drain;
 use crate::helpers::{ResponseBudget, cached_or_fetch, get_connection, take_rows};
@@ -210,6 +210,11 @@ impl ServerHandler {
         conn.run(budget.query_result(columns, rows, max_rows)).await
     }
 
+    /// Commit under the query timeout; after a timeout the lease is not reused.
+    async fn commit(&self, conn: &SessionLease) -> crate::Result<()> {
+        conn.run(self.query_guard.execute(conn.commit())).await
+    }
+
     /// Everything up to sending the `CALL`; a failure here has run nothing.
     async fn prepare_call(
         &self,
@@ -334,7 +339,6 @@ impl ServerHandler {
 enum CallStage {
     BeforeSend,
     SentWithAutoCommit,
-    // TODO(#378): a procedure that commits itself or runs DDL keeps those writes, with no note.
     /// Closing the session rolls back only what the procedure has not committed itself.
     SentInTransaction,
     Commit,
@@ -343,7 +347,8 @@ enum CallStage {
 impl CallStage {
     const fn outcome_note(self) -> Option<&'static str> {
         match self {
-            Self::BeforeSend | Self::SentInTransaction => None,
+            Self::BeforeSend => None,
+            Self::SentInTransaction => Some(TRANSACTION_CALL_OUTCOME_UNKNOWN),
             Self::SentWithAutoCommit => Some(CALL_OUTCOME_UNKNOWN),
             Self::Commit => Some(COMMIT_OUTCOME_UNKNOWN),
         }
@@ -352,10 +357,16 @@ impl CallStage {
 
 /// The reply for a failed call, which says so if its writes may nevertheless be committed.
 fn call_error(error: Error, stage: CallStage) -> ErrorData {
-    let mut reply = ErrorData::from(error);
-    if let Some(note) = stage.outcome_note() {
-        reply.message = format!("{}; {note}", reply.message).into();
+    match stage.outcome_note() {
+        Some(note) => noted_error(error, note),
+        None => ErrorData::from(error),
     }
+}
+
+/// The reply for `error`, followed by what is known about the writes.
+fn noted_error(error: Error, note: &str) -> ErrorData {
+    let mut reply = ErrorData::from(error);
+    reply.message = format!("{}; {note}", reply.message).into();
     reply
 }
 
@@ -646,7 +657,7 @@ impl ServerHandler {
             }));
         }
 
-        if let Err(e) = conn.commit().await {
+        if let Err(e) = self.commit(&conn).await {
             tracing::error!(
                 tool = "execute_dml",
                 operation = %operation,
@@ -654,7 +665,7 @@ impl ServerHandler {
                 error = %e,
                 "Failed to commit DML operation"
             );
-            return Err(ErrorData::from(Error::from(e)));
+            return Err(noted_error(e, DML_COMMIT_OUTCOME_UNKNOWN));
         }
         conn.end_transaction().await;
         record_query("execute_dml", started, affected_rows, false);
@@ -737,7 +748,7 @@ impl ServerHandler {
     }
 
     #[tool(
-        description = "Execute a stored procedure, binding parameters by name. Every INOUT parameter needs a value (null is allowed). Without explicit_transaction a call that is reported to fail may nevertheless have been committed, and so may a call whose commit failed",
+        description = "Execute a stored procedure, binding parameters by name. Every INOUT parameter needs a value (null is allowed). A call that is reported to fail may nevertheless have been committed, and so may a call whose commit failed or timed out. explicit_transaction does not undo a COMMIT or DDL run by the procedure itself",
         annotations(destructive_hint = true, open_world_hint = false)
     )]
     async fn call_procedure(
@@ -792,9 +803,9 @@ impl ServerHandler {
             .await
             .map_err(|e| call_error(e, sent))?;
         if params.explicit_transaction {
-            conn.commit()
+            self.commit(&conn)
                 .await
-                .map_err(|e| call_error(e.into(), CallStage::Commit))?;
+                .map_err(|e| call_error(e, CallStage::Commit))?;
             conn.end_transaction().await;
         }
 
@@ -885,7 +896,10 @@ mod tests {
             let plain = ErrorData::from(error());
             for (stage, note) in [
                 (CallStage::BeforeSend, None),
-                (CallStage::SentInTransaction, None),
+                (
+                    CallStage::SentInTransaction,
+                    Some(TRANSACTION_CALL_OUTCOME_UNKNOWN),
+                ),
                 (CallStage::SentWithAutoCommit, Some(CALL_OUTCOME_UNKNOWN)),
                 (CallStage::Commit, Some(COMMIT_OUTCOME_UNKNOWN)),
             ] {

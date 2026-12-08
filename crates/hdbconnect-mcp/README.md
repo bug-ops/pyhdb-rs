@@ -256,6 +256,8 @@ Execute `INSERT`, `UPDATE`, or `DELETE` with safety checks. Disabled by default 
 - `schema` (optional) — `{ "name": "SALES" }`, schema context (defaults to `CURRENT_SCHEMA`)
 - `force` (optional) — Skip the interactive confirmation prompt
 
+**Unknown outcome:** the commit must finish within `--query-timeout`. If it fails or times out, the error says that the statement may or may not have been committed. Check the data before you retry.
+
 **Returns:**
 ```json
 {
@@ -321,7 +323,7 @@ Execute a stored procedure. Disabled by default — requires `--no-read-only --a
 - `explicit_transaction` (optional) — Disable auto-commit for this call
 - `force` (optional) — Skip the interactive confirmation prompt
 
-**Unknown outcome:** without `explicit_transaction`, the call runs with auto-commit, so a call reported as failed may still have committed. Every error raised after the `CALL` was sent says so, such as a timeout or an exceeded result set limit. With `explicit_transaction`, a failed commit reports an unknown outcome too. Even then, a procedure that commits itself or runs auto-committing DDL can leave writes behind, and the error does not say so. Check the data before you retry. In addition, a server shutdown reply states that a call that had already started has an unknown outcome.
+**Unknown outcome:** without `explicit_transaction`, the call runs with auto-commit, so a call reported as failed may still have committed. Every error raised after the `CALL` was sent says so, such as a timeout or an exceeded result set limit. With `explicit_transaction`, the commit must finish within `--query-timeout`, and a commit that fails or times out reports an unknown outcome too. If the call fails after it was sent but before the commit, the error says that the transaction was not committed, but that a procedure that commits itself or runs DDL may have left changes. Check the data before you retry. In addition, a server shutdown reply states that a call that had already started has an unknown outcome.
 
 **Returns** the result sets and the values of `OUT` and `INOUT` parameters:
 ```json

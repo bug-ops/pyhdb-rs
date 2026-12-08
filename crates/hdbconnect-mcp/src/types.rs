@@ -369,7 +369,7 @@ pub struct CallProcedureParams {
     /// Use explicit transaction control (disable auto-commit)
     #[serde(default)]
     #[schemars(
-        description = "Use explicit transaction control. Without it a call that is reported to fail may nevertheless have been committed"
+        description = "Use explicit transaction control. Without it a call that is reported to fail may nevertheless have been committed. With it, a procedure that commits itself or runs DDL may still leave changes behind a failed call"
     )]
     pub explicit_transaction: bool,
     /// Skip confirmation prompt

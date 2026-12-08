@@ -22,7 +22,7 @@ use crate::error::PyHdbError;
 use crate::runtime::{InRuntime, block_on};
 use crate::statement::StatementOutcome;
 use crate::tls::TrustDir;
-use crate::types::arrow_params::ArrowParameterStream;
+use crate::types::arrow_params::{ArrowParameterStream, BoundParameterStream};
 use crate::types::params::{ParameterBatch, ParameterRow};
 use crate::types::prepared_cache::{CacheStatistics, PreparedStatementCache, StatementCache};
 
@@ -513,7 +513,10 @@ impl Session {
             let bound = row
                 .bound_to(types.iter().copied())
                 .map_err(|error| error.in_row(index + 1))?;
-            checked_out.statement.add_batch(&*bound)?;
+            checked_out
+                .statement
+                .add_batch(&*bound)
+                .map_err(|error| PyHdbError::from(error).in_row(index + 1))?;
         }
         let response = checked_out.statement.execute_batch().await?;
         Ok(self.settle(response.into(), checked_out))
@@ -530,41 +533,40 @@ impl Session {
     ) -> Result<i64, PyHdbError> {
         IngestVerb::parse(sql)?;
         self.ensure_open()?;
-        let columns = stream.column_count();
-        let (mut stream, mut chunk) = read_chunk(stream).await?;
-        if chunk.is_none() {
+        let (stream, has_rows) = off_runtime(stream, ArrowParameterStream::has_rows).await?;
+        if !has_rows {
             return Ok(0);
         }
         let connection = self.statement_connection().await?;
         let mut checked_out = self.check_out(&connection, sql).await?;
-        let placeholders = checked_out
-            .statement
-            .parameter_descriptors()
-            .iter_in()
-            .count();
-        if placeholders != columns {
-            self.check_in(checked_out);
-            return Err(PyHdbError::programming(format!(
-                "statement has {placeholders} parameters but the data has {columns} columns"
-            )));
-        }
-        let targets = stream.targets(
+        let bound = stream.bind(
             checked_out
                 .statement
                 .parameter_descriptors()
                 .iter_in()
                 .map(ParameterDescriptor::type_id),
         );
-        let targets = match targets {
-            Ok(targets) => targets,
+        let mut stream = match bound {
+            Ok(stream) => stream,
             Err(error) => {
                 self.check_in(checked_out);
                 return Err(error);
             }
         };
         let mut total = 0_i64;
-        while let Some(mut batch) = chunk {
-            targets.apply(&mut batch)?;
+        loop {
+            // Nothing of a refused chunk was added, so the statement stays usable.
+            let chunk = match off_runtime(stream, BoundParameterStream::next_chunk).await {
+                Ok((rest, chunk)) => {
+                    stream = rest;
+                    chunk
+                }
+                Err(error) => {
+                    self.check_in(checked_out);
+                    return Err(error);
+                }
+            };
+            let Some(batch) = chunk else { break };
             for row in batch.rows() {
                 checked_out.statement.add_batch(row)?;
             }
@@ -574,20 +576,20 @@ impl Session {
             if let StatementOutcome::RowCount(count) = response.into() {
                 total = total.saturating_add(count);
             }
-            (stream, chunk) = read_chunk(stream).await?;
         }
         self.check_in(checked_out);
         Ok(total)
     }
 }
 
-/// Convert the next chunk off the runtime: it is CPU-bound and may call into the producer.
-async fn read_chunk(
-    mut stream: ArrowParameterStream,
-) -> Result<(ArrowParameterStream, Option<ParameterBatch>), PyHdbError> {
+/// Read from the stream off the runtime: it is CPU-bound and may call into the producer.
+async fn off_runtime<S: Send + 'static, T: Send + 'static>(
+    mut stream: S,
+    read: fn(&mut S) -> Result<T, PyHdbError>,
+) -> Result<(S, T), PyHdbError> {
     tokio::task::spawn_blocking(move || {
-        let chunk = stream.next_chunk()?;
-        Ok((stream, chunk))
+        let value = read(&mut stream)?;
+        Ok((stream, value))
     })
     .await
     .map_err(|e| PyHdbError::internal(e.to_string()))?

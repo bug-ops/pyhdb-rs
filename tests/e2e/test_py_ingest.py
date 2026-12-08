@@ -339,3 +339,113 @@ def test_a_refused_execute_keeps_the_prepared_statement(standin: Server) -> None
     assert [e["parameters"] for e in standin.executions()] == [[1.5], [2.5]]
     prepared = [e for e in standin.requests(MessageType.PREPARE) if "REALPARAM" in e["sql"]]
     assert len(prepared) == 1, prepared
+
+
+def test_floats_reach_a_decimal_parameter_unaltered(standin: Server) -> None:
+    run(
+        standin.url,
+        """
+        cur = pyhdb_rs.connect(URL).cursor()
+        sql = "INSERT INTO MIXPARAM VALUES (?,?,?)"
+        for value in (1e-20, 1.5e-16):
+            cur.execute(sql, ["a", 1.0, value])
+        cur.executemany(sql, [["a", 1.0, 123.456]])
+        cur.executemany_arrow(sql, pa.table({
+            "s": ["a"], "d": [1.0], "n": pa.array([0.1], pa.float32())
+        }))
+        for value in (float("nan"), float("inf")):
+            raises(lambda: cur.execute(sql, ["a", 1.0, value]), pyhdb_rs.DataError)
+        """,
+    )
+    assert [e["parameters"][2] for e in standin.executions()] == [
+        "0.00000000000000000001",
+        "0.00000000000000015",
+        "123.456",
+        "0.1",
+    ]
+
+
+def test_out_of_range_numbers_are_refused_for_a_real_parameter(standin: Server) -> None:
+    run(
+        standin.url,
+        """
+        cur = pyhdb_rs.connect(URL).cursor()
+        sql = "INSERT INTO REALPARAM VALUES (?)"
+        for value in (Decimal("1e39"), "1e39"):
+            raises(lambda: cur.execute(sql, [value]), pyhdb_rs.DataError)
+        for column in (pa.array(["1e39"]), pa.array([Decimal("1e39")], pa.decimal256(45, 0))):
+            raises(lambda: cur.executemany_arrow(sql, pa.table({"a": column})), pyhdb_rs.DataError)
+        cur.execute(sql, [Decimal("16777217")])
+        """,
+    )
+    assert [e["parameters"] for e in standin.executions()] == [[16777216.0]]
+
+
+@pytest.mark.parametrize("bad", ["'abc'", "None, 1", "b'x'"])
+def test_driver_refusals_name_the_executemany_row(standin: Server, bad: str) -> None:
+    run(
+        standin.url,
+        f"""
+        cur = pyhdb_rs.connect(URL).cursor()
+        try:
+            cur.executemany("INSERT INTO REALPARAM VALUES (?)", [[1.5], [{bad}]])
+        except pyhdb_rs.DataError as e:
+            assert str(e).startswith("row 2: "), e
+        else:
+            raise AssertionError("accepted")
+        """,
+    )
+    assert not standin.executions()
+
+
+def test_a_refused_arrow_value_keeps_the_prepared_statement(standin: Server) -> None:
+    run(
+        standin.url,
+        """
+        cur = pyhdb_rs.connect(URL).cursor()
+        sql = "INSERT INTO REALPARAM VALUES (?)"
+        data = pa.table({"a": [0.1]})
+        raises(lambda: cur.executemany_arrow(sql, data), pyhdb_rs.DataError)
+        cur.executemany_arrow(sql, pa.table({"a": [1.5]}))
+        """,
+    )
+    assert [e["parameters"] for e in standin.executions()] == [[1.5]]
+    prepared = [e for e in standin.requests(MessageType.PREPARE) if "REALPARAM" in e["sql"]]
+    assert len(prepared) == 1, prepared
+
+
+@pytest.mark.parametrize(
+    "bad", ["object()", "2**70", "__import__('datetime').time(1, 2, 3, 4)", "chr(0xD800)"]
+)
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_conversion_refusals_name_the_executemany_row(
+    standin: Server, bad: str, asynchronous: bool
+) -> None:
+    run(
+        standin.url,
+        f"""
+        import asyncio, traceback
+        import pyhdb_rs.aio
+
+        sql, rows = "INSERT INTO REALPARAM VALUES (?)", [[1.5], [{bad}]]
+
+        async def main():
+            async with await pyhdb_rs.aio.connect(URL) as conn:
+                await conn.cursor().executemany(sql, rows)
+
+        try:
+            if {asynchronous}:
+                asyncio.run(main())
+            else:
+                pyhdb_rs.connect(URL).cursor().executemany(sql, rows)
+        except Exception as e:
+            report = "".join(traceback.format_exception_only(e))
+            if isinstance(e, pyhdb_rs.DataError):
+                assert str(e).startswith("row 2: "), e
+            else:
+                assert isinstance(e, UnicodeEncodeError) and "row 2" in report, report
+        else:
+            raise AssertionError("accepted")
+        """,
+    )
+    assert not standin.executions()

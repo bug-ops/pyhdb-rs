@@ -78,7 +78,7 @@ WHEN `executemany` receives a sequence of parameter rows THE SYSTEM SHALL execut
 
 ### FR-005
 
-WHEN parameters are bound THE SYSTEM SHALL preserve `None`, `bool`, `int`, `float`, `str`, `bytes`, `Decimal`, `date`, `time` and `datetime` values exactly, and raise `DataError` for unsupported types or values it cannot represent. `bytearray` is accepted and bound like `bytes`. A timezone-aware `datetime` is converted to UTC. A `time` with microseconds or a time zone raises `DataError`. `execute`, `executemany`, `callproc` and `execute_arrow` parameters, sync and async, are checked against the parameter types of the prepared statement: an `int` for a date, time or timestamp parameter raises `ProgrammingError`; an `int` for a `DOUBLE` parameter, or an `int` or `float` for a `REAL` parameter, that cannot be held exactly raises `DataError`. `Decimal` and `str` values are left to the driver, which rounds them to the nearest float. A refused row of `executemany` sends nothing, and the error names the row.
+WHEN parameters are bound THE SYSTEM SHALL preserve `None`, `bool`, `int`, `float`, `str`, `bytes`, `Decimal`, `date`, `time` and `datetime` values exactly, and raise `DataError` for unsupported types or values it cannot represent. `bytearray` is accepted and bound like `bytes`. A timezone-aware `datetime` is converted to UTC. A `time` with microseconds or a time zone raises `DataError`. `execute`, `executemany`, `callproc` and `execute_arrow` parameters, sync and async, are checked against the parameter types of the prepared statement: an `int` for a date, time or timestamp parameter raises `ProgrammingError`; an `int` for a `DOUBLE` parameter, or an `int` or `float` for a `REAL` parameter, that cannot be held exactly raises `DataError`. A `Decimal` or `str` number too large for a `DOUBLE` or `REAL` parameter raises `DataError`; otherwise the driver rounds it to the nearest float (underflow gives zero), and text spelling infinity or NaN is passed on unchanged. A `float` for a `DECIMAL` parameter is sent as the shortest text that reads back as the same float; NaN and infinity raise `DataError`, and a column with a fixed scale cuts off further digits, as for `Decimal` values. A row of `executemany` that is refused, or that the driver rejects while adding it to the batch, sends nothing, and the error names the row.
 
 **Priority**: must
 
@@ -149,6 +149,7 @@ WHEN `Cursor.executemany_arrow(sql, data)` is called with tabular Arrow data (`_
 - Only INSERT, UPSERT, REPLACE, UPDATE, DELETE and MERGE are accepted, by leading keyword; `CALL` and anything else raise `ProgrammingError`.
 - Rows are collected across input batches into chunks of at most 10,000 rows or 16 MiB of converted values, counting per-value and per-row overhead; a larger row is sent alone. The stream is read with the GIL released. Strings and bytes bound to LOB parameters are sent inline.
 - The caller's autocommit applies: under autocommit each chunk commits on its own. A failure in a later chunk leaves earlier chunks applied (committed under autocommit).
+- A float column bound to a `DECIMAL` parameter follows the FR-005 rule; a Float32 value keeps single precision. The 16 MiB chunk limit counts the values as they are bound.
 - Empty data sends nothing, sets `rowcount` to 0 and does not check the column count.
 
 | Arrow type | Bound as |
@@ -172,8 +173,8 @@ WHEN `Cursor.executemany_arrow(sql, data)` is called with tabular Arrow data (`_
 | Not Arrow data, or Arrow data that is not tabular | `ProgrammingError`; errors raised by the producer pass through unchanged |
 | Column count differs from placeholder count | `ProgrammingError` before any execution |
 | Integer column for a date, time or timestamp parameter | `ProgrammingError` naming the column, before any execution |
-| Integer or float column value that a `DOUBLE` or `REAL` parameter cannot hold exactly | `DataError`; decimal and text values are rounded to the nearest float |
-| Malformed Arrow array (each batch is validated before it is read) | `DataError` naming the column |
+| Integer or float column value that a `DOUBLE` or `REAL` parameter cannot hold exactly | `DataError`; decimal and text values are rounded to the nearest float, and raise `DataError` when too large for the parameter |
+| Malformed Arrow array (each batch is validated before it is read; dictionary values unchanged from an earlier batch are validated once per ingestion, keys in every batch) | `DataError` naming the column |
 
 **Priority**: should
 
@@ -208,10 +209,10 @@ See [[nfr]]; in particular NFR-REL-001, NFR-PERF-002 and NFR-SEC-001.
 | Post-quantum key exchange with HANA is unverified | NFR-SEC-002 | no live HANA | #353 |
 | PEM anchors rely on a temporary DER directory | FR-002 (workaround) | driver code | #352 |
 | Statement reuse unconfirmed against a real server | FR-013 | stand-in only | #355 |
-| A `float` bound to a `DECIMAL` parameter is silently truncated to 15 decimal places | FR-005, FR-016 | reproduced on the stand-in | #379 |
-| A decimal or text value out of range for `REAL` or `DOUBLE` is bound as infinity | FR-005, FR-016 | reproduced on the stand-in | #380 |
-| A dictionary shared by several batches is validated again for each batch | FR-016 (performance) | code reading, not measured | #377 |
-| An `executemany` error raised by the driver for one row does not name the row | FR-005 | code reading | #381 |
+| `executemany_arrow` errors do not name the failing row | FR-016 | reproduced on the stand-in | #384 |
+| A Float32 column bound to a character parameter is written with Float64 digits | FR-016 | reproduced on the stand-in | #385 |
+| A very large `Decimal` on a `DECIMAL` parameter is not refused and breaks the connection | FR-005 | reproduced on the stand-in | #387 |
+| Hardening: variable-length Arrow values are read unchecked after validation, so a producer that modifies exported buffers is not detected | FR-016 | security review | #388 |
 
 ## 8. Success Criteria
 

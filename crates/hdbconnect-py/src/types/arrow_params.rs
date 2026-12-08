@@ -14,8 +14,8 @@ use arrow_array::types::{
     TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type,
     UInt32Type, UInt64Type,
 };
-use arrow_array::{Array, RecordBatch, RecordBatchReader};
-use arrow_schema::{DataType, TimeUnit};
+use arrow_array::{AnyDictionaryArray, Array, ArrayRef, NullArray, RecordBatch, RecordBatchReader};
+use arrow_schema::{ArrowError, DataType, TimeUnit};
 use hdbconnect_async::TypeId;
 use pyo3::prelude::*;
 use pyo3::types::PyCapsule;
@@ -115,7 +115,8 @@ impl ColumnKind {
             | Self::UInt16
             | Self::UInt32
             | Self::UInt64 => ValueClass::Integer,
-            Self::Float32 | Self::Float64 => ValueClass::Float,
+            Self::Float32 => ValueClass::Single,
+            Self::Float64 => ValueClass::Float,
             _ => ValueClass::Other,
         }
     }
@@ -307,21 +308,13 @@ const fn held_size(value: &SqlValue) -> usize {
     size_of::<SqlValue>() + allocated
 }
 
-/// The columns of the data matched against the parameters of the prepared statement.
-pub struct ColumnTargets(Vec<(String, Target)>);
-
-impl ColumnTargets {
-    /// Convert the values whose parameter type needs another representation.
-    pub(crate) fn apply(&self, batch: &mut ParameterBatch) -> Result<(), PyHdbError> {
-        for row in batch.rows_mut() {
-            for ((name, target), value) in self.0.iter().zip(row.values_mut()) {
-                target
-                    .apply(value)
-                    .map_err(|problem| PyHdbError::data(format!("column {name:?}: {problem}")))?;
-            }
-        }
-        Ok(())
-    }
+/// One column of the data and how its values are read and bound.
+struct Column {
+    name: String,
+    layout: ColumnLayout,
+    /// Dictionary values that passed validation. Holding them keeps their buffers
+    /// allocated, so another array cannot appear at the same addresses.
+    validated_values: Option<ArrayRef>,
 }
 
 /// A converted row and its payload size.
@@ -359,9 +352,17 @@ fn import_reader(data: &Bound<'_, PyAny>) -> PyResult<Box<dyn RecordBatchReader 
 /// Arrow data being turned into parameter batches.
 pub struct ArrowParameterStream {
     reader: Fuse<Box<dyn RecordBatchReader + Send>>,
-    columns: Vec<(String, ColumnLayout)>,
+    columns: Vec<Column>,
     /// The input batch being read and its next row.
     current: Option<(RecordBatch, usize)>,
+}
+
+/// A stream whose columns are matched to the parameters of a statement; only this yields
+/// rows, so none is converted without the binding rules.
+pub struct BoundParameterStream {
+    source: ArrowParameterStream,
+    /// One per column.
+    targets: Vec<Target>,
     /// A row that did not fit the previous chunk.
     carried: Option<SizedRow>,
 }
@@ -391,7 +392,11 @@ impl ArrowParameterStream {
             .iter()
             .map(|field| {
                 ColumnLayout::of(field.data_type())
-                    .map(|layout| (field.name().clone(), layout))
+                    .map(|layout| Column {
+                        name: field.name().clone(),
+                        layout,
+                        validated_values: None,
+                    })
                     .ok_or_else(|| {
                         PyHdbError::not_supported(format!(
                             "column {:?} has unsupported Arrow type {}",
@@ -405,36 +410,70 @@ impl ArrowParameterStream {
             reader: reader.fuse(),
             columns,
             current: None,
+        })
+    }
+
+    /// Match the columns against the parameter types, one per column.
+    pub(crate) fn bind(
+        self,
+        parameters: impl Iterator<Item = TypeId>,
+    ) -> Result<BoundParameterStream, PyHdbError> {
+        let parameters: Vec<_> = parameters.collect();
+        if parameters.len() != self.columns.len() {
+            return Err(PyHdbError::programming(format!(
+                "statement has {} parameters but the data has {} columns",
+                parameters.len(),
+                self.columns.len()
+            )));
+        }
+        let targets = self
+            .columns
+            .iter()
+            .zip(parameters)
+            .map(|(column, parameter)| {
+                Target::of(column.layout.kind().class(), parameter).ok_or_else(|| {
+                    PyHdbError::programming(format!(
+                        "column {:?}: integers cannot be bound to a {parameter:?} \
+                         parameter; use an Arrow date, time or timestamp type",
+                        column.name
+                    ))
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(BoundParameterStream {
+            source: self,
+            targets,
             carried: None,
         })
     }
 
-    pub(crate) const fn column_count(&self) -> usize {
-        self.columns.len()
+    /// Whether any row is left; reads the input up to its first one.
+    pub(crate) fn has_rows(&mut self) -> Result<bool, PyHdbError> {
+        self.current = self.take_pending()?;
+        Ok(self.current.is_some())
     }
 
-    /// Match the columns against the parameter types, one per column.
-    pub(crate) fn targets(
-        &self,
-        parameters: impl Iterator<Item = TypeId>,
-    ) -> Result<ColumnTargets, PyHdbError> {
-        self.columns
-            .iter()
-            .zip(parameters)
-            .map(|((name, layout), parameter)| {
-                Target::of(layout.kind().class(), parameter)
-                    .map(|target| (name.clone(), target))
-                    .ok_or_else(|| {
-                        PyHdbError::programming(format!(
-                            "column {name:?}: integers cannot be bound to a {parameter:?} \
-                             parameter; use an Arrow date, time or timestamp type"
-                        ))
-                    })
-            })
-            .collect::<Result<_, _>>()
-            .map(ColumnTargets)
+    /// The batch and index of the next row, reading input as needed.
+    fn take_pending(&mut self) -> Result<Option<(RecordBatch, usize)>, PyHdbError> {
+        let mut current = self.current.take();
+        loop {
+            if let Some((batch, next)) = current
+                && next < batch.num_rows()
+            {
+                return Ok(Some((batch, next)));
+            }
+            let Some(batch) = self.reader.next() else {
+                return Ok(None);
+            };
+            let batch = batch
+                .map_err(|e| PyHdbError::data(format!("reading the Arrow data failed: {e}")))?;
+            validate(&mut self.columns, &batch)?;
+            current = Some((batch, 0));
+        }
     }
+}
 
+impl BoundParameterStream {
     /// The next rows to execute together, `None` at the end of the data.
     pub(crate) fn next_chunk(&mut self) -> Result<Option<ParameterBatch>, PyHdbError> {
         let mut rows = Vec::new();
@@ -456,50 +495,103 @@ impl ArrowParameterStream {
     }
 
     fn next_row(&mut self) -> Result<Option<SizedRow>, PyHdbError> {
-        loop {
-            if let Some((batch, next)) = &mut self.current
-                && *next < batch.num_rows()
-            {
-                let row = *next;
-                *next += 1;
-                return convert_row(&self.columns, batch, row).map(Some);
-            }
-            let Some(batch) = self.reader.next() else {
-                return Ok(None);
-            };
-            let batch = batch
-                .map_err(|e| PyHdbError::data(format!("reading the Arrow data failed: {e}")))?;
-            validate(&self.columns, &batch)?;
-            self.current = Some((batch, 0));
-        }
+        let Some((batch, row)) = self.source.take_pending()? else {
+            return Ok(None);
+        };
+        let converted = convert_row(&self.source.columns, &self.targets, &batch, row);
+        self.source.current = Some((batch, row + 1));
+        converted.map(Some)
     }
 }
 
 /// Check offsets, lengths and UTF-8 of an imported batch: the producer is not trusted, and
 /// the accessors used on the values assume valid arrays.
-fn validate(columns: &[(String, ColumnLayout)], batch: &RecordBatch) -> Result<(), PyHdbError> {
-    for ((name, _), array) in columns.iter().zip(batch.columns()) {
+///
+/// Dictionary values shared with an earlier batch are not read again; the keys of every
+/// batch are still checked against them.
+// ASSUMPTION: buffers are immutable once exported, as the Arrow C data interface requires.
+fn validate(columns: &mut [Column], batch: &RecordBatch) -> Result<(), PyHdbError> {
+    for (column, array) in columns.iter_mut().zip(batch.columns()) {
+        let values = array
+            .as_any_dictionary_opt()
+            .map(AnyDictionaryArray::values);
+        let known = values
+            .zip(column.validated_values.as_ref())
+            .is_some_and(|(values, validated)| same_memory(values, validated));
+        let checked = if known {
+            validate_keys(array)
+        } else {
+            array.to_data().validate_full()
+        };
         // The Arrow error is left out, as it can describe the data.
-        array.to_data().validate_full().map_err(|_| {
-            PyHdbError::data(format!("column {name:?}: the Arrow array is malformed"))
+        checked.map_err(|_| {
+            PyHdbError::data(format!(
+                "column {:?}: the Arrow array is malformed",
+                column.name
+            ))
         })?;
+        column.validated_values = values.cloned();
     }
     Ok(())
 }
 
+/// Whether two arrays without children are views of exactly the same memory.
+fn same_memory(left: &ArrayRef, right: &ArrayRef) -> bool {
+    let (left, right) = (left.to_data(), right.to_data());
+    let same_nulls = match (left.nulls(), right.nulls()) {
+        (Some(a), Some(b)) => a.null_count() == b.null_count() && a.inner().ptr_eq(b.inner()),
+        (a, b) => a.is_none() && b.is_none(),
+    };
+    // `ArrayData::ptr_eq` ignores buffer lengths, which bound the offsets and views.
+    same_nulls
+        && left.data_type() == right.data_type()
+        && left.len() == right.len()
+        && left.offset() == right.offset()
+        && left.child_data().is_empty()
+        && right.child_data().is_empty()
+        && left.buffers().len() == right.buffers().len()
+        && left
+            .buffers()
+            .iter()
+            .zip(right.buffers())
+            .all(|(a, b)| a.ptr_eq(b))
+}
+
+/// Run the checks of Arrow on a dictionary array without reading its values: they are
+/// replaced by nulls of the same number, which leaves the bounds of the keys unchanged.
+fn validate_keys(array: &ArrayRef) -> Result<(), ArrowError> {
+    let data = array.to_data();
+    let DataType::Dictionary(key, _) = data.data_type() else {
+        return data.validate_full();
+    };
+    let data_type = DataType::Dictionary(key.clone(), Box::new(DataType::Null));
+    let values = NullArray::new(array.as_any_dictionary().values().len());
+    data.into_builder()
+        .data_type(data_type)
+        .child_data(vec![values.into_data()])
+        .build()
+        .map(drop)
+}
+
 fn convert_row(
-    columns: &[(String, ColumnLayout)],
+    columns: &[Column],
+    targets: &[Target],
     batch: &RecordBatch,
     row: usize,
 ) -> Result<SizedRow, PyHdbError> {
     let mut size = size_of::<ParameterRow>();
     let values = columns
         .iter()
+        .zip(targets)
         .zip(batch.columns())
-        .map(|((name, layout), array)| {
-            let value = layout
-                .value(array.as_ref(), row)
-                .map_err(|problem| PyHdbError::data(format!("column {name:?}: {problem}")))?;
+        .map(|((column, target), array)| {
+            let refused =
+                |problem| PyHdbError::data(format!("column {:?}: {problem}", column.name));
+            let mut value = column.layout.value(array.as_ref(), row).map_err(refused)?;
+            // Converted before it is measured: the text of a float can be long.
+            if let Some(converted) = target.apply(&value).map_err(refused)? {
+                value = converted;
+            }
             size = size.saturating_add(held_size(&value));
             Ok(value)
         })
@@ -512,11 +604,13 @@ mod tests {
     use std::assert_matches;
     use std::sync::Arc;
 
+    use arrow_array::ffi_stream::{FFI_ArrowArrayStream, RecordBatchStreamReader};
     use arrow_array::{
-        ArrayRef, BinaryArray, BooleanArray, Date64Array, DictionaryArray, Float32Array,
-        Float64Array, Int8Array, Int32Array, Int64Array, NullArray, RecordBatchIterator,
-        StringArray, TimestampNanosecondArray, UInt64Array,
+        BinaryArray, BooleanArray, Date64Array, DictionaryArray, Float32Array, Float64Array,
+        Int8Array, Int32Array, Int64Array, RecordBatchIterator, StringArray,
+        TimestampNanosecondArray, UInt64Array,
     };
+    use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer, OffsetBuffer};
     use arrow_schema::Field;
     use pyo3::types::PyList;
     use pyo3_arrow::PyArray;
@@ -524,7 +618,15 @@ mod tests {
     use super::*;
     use crate::error::ProgrammingError;
 
-    fn stream(batches: Vec<RecordBatch>) -> ArrowParameterStream {
+    /// Bound to text parameters, which take every value as converted.
+    fn stream(batches: Vec<RecordBatch>) -> BoundParameterStream {
+        let columns = batches[0].num_columns();
+        unbound(batches)
+            .bind(std::iter::repeat_n(TypeId::NVARCHAR, columns))
+            .unwrap()
+    }
+
+    fn unbound(batches: Vec<RecordBatch>) -> ArrowParameterStream {
         let schema = batches[0].schema();
         let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
         ArrowParameterStream::new(Box::new(reader)).unwrap()
@@ -534,7 +636,7 @@ mod tests {
         RecordBatch::try_from_iter([("c", array)]).unwrap()
     }
 
-    fn chunk_sizes(mut stream: ArrowParameterStream) -> Vec<usize> {
+    fn chunk_sizes(mut stream: BoundParameterStream) -> Vec<usize> {
         std::iter::from_fn(|| stream.next_chunk().unwrap())
             .map(|chunk| chunk.rows().len())
             .collect()
@@ -578,14 +680,28 @@ mod tests {
     }
 
     #[test]
+    fn the_byte_budget_counts_the_decimal_text_of_floats() {
+        let columns = 10;
+        let huge: ArrayRef = Arc::new(Float64Array::from(vec![f64::MAX; INGEST_CHUNK_ROWS]));
+        let wide =
+            RecordBatch::try_from_iter((0..columns).map(|i| (format!("c{i}"), huge.clone())))
+                .unwrap();
+        let data = unbound(vec![wide])
+            .bind(std::iter::repeat_n(TypeId::DECIMAL, columns))
+            .unwrap();
+        let text = f64::MAX.to_string().len();
+        let row = size_of::<ParameterRow>() + columns * (size_of::<SqlValue>() + text);
+        assert_eq!(chunk_sizes(data)[0], INGEST_CHUNK_BYTES / row);
+    }
+
+    #[test]
     fn float_columns_reach_a_real_parameter_only_exactly() {
         let bind = |array: ArrayRef| {
-            let mut data = stream(vec![batch(array)]);
-            let targets = data.targets(std::iter::once(TypeId::REAL)).unwrap();
-            let mut chunk = data.next_chunk().unwrap().unwrap();
-            targets
-                .apply(&mut chunk)
-                .map(|()| chunk.rows_mut()[0].values_mut()[0].clone())
+            let mut data = unbound(vec![batch(array)])
+                .bind(std::iter::once(TypeId::REAL))
+                .unwrap();
+            data.next_chunk()
+                .map(|chunk| chunk.unwrap().rows_mut()[0].values_mut()[0].clone())
         };
         let columns: [ArrayRef; 2] = [
             Arc::new(Float32Array::from(vec![1.5])),
@@ -595,6 +711,156 @@ mod tests {
             assert_matches!(bind(exact), Ok(SqlValue::Real(_)));
         }
         assert!(bind(Arc::new(Float64Array::from(vec![0.1]))).is_err());
+    }
+
+    #[test]
+    fn float_columns_reach_a_decimal_parameter_in_their_own_precision() {
+        let bind = |array: ArrayRef| {
+            let mut data = unbound(vec![batch(array)])
+                .bind(std::iter::once(TypeId::DECIMAL))
+                .unwrap();
+            let mut chunk = data.next_chunk().unwrap().unwrap();
+            chunk.rows_mut()[0].values_mut()[0].clone()
+        };
+        let columns: [ArrayRef; 2] = [
+            Arc::new(Float32Array::from(vec![0.1])),
+            Arc::new(Float64Array::from(vec![0.1])),
+        ];
+        for column in columns {
+            assert_matches!(bind(column), SqlValue::String(text) if text == "0.1");
+        }
+    }
+
+    fn dictionary(keys: Vec<i32>, values: &ArrayRef) -> RecordBatch {
+        batch(Arc::new(DictionaryArray::new(
+            Int32Array::from(keys),
+            values.clone(),
+        )))
+    }
+
+    fn strings(values: &[&str]) -> ArrayRef {
+        Arc::new(StringArray::from(values.to_vec()))
+    }
+
+    fn non_utf8() -> ArrayRef {
+        let (offsets, values, nulls) = BinaryArray::from(vec![&[0xff_u8][..]]).into_parts();
+        #[expect(
+            unsafe_code,
+            reason = "builds the array a malicious producer could send"
+        )]
+        // SAFETY: deliberately not UTF-8; the array is only validated, never read as text.
+        let invalid = unsafe { StringArray::new_unchecked(offsets, values, nulls) };
+        Arc::new(invalid)
+    }
+
+    #[test]
+    fn keys_are_checked_against_a_shared_dictionary_in_every_batch() {
+        let values = strings(&["a", "b"]);
+        for bad_key in [2, -1] {
+            #[expect(
+                unsafe_code,
+                reason = "builds the array a malicious producer could send"
+            )]
+            // SAFETY: deliberately out of bounds; the array is only validated, never read.
+            let bad = unsafe {
+                DictionaryArray::new_unchecked(Int32Array::from(vec![0, bad_key]), values.clone())
+            };
+            let mut data = stream(vec![dictionary(vec![0, 1], &values), batch(Arc::new(bad))]);
+            let error = data.next_chunk().unwrap_err().to_string();
+            assert!(error.contains("malformed"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_changed_dictionary_is_validated_again() {
+        let first = dictionary(vec![0], &strings(&["a"]));
+        let mut data = stream(vec![first.clone(), dictionary(vec![0], &non_utf8())]);
+        let error = data.next_chunk().unwrap_err().to_string();
+        assert!(error.contains("malformed"), "{error}");
+
+        let mut chunk = stream(vec![first, dictionary(vec![0], &strings(&["z"]))])
+            .next_chunk()
+            .unwrap()
+            .unwrap();
+        assert_matches!(
+            chunk.rows_mut()[1].values_mut(),
+            [SqlValue::String(z)] if z == "z"
+        );
+    }
+
+    #[test]
+    fn imported_batches_share_their_dictionary_memory() {
+        let values = strings(&["a", "b"]);
+        let part = dictionary(vec![1], &values);
+        let schema = part.schema();
+        let exported = FFI_ArrowArrayStream::new(Box::new(RecordBatchIterator::new(
+            vec![Ok(part.clone()), Ok(part)],
+            schema,
+        )));
+        let imported: Vec<_> = RecordBatchStreamReader::try_new(exported)
+            .unwrap()
+            .map(|batch| {
+                batch
+                    .unwrap()
+                    .column(0)
+                    .as_any_dictionary()
+                    .values()
+                    .clone()
+            })
+            .collect();
+        assert!(same_memory(&imported[0], &imported[1]));
+    }
+
+    #[test]
+    fn a_view_of_other_extent_is_not_the_same_memory() {
+        let values = strings(&["a", "b"]);
+        assert!(same_memory(&values, &values.clone()));
+        assert!(!same_memory(&values, &values.slice(0, 1)));
+        assert!(!same_memory(&values, &values.slice(1, 1)));
+        assert!(!same_memory(&values, &strings(&["a", "b"])));
+    }
+
+    /// `["a", "b"]` over the given buffers, so that only what a test varies differs.
+    fn over(offsets: &OffsetBuffer<i32>, data: Buffer, nulls: Option<NullBuffer>) -> ArrayRef {
+        Arc::new(StringArray::new(offsets.clone(), data, nulls))
+    }
+
+    #[test]
+    fn a_shorter_data_buffer_is_not_the_same_memory() {
+        let offsets = OffsetBuffer::from_lengths([1, 1]);
+        let data = Buffer::from(b"abc".as_slice());
+        let long = over(&offsets, data.clone(), None);
+        let short = over(&offsets, data.slice_with_length(0, 2), None);
+        assert!(!same_memory(&long, &short));
+    }
+
+    #[test]
+    fn other_nulls_over_the_same_data_are_not_the_same_memory() {
+        let offsets = OffsetBuffer::from_lengths([1, 1]);
+        let data = Buffer::from(b"ab".as_slice());
+        let array = |nulls| over(&offsets, data.clone(), nulls);
+        let first_null = NullBuffer::from(vec![false, true]);
+        let nulled = array(Some(first_null.clone()));
+        assert!(same_memory(&nulled, &array(Some(first_null.clone()))));
+        assert!(!same_memory(&nulled, &array(None)));
+        assert!(!same_memory(&array(None), &nulled));
+        let second_null = NullBuffer::from(vec![true, false]);
+        assert!(!same_memory(&nulled, &array(Some(second_null))));
+
+        let bits: BooleanBuffer = first_null.inner().clone();
+        #[expect(
+            unsafe_code,
+            reason = "builds the null count a producer could misstate"
+        )]
+        // SAFETY: deliberately wrong; the array is only compared, never read.
+        let miscounted = unsafe { NullBuffer::new_unchecked(bits, 2) };
+        assert!(!same_memory(&nulled, &array(Some(miscounted))));
+    }
+
+    #[test]
+    fn another_offset_into_the_same_buffer_is_not_the_same_memory() {
+        let flags: ArrayRef = Arc::new(BooleanArray::from(vec![true, false, true]));
+        assert!(!same_memory(&flags.slice(0, 2), &flags.slice(1, 2)));
     }
 
     #[test]
@@ -624,8 +890,8 @@ mod tests {
             Int32Array::from(vec![0]),
             Arc::new(Int64Array::from(vec![20_240_101])),
         );
-        let data = stream(vec![batch(Arc::new(array))]);
-        assert!(data.targets(std::iter::once(TypeId::LONGDATE)).is_err());
+        let data = unbound(vec![batch(Arc::new(array))]);
+        assert!(data.bind(std::iter::once(TypeId::LONGDATE)).is_err());
     }
 
     #[test]
@@ -689,17 +955,18 @@ class Producer:
 
     #[test]
     fn integers_are_refused_for_temporal_parameters() {
-        let data = stream(vec![batch(Arc::new(UInt64Array::from(vec![1])))]);
+        let data = || unbound(vec![batch(Arc::new(UInt64Array::from(vec![1])))]);
         for parameter in [
             TypeId::LONGDATE,
             TypeId::SECONDDATE,
             TypeId::DAYDATE,
             TypeId::SECONDTIME,
         ] {
-            let error = data.targets(std::iter::once(parameter)).err().unwrap();
+            let error = data().bind(std::iter::once(parameter)).err().unwrap();
             assert!(error.to_string().contains("\"c\""), "{error}");
         }
-        assert!(data.targets(std::iter::once(TypeId::BIGINT)).is_ok());
+        assert!(data().bind(std::iter::once(TypeId::BIGINT)).is_ok());
+        assert!(data().bind(std::iter::empty()).is_err());
         assert_eq!(
             Target::of(ColumnKind::Utf8.class(), TypeId::LONGDATE),
             Some(Target::AsConverted)
@@ -708,7 +975,11 @@ class Producer:
 
     #[test]
     fn numbers_reach_floating_parameters_only_exactly() {
-        let apply = |target: Target, mut value| target.apply(&mut value).map(|()| value);
+        let apply = |target: Target, value: SqlValue| {
+            target
+                .apply(&value)
+                .map(|converted| converted.unwrap_or(value))
+        };
         assert_matches!(
             apply(Target::Double, SqlValue::Int(1 << 53)),
             Ok(SqlValue::Float(_))

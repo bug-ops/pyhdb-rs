@@ -179,6 +179,10 @@ Parameterized statements are prepared once and cached per connection (16 by defa
 
 - An integer bound to a date or time parameter raises `ProgrammingError`. Pass a `date`, `time` or `datetime` value.
 - An integer bound to `DOUBLE`, or an integer or float bound to `REAL`, raises `DataError` if the parameter cannot hold it exactly.
+- A float bound to `DECIMAL` is sent as the shortest text that reads back as the same float, so `0.1` stays `0.1`. NaN and infinity raise `DataError`. A column with a fixed scale cuts off further digits, as it does for `Decimal` values.
+- A `Decimal` or text number too large for `REAL` or `DOUBLE` raises `DataError`. Text that spells infinity or NaN is passed on unchanged.
+
+In `executemany`, a `DataError` or `ProgrammingError` raised while a row is added to the batch names that row (`row N: ...`).
 
 ## Bulk writes from Arrow data
 
@@ -200,14 +204,15 @@ conn.close()
 On an async cursor, write `await cursor.executemany_arrow(sql, data)`.
 
 - **Statements:** `INSERT`, `UPSERT`, `REPLACE`, `UPDATE`, `DELETE` and `MERGE` only. Anything else, including `CALL`, raises `ProgrammingError`.
-- **Input:** any object with `__arrow_c_stream__` or `__arrow_c_array__`.
+- **Input:** any object with `__arrow_c_stream__` or `__arrow_c_array__`. Do not modify the Arrow buffers you pass in until the call returns.
 - **Chunks:** rows are sent in chunks of at most 10,000 rows or 16 MiB of converted values, including per-value overhead (a larger single row goes alone).
 - **Transactions:** under autocommit, each chunk commits on its own, so a failure leaves earlier chunks committed. Turn autocommit off to apply all rows or none.
 - **Empty data:** nothing is sent, and neither the statement nor the column count is checked against the database.
 - **pandas:** requires pandas 2.2 or later. A non-default index arrives as an extra column; pass `pyarrow.Table.from_pandas(df, preserve_index=False)` to drop it.
 - **Types:** dictionary columns (pandas `category`, Polars `Categorical` and `Enum`) bind as their values. `Float16` and nested types raise `NotSupportedError`; cast them first. A time with a fraction of a second, or a timestamp finer than 100 ns, raises `DataError`.
 - **Dates and times:** integer columns are refused for date and time parameters.
-- **`DOUBLE` and `REAL`:** an integer or float value that the parameter cannot hold exactly raises `DataError`. Decimal and text values are rounded to the nearest float.
+- **`DOUBLE` and `REAL`:** an integer or float value that the parameter cannot hold exactly raises `DataError`. Decimal and text values are rounded to the nearest float, and a number too large for the parameter raises `DataError`.
+- **`DECIMAL`:** float columns follow the rule in [Query parameters](#query-parameters). A `Float32` value keeps its single precision (`0.1`, not `0.10000000149011612`).
 
 ## Connection URL options
 
