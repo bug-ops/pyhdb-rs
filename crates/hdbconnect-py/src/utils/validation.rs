@@ -1,5 +1,7 @@
 //! Parameter validation utilities.
 
+use std::time::Duration;
+
 use pyo3::prelude::*;
 
 use crate::error::PyHdbError;
@@ -27,23 +29,30 @@ pub fn validate_positive_u32(value: u32, param_name: &str) -> PyResult<()> {
     Ok(())
 }
 
-/// Validates that an optional f64 parameter is non-negative.
-///
-/// # Arguments
-///
-/// * `value` - The optional value to validate
-/// * `param_name` - The parameter name for error messages
+/// Parses a timeout given in seconds; `None` and `0.0` both mean "no timeout".
 ///
 /// # Errors
 ///
-/// Returns `ProgrammingError` if value is negative.
-pub fn validate_non_negative_f64(value: Option<f64>, param_name: &str) -> PyResult<()> {
-    if let Some(v) = value
-        && v < 0.0
-    {
-        return Err(PyHdbError::programming(format!("{param_name} cannot be negative")).into());
-    }
-    Ok(())
+/// Returns `ProgrammingError` naming `param_name` if the value is negative, not finite,
+/// too large for a [`Duration`], or positive but shorter than a nanosecond.
+pub fn parse_timeout_secs(
+    value: Option<f64>,
+    param_name: &'static str,
+) -> PyResult<Option<Duration>> {
+    let Some(seconds) = value.filter(|&seconds| seconds != 0.0) else {
+        return Ok(None);
+    };
+    Duration::try_from_secs_f64(seconds)
+        .ok()
+        .filter(|duration| !duration.is_zero())
+        .map(Some)
+        .ok_or_else(|| {
+            PyHdbError::programming(format!(
+                "{param_name} must be 0 or a finite number of seconds of at least one nanosecond \
+                 that fits a duration"
+            ))
+            .into()
+        })
 }
 
 #[cfg(test)]
@@ -67,14 +76,22 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_non_negative_f64_valid() {
-        assert!(validate_non_negative_f64(None, "test").is_ok());
-        assert!(validate_non_negative_f64(Some(0.0), "test").is_ok());
-        assert!(validate_non_negative_f64(Some(1.5), "test").is_ok());
-    }
-
-    #[test]
-    fn test_validate_non_negative_f64_negative() {
-        assert!(validate_non_negative_f64(Some(-1.0), "test").is_err());
+    fn timeouts_are_parsed_or_rejected() {
+        let parse = |value| parse_timeout_secs(value, "read_timeout");
+        assert_eq!(parse(None).unwrap(), None);
+        assert_eq!(parse(Some(0.0)).unwrap(), None);
+        assert_eq!(parse(Some(-0.0)).unwrap(), None);
+        assert_eq!(parse(Some(1.5)).unwrap(), Some(Duration::from_millis(1500)));
+        assert_eq!(parse(Some(1e-9)).unwrap(), Some(Duration::from_nanos(1)));
+        for value in [
+            -1.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            1e30,
+            1e-10,
+        ] {
+            assert!(parse(Some(value)).is_err(), "{value}");
+        }
     }
 }

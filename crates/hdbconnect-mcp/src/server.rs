@@ -22,16 +22,17 @@ use crate::catalog::Catalog;
 #[cfg(not(feature = "auth"))]
 use crate::constants::CACHE_SYSTEM_USER;
 use crate::constants::{
-    DML_SQL_PLACEHOLDER, ELICIT_DML_CONFIRMATION, ELICIT_PROCEDURE_CONFIRMATION,
-    ELICIT_SCHEMA_DESCRIBE_TABLE, ELICIT_SCHEMA_LIST_PROCEDURES, ELICIT_SCHEMA_LIST_TABLES,
-    HEALTH_CHECK_QUERY, OUTPUT_PARAMETERS_OMITTED, PROCEDURE_NAME_PLACEHOLDER,
-    PROCEDURE_PARAMS_PLACEHOLDER, PROCEDURE_STATUS_SUCCESS, STATUS_OK,
+    CALL_OUTCOME_UNKNOWN, DML_SQL_PLACEHOLDER, ELICIT_DML_CONFIRMATION,
+    ELICIT_PROCEDURE_CONFIRMATION, ELICIT_SCHEMA_DESCRIBE_TABLE, ELICIT_SCHEMA_LIST_PROCEDURES,
+    ELICIT_SCHEMA_LIST_TABLES, HEALTH_CHECK_QUERY, OUTPUT_PARAMETERS_OMITTED,
+    PROCEDURE_NAME_PLACEHOLDER, PROCEDURE_PARAMS_PLACEHOLDER, PROCEDURE_STATUS_SUCCESS,
+    SHUTTING_DOWN, STATUS_OK,
 };
 use crate::drain::Drain;
 use crate::helpers::{ResponseBudget, cached_or_fetch, get_connection, take_rows};
 use crate::identifier::{CatalogName, Identifier};
 use crate::pool::{Pool, SessionLease};
-use crate::security::QueryGuard;
+use crate::security::{QueryGuard, SchemaFilter};
 use crate::sql::Script;
 use crate::types::{
     CallProcedureParams, DescribeProcedureParams, DescribeTableParams, DmlConfirmation, DmlResult,
@@ -113,6 +114,12 @@ impl ServerHandler {
             .map_or(usize::MAX, |limit| limit as usize)
     }
 
+    /// Rows a single result set of a procedure may hold.
+    fn procedure_row_limit(&self) -> usize {
+        let limits = self.config.procedure();
+        self.effective_limit(limits.max_rows_per_result_set.map(NonZeroU32::get))
+    }
+
     /// Check a requested schema before any database work is done for it.
     fn requested_schema(&self, schema: Option<&SchemaName>) -> crate::Result<Option<CatalogName>> {
         schema
@@ -122,6 +129,21 @@ impl ServerHandler {
                 Ok(name)
             })
             .transpose()
+    }
+
+    async fn fetch_schemas(&self) -> crate::Result<SchemaList> {
+        let conn = get_connection(&self.pool).await?;
+        let max = self.effective_limit(None);
+        // A filter drops rows after they are read, so only without one can the limit apply.
+        let wanted = match self.config.schema_filter {
+            SchemaFilter::AllowAll => max.saturating_add(1),
+            SchemaFilter::Whitelist(_) | SchemaFilter::Blacklist(_) => usize::MAX,
+        };
+        let mut schemas = self.catalog(&conn).schemas(wanted).await?;
+        schemas.retain(|schema| self.query_guard.validate_schema(schema).is_ok());
+        let truncated = schemas.len() > max;
+        schemas.truncate(max);
+        Ok(SchemaList { schemas, truncated })
     }
 
     async fn fetch_tables(&self, schema: Option<&CatalogName>) -> crate::Result<TableList> {
@@ -174,6 +196,7 @@ impl ServerHandler {
 
     async fn fetch_query(&self, sql: &str, max_rows: usize) -> crate::Result<QueryResult> {
         let conn = get_connection(&self.pool).await?;
+        conn.limit_fetch(max_rows.saturating_add(1)).await;
         let request = async {
             let result_set = conn.query(sql).await?;
             let columns = column_names(&result_set);
@@ -190,7 +213,7 @@ impl ServerHandler {
         conn: &SessionLease,
         schema: Option<&CatalogName>,
         params: &CallProcedureParams,
-    ) -> crate::Result<ProcedureResult> {
+    ) -> Result<ProcedureResult, ErrorData> {
         let catalog = self.catalog(conn);
         let requested = CatalogName::from(params.procedure.name().clone());
         let (schema, procedure) = catalog.procedure(schema, &requested).await?;
@@ -211,11 +234,19 @@ impl ServerHandler {
             .zip(&plan.inputs)
             .map(|(descriptor, (name, value))| bind(name, value, descriptor))
             .collect::<crate::Result<Vec<_>>>()?;
-        let response = conn
-            .run(self.query_guard.execute(statement.execute_row(values)))
-            .await?;
-        self.collect_response(conn, params.procedure.to_string(), response)
+        conn.limit_fetch(self.procedure_row_limit().saturating_add(1))
+            .await;
+        // From here on the CALL has been sent, so a failure may leave it committed.
+        let outcome = async {
+            let response = conn
+                .run(self.query_guard.execute(statement.execute_row(values)))
+                .await?;
+            self.collect_response(conn, params.procedure.to_string(), response)
+                .await
+        };
+        outcome
             .await
+            .map_err(|e| call_error(e, params.explicit_transaction))
     }
 
     async fn collect_response(
@@ -226,7 +257,7 @@ impl ServerHandler {
     ) -> crate::Result<ProcedureResult> {
         let limits = self.config.procedure();
         let max_sets = limits.max_result_sets.map_or(u32::MAX, NonZeroU32::get);
-        let max_rows = self.effective_limit(limits.max_rows_per_result_set.map(NonZeroU32::get));
+        let max_rows = self.procedure_row_limit();
 
         let mut result_sets = Vec::new();
         let mut output_parameters = Vec::new();
@@ -291,6 +322,16 @@ impl ServerHandler {
     }
 }
 
+/// The reply for a call that failed after it was sent, which says so if the database may still
+/// commit it.
+fn call_error(error: Error, explicit_transaction: bool) -> ErrorData {
+    if error.is_timeout() && !explicit_transaction {
+        ErrorData::internal_error(format!("{error}; {CALL_OUTCOME_UNKNOWN}"), None)
+    } else {
+        ErrorData::from(error)
+    }
+}
+
 fn column_names(result_set: &ResultSet) -> Vec<String> {
     result_set
         .metadata()
@@ -347,13 +388,11 @@ impl ServerHandler {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn list_schemas(&self) -> Result<Json<SchemaList>, ErrorData> {
-        let conn = get_connection(&self.pool).await?;
-        let mut schemas = self.catalog(&conn).schemas().await?;
-        schemas.retain(|schema| self.query_guard.validate_schema(schema).is_ok());
-        let max = self.effective_limit(None);
-        let truncated = schemas.len() > max;
-        schemas.truncate(max);
-        Ok(Json(SchemaList { schemas, truncated }))
+        let key = CacheKey::schema_list();
+        let ttl = self.config.cache().ttl.schema;
+        let fetch = || self.fetch_schemas();
+        let schemas = cached_or_fetch(self.cache.as_ref(), &key, ttl, fetch).await?;
+        Ok(Json(schemas))
     }
 
     #[tool(
@@ -671,7 +710,7 @@ impl ServerHandler {
     }
 
     #[tool(
-        description = "Execute a stored procedure, binding parameters by name. Every INOUT parameter needs a value (null is allowed)",
+        description = "Execute a stored procedure, binding parameters by name. Every INOUT parameter needs a value (null is allowed). Without explicit_transaction a call that is reported to fail may nevertheless have been committed",
         annotations(destructive_hint = true, open_world_hint = false)
     )]
     async fn call_procedure(
@@ -770,7 +809,7 @@ impl RmcpServerHandler for ServerHandler {
             .drain
             .run(call)
             .await
-            .unwrap_or_else(|| Err(ErrorData::internal_error("server is shutting down", None)));
+            .unwrap_or_else(|| Err(ErrorData::internal_error(SHUTTING_DOWN, None)));
 
         #[cfg(feature = "metrics")]
         if let Err(error) = &result {
@@ -782,5 +821,25 @@ impl RmcpServerHandler for ServerHandler {
             crate::observability::record_query_error(&tool, kind);
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn only_a_timed_out_autocommit_call_has_an_unknown_outcome() {
+        let timeout = || Error::QueryTimeout(Duration::from_secs(1));
+        let noted = |error, explicit| {
+            call_error(error, explicit)
+                .message
+                .contains(CALL_OUTCOME_UNKNOWN)
+        };
+        assert!(noted(timeout(), false));
+        assert!(!noted(timeout(), true));
+        assert!(!noted(Error::ProcedureCancelled, false));
     }
 }

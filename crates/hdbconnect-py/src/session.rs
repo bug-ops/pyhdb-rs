@@ -12,7 +12,9 @@ use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
-use hdbconnect_async::{Connection, HdbResult, HdbReturnValue, PreparedStatement, ResultSet, Row};
+use hdbconnect_async::{
+    Connection, HdbResult, HdbReturnValue, ParameterDescriptor, PreparedStatement, ResultSet, Row,
+};
 use parking_lot::Mutex;
 use tokio::sync::watch;
 
@@ -20,6 +22,7 @@ use crate::error::PyHdbError;
 use crate::runtime::{InRuntime, block_on};
 use crate::statement::StatementOutcome;
 use crate::tls::TrustDir;
+use crate::types::arrow_params::ArrowParameterStream;
 use crate::types::params::{ParameterBatch, ParameterRow};
 use crate::types::prepared_cache::{CacheStatistics, PreparedStatementCache, StatementCache};
 
@@ -491,6 +494,136 @@ impl Session {
         let response = checked_out.statement.execute_batch().await?;
         Ok(self.settle(response.into(), checked_out))
     }
+
+    /// Execute a DML statement over Arrow data, one batch per chunk, and return the
+    /// affected rows.
+    ///
+    /// Nothing is sent for an empty stream. Under autocommit each chunk commits on its own.
+    pub(crate) async fn execute_arrow_batches(
+        &self,
+        sql: &str,
+        stream: ArrowParameterStream,
+    ) -> Result<i64, PyHdbError> {
+        IngestVerb::parse(sql)?;
+        self.ensure_open()?;
+        let columns = stream.column_count();
+        let (mut stream, mut chunk) = read_chunk(stream).await?;
+        if chunk.is_none() {
+            return Ok(0);
+        }
+        let connection = self.statement_connection().await?;
+        let mut checked_out = self.check_out(&connection, sql).await?;
+        let placeholders = checked_out
+            .statement
+            .parameter_descriptors()
+            .iter_in()
+            .count();
+        if placeholders != columns {
+            self.check_in(checked_out);
+            return Err(PyHdbError::programming(format!(
+                "statement has {placeholders} parameters but the data has {columns} columns"
+            )));
+        }
+        let targets = stream.targets(
+            checked_out
+                .statement
+                .parameter_descriptors()
+                .iter_in()
+                .map(ParameterDescriptor::type_id),
+        );
+        let targets = match targets {
+            Ok(targets) => targets,
+            Err(error) => {
+                self.check_in(checked_out);
+                return Err(error);
+            }
+        };
+        let mut total = 0_i64;
+        while let Some(mut batch) = chunk {
+            targets.apply(&mut batch)?;
+            for row in batch.rows() {
+                checked_out.statement.add_batch(row)?;
+            }
+            // The driver holds its own serialized copy of the rows.
+            drop(batch);
+            let response = checked_out.statement.execute_batch().await?;
+            if let StatementOutcome::RowCount(count) = response.into() {
+                total = total.saturating_add(count);
+            }
+            (stream, chunk) = read_chunk(stream).await?;
+        }
+        self.check_in(checked_out);
+        Ok(total)
+    }
+}
+
+/// Convert the next chunk off the runtime: it is CPU-bound and may call into the producer.
+async fn read_chunk(
+    mut stream: ArrowParameterStream,
+) -> Result<(ArrowParameterStream, Option<ParameterBatch>), PyHdbError> {
+    tokio::task::spawn_blocking(move || {
+        let chunk = stream.next_chunk()?;
+        Ok((stream, chunk))
+    })
+    .await
+    .map_err(|e| PyHdbError::internal(e.to_string()))?
+}
+
+/// A statement kind `executemany_arrow` accepts: none of them produces a result set.
+// ASSUMPTION: the driver does not expose result set metadata of a prepared statement, so
+// the leading keyword decides and anything unrecognised is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IngestVerb {
+    Insert,
+    Upsert,
+    Replace,
+    Update,
+    Delete,
+    Merge,
+}
+
+impl IngestVerb {
+    const ALL: [(&str, Self); 6] = [
+        ("INSERT", Self::Insert),
+        ("UPSERT", Self::Upsert),
+        ("REPLACE", Self::Replace),
+        ("UPDATE", Self::Update),
+        ("DELETE", Self::Delete),
+        ("MERGE", Self::Merge),
+    ];
+
+    /// Read the first keyword of `sql`, skipping comments.
+    fn parse(sql: &str) -> Result<Self, PyHdbError> {
+        let word = after_comments(sql)
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .next()
+            .unwrap_or_default();
+        Self::ALL
+            .into_iter()
+            .find(|(keyword, _)| word.eq_ignore_ascii_case(keyword))
+            .map(|(_, verb)| verb)
+            .ok_or_else(|| {
+                PyHdbError::programming(
+                    "executemany_arrow() takes an INSERT, UPSERT, REPLACE, UPDATE, DELETE or \
+                     MERGE statement",
+                )
+            })
+    }
+}
+
+/// `sql` from its first token on; empty if a block comment is not terminated.
+fn after_comments(sql: &str) -> &str {
+    let mut rest = sql.trim_start();
+    loop {
+        let tail = if let Some(comment) = rest.strip_prefix("--") {
+            comment.split_once('\n')
+        } else if let Some(comment) = rest.strip_prefix("/*") {
+            comment.split_once("*/")
+        } else {
+            return rest;
+        };
+        rest = tail.map_or("", |(_, tail)| tail.trim_start());
+    }
 }
 
 pub fn closed_error() -> PyHdbError {
@@ -510,4 +643,45 @@ pub async fn server_processing_time(connection: &Connection) -> u64 {
         .accum_proc_time()
         .as_micros();
     u64::try_from(micros).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_ingest_verb_is_recognised_in_any_case() {
+        for (keyword, verb) in IngestVerb::ALL {
+            let mixed = format!("{}{}", &keyword[..1], keyword[1..].to_ascii_lowercase());
+            for word in [keyword.to_ascii_lowercase(), mixed] {
+                let sql = format!("  {word} T VALUES (?)");
+                assert_eq!(IngestVerb::parse(&sql).unwrap(), verb, "{sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn leading_comments_are_skipped() {
+        let sql = "-- note\n/* more\n lines */ -- again\n DELETE FROM T WHERE A = ?";
+        assert_eq!(IngestVerb::parse(sql).unwrap(), IngestVerb::Delete);
+    }
+
+    #[test]
+    fn everything_else_is_refused() {
+        for sql in [
+            "SELECT * FROM T WHERE A = ?",
+            "/* INSERT */ SELECT ?",
+            "WITH X AS (SELECT 1 FROM DUMMY) SELECT * FROM X",
+            "CALL P(?)",
+            "INSERTX INTO T VALUES (?)",
+            "INSERT_X INTO T VALUES (?)",
+            "(INSERT INTO T VALUES (?))",
+            "",
+            "-- INSERT",
+            "/* INSERT */",
+            "/* unterminated INSERT INTO T VALUES (?)",
+        ] {
+            assert!(IngestVerb::parse(sql).is_err(), "{sql}");
+        }
+    }
 }

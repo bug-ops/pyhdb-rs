@@ -198,6 +198,21 @@ mod tests {
     }
 
     #[test]
+    fn in_parameters_without_a_default_are_required() {
+        assert_matches!(
+            plan(json!({"A_ACCOUNT": 1})),
+            Err(Error::ProcedureMissingParameter(name)) if name == "B_AMOUNT"
+        );
+    }
+
+    #[test]
+    fn outputs_are_received_even_if_they_declare_a_default() {
+        let declared = [parameter("TOTAL", ParameterDirection::Out, true)];
+        let planned = plan_call("S", "P", &declared, Map::new()).unwrap();
+        assert_eq!(planned.sql, r#"CALL "S"."P"("TOTAL" => ?)"#);
+    }
+
+    #[test]
     fn names_are_quoted() {
         assert_eq!(quoted(r#"a"b"#), r#""a""b""#);
     }

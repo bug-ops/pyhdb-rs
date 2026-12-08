@@ -647,7 +647,7 @@ mod cache_tests {
         let fetch_count_clone = Arc::clone(&fetch_count);
 
         let result: TestData =
-            cached_or_fetch(cache.as_ref(), &key, Duration::from_secs(60), || {
+            cached_or_fetch(cache.as_ref(), &key, Duration::from_mins(1), || {
                 let fetch_count = Arc::clone(&fetch_count_clone);
                 async move {
                     fetch_count.fetch_add(1, Ordering::Relaxed);
@@ -683,7 +683,7 @@ mod cache_tests {
 
         let fetch_count_clone = Arc::clone(&fetch_count);
         let result: TestData =
-            cached_or_fetch(cache.as_ref(), &key, Duration::from_secs(60), || {
+            cached_or_fetch(cache.as_ref(), &key, Duration::from_mins(1), || {
                 let fetch_count = Arc::clone(&fetch_count_clone);
                 async move {
                     fetch_count.fetch_add(1, Ordering::Relaxed);
@@ -710,7 +710,7 @@ mod cache_tests {
         let fetch_count_clone = Arc::clone(&fetch_count);
 
         let result: TestData =
-            cached_or_fetch(cache.as_ref(), &key, Duration::from_secs(60), || {
+            cached_or_fetch(cache.as_ref(), &key, Duration::from_mins(1), || {
                 let fetch_count = Arc::clone(&fetch_count_clone);
                 async move {
                     fetch_count.fetch_add(1, Ordering::Relaxed);
@@ -739,7 +739,7 @@ mod cache_tests {
         let fetch_count_clone = Arc::clone(&fetch_count);
 
         let result: TestData =
-            cached_or_fetch(cache.as_ref(), &key, Duration::from_secs(60), || {
+            cached_or_fetch(cache.as_ref(), &key, Duration::from_mins(1), || {
                 let fetch_count = Arc::clone(&fetch_count_clone);
                 async move {
                     fetch_count.fetch_add(1, Ordering::Relaxed);
@@ -764,7 +764,7 @@ mod cache_tests {
         let result: TestData = cached_or_fetch(
             cache.as_ref(),
             &key,
-            Duration::from_secs(60),
+            Duration::from_mins(1),
             || async move {
                 Ok(TestData {
                     value: "from_fetch".to_string(),

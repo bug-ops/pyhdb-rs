@@ -232,6 +232,8 @@ impl ParsedConnectionUrl {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     #[test]
@@ -248,7 +250,7 @@ mod tests {
     #[test]
     fn test_parse_tls_url() {
         let parsed = ParsedConnectionUrl::parse("hdbsqls://user:pass@host:30015").unwrap();
-        assert!(matches!(parsed.tls, Some(TlsMode::Verify(_))));
+        assert_matches!(parsed.tls, Some(TlsMode::Verify(_)));
     }
 
     #[test]
@@ -319,7 +321,7 @@ mod tests {
              &no_compression",
         )
         .unwrap();
-        assert!(matches!(parsed.tls, Some(TlsMode::Verify(sources)) if sources.len() == 3));
+        assert_matches!(parsed.tls, Some(TlsMode::Verify(sources)) if sources.len() == 3);
         assert_eq!(parsed.database.as_deref(), Some("T1"));
         assert_eq!(parsed.network_group.as_deref(), Some("g"));
         assert_eq!(
@@ -333,7 +335,7 @@ mod tests {
     fn parses_insecure_option() {
         let url = "hdbsqls://u:p@h?insecure_omit_server_certificate_check";
         let parsed = ParsedConnectionUrl::parse(url).unwrap();
-        assert!(matches!(parsed.tls, Some(TlsMode::Insecure)));
+        assert_matches!(parsed.tls, Some(TlsMode::Insecure));
     }
 
     #[test]

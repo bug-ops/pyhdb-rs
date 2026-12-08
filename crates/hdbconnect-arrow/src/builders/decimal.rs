@@ -2,9 +2,12 @@
 //!
 //! HANA `DECIMAL(p,s)` columns become Arrow `Decimal128(p,s)`. Floating-point
 //! DECIMAL and SMALLDECIMAL columns, which declare no scale, become
-//! `Decimal256(76,38)`. A value that the column type cannot hold exactly is an
-//! error, never a rounded or truncated number.
+//! `Decimal256(76,38)`, or `Decimal128(38,s)` on request. A value that the column
+//! type cannot hold exactly is an error, never a rounded or truncated number,
+//! unless the caller opted into [`DecimalRounding::HalfEven`].
 
+use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::sync::Arc;
 
 use arrow_array::ArrayRef;
@@ -17,7 +20,8 @@ use num_traits::{ToPrimitive, Zero};
 use crate::Result;
 use crate::traits::builder::HanaCompatibleBuilder;
 use crate::traits::sealed::private::Sealed;
-use crate::types::hana::{DecimalPrecision, DecimalScale};
+use crate::types::conversion::value_kind;
+use crate::types::hana::{DecimalPrecision, DecimalRounding, DecimalScale};
 
 /// Precision of the Arrow type used for floating-point decimals.
 pub(crate) const FLOATING_DECIMAL_PRECISION: u8 = 76;
@@ -178,21 +182,73 @@ fn rescale_to_i256(mantissa: &BigInt, scale_diff: i64) -> std::result::Result<i2
     }
 }
 
+/// `mantissa / power` rounded half to even, for a positive power of ten.
+const fn divide_half_even(mantissa: i128, power: i128) -> i128 {
+    let quotient = mantissa / power;
+    // The remainder is below 10^38, so twice its magnitude fits u128.
+    let twice = (mantissa % power).unsigned_abs() * 2;
+    let half = power.unsigned_abs();
+    if twice > half || (twice == half && quotient % 2 != 0) {
+        quotient + mantissa.signum()
+    } else {
+        quotient
+    }
+}
+
+/// `mantissa / 10^dropped` rounded half to even.
+fn round_half_even(mantissa: &BigInt, dropped: u64) -> BigInt {
+    let power = usize::try_from(dropped)
+        .ok()
+        .and_then(|exp| POWERS_OF_10_I128.get(exp));
+    if let (Some(small), Some(&power)) = (mantissa.to_i128(), power) {
+        return BigInt::from(divide_half_even(small, power));
+    }
+    // Past the bit length 10^dropped exceeds twice the mantissa, so it is never built.
+    let Some(exp) = u32::try_from(dropped)
+        .ok()
+        .filter(|&exp| u64::from(exp) <= mantissa.bits())
+    else {
+        return BigInt::ZERO;
+    };
+    let divisor = BigInt::from(10_u8).pow(exp);
+    let quotient = mantissa / &divisor;
+    let twice = (mantissa % &divisor).magnitude() * 2_u8;
+    let away = match twice.cmp(divisor.magnitude()) {
+        Ordering::Greater => true,
+        Ordering::Equal => quotient.bit(0),
+        Ordering::Less => false,
+    };
+    match (away, mantissa.sign()) {
+        (false, _) => quotient,
+        (true, Sign::Minus) => quotient - 1_u8,
+        (true, _) => quotient + 1_u8,
+    }
+}
+
 /// Unscaled mantissa and the power of ten that brings it to `target_scale`.
+///
+/// Under [`DecimalRounding::HalfEven`] the power is never negative: excess
+/// digits are already rounded off the mantissa.
 fn decimal_parts<'a>(
     value: &'a hdbconnect_async::HdbValue,
     target_scale: i8,
-) -> Result<(std::borrow::Cow<'a, BigInt>, i64)> {
-    match value {
-        hdbconnect_async::HdbValue::DECIMAL(decimal) => {
-            let (mantissa, exponent) = decimal.as_bigint_and_scale();
-            Ok((mantissa, i64::from(target_scale).saturating_sub(exponent)))
-        }
-        other => Err(crate::ArrowConversionError::value_conversion(
+    rounding: DecimalRounding,
+) -> Result<(Cow<'a, BigInt>, i64)> {
+    let hdbconnect_async::HdbValue::DECIMAL(decimal) = value else {
+        return Err(crate::ArrowConversionError::value_conversion(
             "decimal",
-            format!("expected DECIMAL, got {:?}", std::mem::discriminant(other)),
-        )),
-    }
+            format!("expected DECIMAL, got {}", value_kind(value)),
+        ));
+    };
+    let (mantissa, exponent) = decimal.as_bigint_and_scale();
+    let scale_diff = i64::from(target_scale).saturating_sub(exponent);
+    Ok(match rounding {
+        DecimalRounding::HalfEven if scale_diff < 0 => (
+            Cow::Owned(round_half_even(&mantissa, scale_diff.unsigned_abs())),
+            0,
+        ),
+        DecimalRounding::Exact | DecimalRounding::HalfEven => (mantissa, scale_diff),
+    })
 }
 
 /// Validated decimal configuration.
@@ -239,6 +295,7 @@ impl DecimalConfig {
 pub struct Decimal128BuilderWrapper {
     builder: Decimal128Builder,
     config: DecimalConfig,
+    rounding: DecimalRounding,
     len: usize,
 }
 
@@ -268,19 +325,27 @@ impl Decimal128BuilderWrapper {
         Self {
             builder,
             config,
+            rounding: DecimalRounding::Exact,
             len: 0,
         }
+    }
+
+    /// Choose what happens to values finer than the column scale.
+    #[must_use]
+    pub const fn with_rounding(mut self, rounding: DecimalRounding) -> Self {
+        self.rounding = rounding;
+        self
     }
 
     /// Convert a HANA decimal to the column's unscaled i128.
     ///
     /// # Errors
     ///
-    /// Returns an error if the value is not exactly representable with the
-    /// column's precision and scale.
+    /// Returns an error if the value overflows the column's precision, or is
+    /// finer than its scale and rounding is exact.
     fn convert_decimal(&self, value: &hdbconnect_async::HdbValue) -> Result<i128> {
         let (precision, scale) = (self.config.precision(), self.config.scale());
-        let (mantissa, scale_diff) = decimal_parts(value, scale)?;
+        let (mantissa, scale_diff) = decimal_parts(value, scale, self.rounding)?;
         let limit = POWERS_OF_10_I128[usize::from(precision)].unsigned_abs();
 
         rescale_to_i128(&mantissa, scale_diff)
@@ -325,10 +390,12 @@ impl HanaCompatibleBuilder for Decimal128BuilderWrapper {
 /// Builder for floating-point decimals as Arrow `Decimal256(76,38)`.
 ///
 /// The type holds every value with up to 38 integer and 38 fractional digits
-/// exactly; anything beyond is an error.
+/// exactly; anything beyond is an error, except that finer fractions are rounded
+/// under [`DecimalRounding::HalfEven`].
 #[derive(Debug)]
 pub struct Decimal256BuilderWrapper {
     builder: Decimal256Builder,
+    rounding: DecimalRounding,
     len: usize,
 }
 
@@ -340,12 +407,20 @@ impl Decimal256BuilderWrapper {
             builder: Decimal256Builder::with_capacity(capacity).with_data_type(
                 DataType::Decimal256(FLOATING_DECIMAL_PRECISION, FLOATING_DECIMAL_SCALE),
             ),
+            rounding: DecimalRounding::Exact,
             len: 0,
         }
     }
 
-    fn convert_decimal(value: &hdbconnect_async::HdbValue) -> Result<i256> {
-        let (mantissa, scale_diff) = decimal_parts(value, FLOATING_DECIMAL_SCALE)?;
+    /// Choose what happens to values with more than 38 fractional digits.
+    #[must_use]
+    pub const fn with_rounding(mut self, rounding: DecimalRounding) -> Self {
+        self.rounding = rounding;
+        self
+    }
+
+    fn convert_decimal(&self, value: &hdbconnect_async::HdbValue) -> Result<i256> {
+        let (mantissa, scale_diff) = decimal_parts(value, FLOATING_DECIMAL_SCALE, self.rounding)?;
 
         rescale_to_i256(&mantissa, scale_diff)
             .and_then(|v| {
@@ -362,7 +437,7 @@ impl Sealed for Decimal256BuilderWrapper {}
 
 impl HanaCompatibleBuilder for Decimal256BuilderWrapper {
     fn append_hana_value(&mut self, value: &hdbconnect_async::HdbValue) -> Result<()> {
-        let converted = Self::convert_decimal(value)?;
+        let converted = self.convert_decimal(value)?;
         self.builder.append_value(converted);
         self.len += 1;
         Ok(())
@@ -1100,5 +1175,31 @@ mod tests {
             // This exceeds i128::MAX, so should error
             assert!(result.is_err());
         }
+    }
+
+    #[test]
+    fn test_round_half_even_matches_on_both_arithmetic_paths() {
+        for (mantissa, dropped, expected) in [
+            (125, 1, 12),
+            (135, 1, 14),
+            (-125, 1, -12),
+            (-135, 1, -14),
+            (1251, 2, 13),
+            (5, 1, 0),
+            (-6, 1, -1),
+            (6, 2, 0),
+        ] {
+            let small = BigInt::from(mantissa);
+            assert_eq!(round_half_even(&small, dropped), BigInt::from(expected));
+            // Scaled past i128, the same ratio goes through BigInt.
+            let wide = &small * BigInt::from(10_u8).pow(40);
+            assert_eq!(round_half_even(&wide, dropped + 40), BigInt::from(expected));
+        }
+    }
+
+    #[test]
+    fn test_round_half_even_far_below_the_scale_is_zero() {
+        assert_eq!(round_half_even(&BigInt::from(-9), 6111), BigInt::ZERO);
+        assert_eq!(round_half_even(&BigInt::from(9), u64::MAX), BigInt::ZERO);
     }
 }

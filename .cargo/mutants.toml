@@ -1,0 +1,10 @@
+exclude_re = [
+    # Needs a driver ParameterDescriptor; caught by test_boolean_procedure_parameter_is_bound_as_boolean (tests/e2e).
+    "replace == with != in bind",
+    # Needs a database; caught by test_procedures_resolve_through_case_and_synonyms (tests/e2e).
+    "replace == with != in Catalog<'_>::existing_schema",
+    # Needs a database; caught by test_procedure_pattern_without_schema_searches_the_current_schema (tests/e2e).
+    "replace && with \\|\\| in Catalog<'_>::procedures",
+    # Needs a database; caught by test_procedure_pattern_and_schema_fold_to_upper_case (tests/e2e).
+    "replace != with == in Catalog<'_>::procedures",
+]

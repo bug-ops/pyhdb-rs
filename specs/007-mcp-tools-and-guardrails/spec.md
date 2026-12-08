@@ -18,7 +18,7 @@ related:
 > [!info] Metadata
 > **Baseline**: version 0.5.0, commit bc9eea8
 > **Nature**: requirements state intended behavior. Implementation status is not asserted except where section 7 lists a gap.
-> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA. The backlog sweep delta (`changes/archive/2026-12-07-p0-p3-backlog-sweep.md`) is applied with the same level of evidence.
+> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA. The backlog sweep delta (`changes/archive/2026-12-07-p0-p3-backlog-sweep.md`) is applied with the same level of evidence, as is the second sweep (`changes/archive/2026-12-08-p1-p4-backlog-sweep.md`).
 
 ## 1. Overview
 
@@ -90,7 +90,7 @@ THE SYSTEM SHALL apply the schema access policy to all data and metadata access 
 
 ### FR-007
 
-THE SYSTEM SHALL treat operator limits (rows, timeout, result sets) as upper bounds, fetch no more than needed to apply them, and mark truncated results.
+THE SYSTEM SHALL treat operator limits (rows, timeout, result sets) as upper bounds, fetch no more than needed to apply them, and mark truncated results. The rows requested per round trip are bounded by the row limit. `list_schemas` without a schema filter reads at most limit plus one rows; with a whitelist or blacklist it reads all schemas before filtering. Its result is cached when caching is enabled.
 
 **Priority**: must
 
@@ -108,7 +108,7 @@ WHEN a result value is returned THE SYSTEM SHALL encode it as JSON that preserve
 
 ### FR-010
 
-WHEN a procedure is called THE SYSTEM SHALL bind parameters by declared name, require a value (possibly null) for every INOUT parameter, resolve procedure synonyms, return result sets and OUT values, and end with the connection in its original transaction state on success, failure and cancellation.
+WHEN a procedure is called THE SYSTEM SHALL bind parameters by declared name, require a value (possibly null) for every INOUT parameter, resolve procedure synonyms, return result sets and OUT values, and end with the connection in its original transaction state on success, failure and cancellation. Without `explicit_transaction`, a timeout reply for a `CALL` that was already sent states that it may have been committed (a failure before sending carries no such note), and the shutting-down reply states that a call already started has an unknown outcome. The tool description says so.
 
 **Priority**: must
 
@@ -170,10 +170,8 @@ WHEN a request is cancelled or times out during a database exchange THE SYSTEM S
 
 | Gap | Requirement | Evidence | Reference |
 |-----|-------------|----------|-----------|
-| `call_procedure` without `explicit_transaction` may commit a call reported as failed | FR-010 | code reading | #346 |
-| The row limit does not bound rows fetched per network round trip | FR-007 | code reading | #350 |
+| Other errors after a `CALL` was sent, and failed commits, do not state that the outcome is unknown | FR-010 | code reading | #366 |
 | Named-argument `CALL` unconfirmed against a real server | FR-010 | stand-in only | #355 |
-| Schema listing is not cached | [[003-mcp-view-and-schema-discovery/spec\|003]] FR-008 | code reading | #356 |
 
 ## 8. Success Criteria
 

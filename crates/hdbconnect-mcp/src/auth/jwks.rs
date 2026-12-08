@@ -413,7 +413,7 @@ mod tests {
     fn test_jwks_cache_needs_refresh_initially() {
         let cache = JwksCache::new(
             Url::parse("https://example.com/.well-known/jwks.json").unwrap(),
-            Duration::from_secs(3600),
+            Duration::from_hours(1),
         );
         assert!(cache.needs_refresh());
     }

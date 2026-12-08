@@ -1,6 +1,11 @@
-//! Validated HANA `DECIMAL` parameters.
+//! Validated HANA `DECIMAL` parameters and `DECIMAL` conversion options.
 //!
 //! [`DecimalPrecision`] and [`DecimalScale`] can only hold values HANA accepts.
+//! [`FloatingDecimalType`] and [`DecimalRounding`] select how `DECIMAL` values become Arrow.
+
+use arrow_schema::DataType;
+
+use crate::builders::decimal::{FLOATING_DECIMAL_PRECISION, FLOATING_DECIMAL_SCALE};
 
 /// Validated precision for DECIMAL types.
 ///
@@ -107,6 +112,71 @@ impl DecimalScale {
     pub const fn value(self) -> i8 {
         self.0
     }
+}
+
+/// Arrow type of floating `DECIMAL` and `SMALLDECIMAL` columns, which declare no scale.
+///
+/// The default keeps every value HANA can hold up to scale 38. `Decimal128` is for
+/// consumers without 256-bit decimals (Polars), which pick the scale they need.
+///
+/// # Examples
+///
+/// ```
+/// use arrow_schema::DataType;
+/// use hdbconnect_arrow::FloatingDecimalType;
+///
+/// assert_eq!(
+///     FloatingDecimalType::default().data_type(),
+///     DataType::Decimal256(76, 38)
+/// );
+/// assert_eq!(
+///     FloatingDecimalType::decimal128(4)?.data_type(),
+///     DataType::Decimal128(38, 4)
+/// );
+/// # Ok::<(), hdbconnect_arrow::ArrowConversionError>(())
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum FloatingDecimalType {
+    /// `Decimal256(76,38)`.
+    #[default]
+    Decimal256,
+    /// `Decimal128(38,s)` with the given scale.
+    Decimal128(DecimalScale),
+}
+
+impl FloatingDecimalType {
+    /// `Decimal128(38, scale)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the scale is negative or exceeds 38.
+    pub fn decimal128(scale: i8) -> crate::Result<Self> {
+        let precision = DecimalPrecision::new(DecimalPrecision::MAX)?;
+        DecimalScale::new(scale, precision).map(Self::Decimal128)
+    }
+
+    /// The Arrow type of a floating `DECIMAL` column.
+    #[must_use]
+    pub const fn data_type(self) -> DataType {
+        match self {
+            Self::Decimal256 => {
+                DataType::Decimal256(FLOATING_DECIMAL_PRECISION, FLOATING_DECIMAL_SCALE)
+            }
+            Self::Decimal128(scale) => DataType::Decimal128(DecimalPrecision::MAX, scale.value()),
+        }
+    }
+}
+
+/// What to do with a `DECIMAL` value that has more fraction digits than its column scale.
+///
+/// A value that overflows the column precision is an error in both modes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum DecimalRounding {
+    /// Fail the conversion: no value is ever changed.
+    #[default]
+    Exact,
+    /// Round half to even at the column scale.
+    HalfEven,
 }
 
 #[cfg(test)]

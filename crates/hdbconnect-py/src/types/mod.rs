@@ -1,5 +1,6 @@
 //! Types module for Python-HANA type conversion.
 
+pub(crate) mod arrow_params;
 pub mod cache;
 pub mod conversion;
 pub(crate) mod params;

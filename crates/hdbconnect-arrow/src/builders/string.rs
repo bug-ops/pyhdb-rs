@@ -17,6 +17,7 @@ use arrow_array::builder::{
 use crate::Result;
 use crate::traits::builder::HanaCompatibleBuilder;
 use crate::traits::sealed::private::Sealed;
+use crate::types::conversion::value_kind;
 
 /// Fail when a LOB of `len` bytes exceeds the configured limit.
 pub(crate) fn check_lob_size(len: u64, max_lob_bytes: Option<usize>) -> Result<()> {
@@ -46,10 +47,7 @@ fn unsupported_value(
     let message = if is_lob_locator(value) {
         "LOB content is not loaded, use HanaBatchProcessor::process_row_async".to_string()
     } else {
-        format!(
-            "cannot convert {:?} to {target}",
-            std::mem::discriminant(value)
-        )
+        format!("cannot convert {} to {target}", value_kind(value))
     };
     crate::ArrowConversionError::value_conversion(column, message)
 }
@@ -252,10 +250,7 @@ impl HanaCompatibleBuilder for BinaryBuilderWrapper {
                 self.builder.append_value(bytes);
             }
             other => {
-                return Err(crate::ArrowConversionError::value_conversion(
-                    "binary",
-                    format!("cannot convert {other:?} to binary"),
-                ));
+                return Err(unsupported_value("binary", other, "Binary"));
             }
         }
         self.len += 1;
@@ -407,7 +402,7 @@ impl HanaCompatibleBuilder for FixedSizeBinaryBuilderWrapper {
             other => {
                 return Err(crate::ArrowConversionError::value_conversion(
                     "fixed_size_binary",
-                    format!("cannot convert {other:?} to fixed-size binary"),
+                    format!("cannot convert {} to fixed-size binary", value_kind(other)),
                 ));
             }
         }

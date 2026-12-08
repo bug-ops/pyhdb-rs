@@ -17,7 +17,7 @@ related:
 > [!info] Metadata
 > **Baseline**: version 0.5.0, commit bc9eea8
 > **Evidence**: current behavior below comes from code reading unless an issue states otherwise; no live HANA was available.
-> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA. The backlog sweep delta (`changes/archive/2026-12-07-p0-p3-backlog-sweep.md`) is applied with the same level of evidence.
+> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA. The backlog sweep delta (`changes/archive/2026-12-07-p0-p3-backlog-sweep.md`) is applied with the same level of evidence, as is the second sweep (`changes/archive/2026-12-08-p1-p4-backlog-sweep.md`).
 
 ## 1. Overview
 
@@ -31,7 +31,7 @@ Every supported HANA column converts to a documented Arrow type with values pres
 
 ### Out of Scope
 
-Arrow to HANA ingestion (#273), vector types ([[002-hana-vector-types-support/spec|002]]), transport and connection handling.
+Arrow to HANA ingestion ([[005-python-dbapi/spec|005]] FR-016), vector types ([[002-hana-vector-types-support/spec|002]]), transport and connection handling.
 
 ## 2. User Stories
 
@@ -63,7 +63,7 @@ WHEN rows are appended THE SYSTEM SHALL emit a batch each time the batch size is
 
 ### FR-003
 
-IF a value cannot be represented in its target type (overflow, range, unexpected variant) THEN THE SYSTEM SHALL return a typed `ArrowConversionError` and SHALL NOT wrap, truncate or format it as debug text.
+IF a value cannot be represented in its target type (overflow, range, unexpected variant) THEN THE SYSTEM SHALL return a typed `ArrowConversionError` and SHALL NOT wrap, truncate or format it as debug text, unless the caller opted into `DecimalRounding::HalfEven`, which rounds half to even at the column scale. Conversion errors name the kind of value and the failing part, never the value.
 
 **Priority**: must
 
@@ -109,7 +109,7 @@ Conversion is testable offline through `RowLike` and `MockRow` (feature `test-ut
 | SMALLINT / INT / BIGINT | Int16 / Int32 / Int64 |
 | REAL / DOUBLE | Float32 / Float64 |
 | DECIMAL(p, s) | Decimal128(p, s), p capped at 38 |
-| DECIMAL without scale (floating decimal, SMALLDECIMAL) | Decimal256(76, 38) |
+| DECIMAL without scale (floating decimal, SMALLDECIMAL) | Decimal256(76, 38), or Decimal128(38, s) when `BatchConfig::floating_decimal` selects it |
 | BOOLEAN | Boolean |
 | CHAR, NCHAR, VARCHAR, NVARCHAR, SHORTTEXT, ALPHANUM, STRING, NSTRING | Utf8 |
 | BINARY, VARBINARY, BSTRING, GEOMETRY, POINT | Binary |
@@ -120,7 +120,7 @@ Conversion is testable offline through `RowLike` and `MockRow` (feature `test-ut
 | SECONDDATE, LONGDATE | Timestamp(Nanosecond, no zone) |
 | FIXED8 / FIXED12 / FIXED16 (wire formats of DECIMAL) | Decimal128(p, s) |
 
-`BatchConfig`: `batch_size` (default 65536, presets 1024 and 131072), string and binary capacity hints, `coerce_types`, `max_lob_bytes`.
+`BatchConfig`: `batch_size` (default 65536, presets 1024 and 131072), string and binary capacity hints, `max_lob_bytes`, `floating_decimal` (default `Decimal256`), `decimal_rounding` (default `Exact`). The schema mapping functions take the floating decimal type as an argument; a processor follows the schema it is given. `DecimalRounding` applies to every decimal column.
 
 ## 6. Edge Cases and Error Handling
 
@@ -129,18 +129,16 @@ Conversion is testable offline through `RowLike` and `MockRow` (feature `test-ut
 | Empty result | Schema with no batches |
 | NULL in any type | Arrow null |
 | Dates outside the nanosecond timestamp range (about 1677 to 2262), such as `9999-12-31` | Conversion error; the time unit stays nanoseconds |
-| DECIMAL without a fixed scale | Exact in Decimal256(76, 38); a value not representable there is an error. Polars 2.0 cannot read Decimal256: cast to `DECIMAL(p, s)` in SQL |
-| Value with more fraction digits than the column scale | Error, not truncation |
+| DECIMAL without a fixed scale | Exact in Decimal256(76, 38) by default; a value not representable there is an error. Polars 2.0 cannot read Decimal256: select Decimal128(38, s) or cast to `DECIMAL(p, s)` in SQL |
+| Value with more fraction digits than the column scale | Error, not truncation; with `DecimalRounding::HalfEven` rounded half to even. Overflow after rounding is an error |
 | Unsupported Arrow type in a caller schema, or invalid decimal precision and scale | Constructor returns an error |
 
 ## 7. Current Gaps
 
 | Gap | Requirement | Evidence | Reference |
 |-----|-------------|----------|-----------|
-| Small floating decimals with a full mantissa fail to convert | FR-003 (error, not loss) | code reading | #347 |
-| `BatchConfig::coerce_types` is never read | maintainability | code reading | #348 |
-| `TypeCategory` reports NSTRING, BSTRING and BINTEXT as unknown | maintainability | code reading | #349 |
-| No benchmark covers floating decimal conversion | NFR-PERF-001 | observed | #351 |
+| `FromHanaValue for String` returns debug text for non-string values | FR-003 | code reading | #368 |
+| `BatchConfig::floating_decimal` is not read by `hdbconnect-arrow` itself | maintainability | code reading | #370 |
 
 ## 8. Success Criteria
 
@@ -159,10 +157,11 @@ Conversion is testable offline through `RowLike` and `MockRow` (feature `test-ut
 
 ### Never
 - Substitute a default value for an unconvertible one
+- Round a value unless the caller opted into rounding
 
 ## 10. Open Questions
 
-- [NEEDS CLARIFICATION: intended meaning of `coerce_types`]
+None.
 
 ## 11. See Also
 

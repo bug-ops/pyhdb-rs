@@ -18,7 +18,7 @@ related:
 
 - [x] T001: list_schemas
 - [x] T002: views in listing and describe
-- [ ] T003: cache, descriptions, docs
+- [x] T003: cache, descriptions, docs
 
 ### T001: list_schemas
 
@@ -42,7 +42,7 @@ related:
 
 **Spec reference**: FR-008, FR-009, NFR-MNT-001
 **Acceptance criteria**:
-- [ ] Metadata cached per filter (done for relations and columns; the schema list is not cached)
+- [x] Metadata cached per filter
 - [x] Tool descriptions and CHANGELOG updated
 **Dependencies**: T002
 **Complexity**: low

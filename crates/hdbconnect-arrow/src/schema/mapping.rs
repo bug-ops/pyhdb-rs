@@ -6,6 +6,9 @@ use std::sync::Arc;
 
 use arrow_schema::{Field, Schema, SchemaRef};
 
+use crate::types::arrow::FieldMetadataExt;
+use crate::types::hana::FloatingDecimalType;
+
 /// Schema mapper for converting HANA metadata to Arrow schema.
 ///
 /// Provides utilities for building Arrow schemas from HANA `ResultSet` metadata.
@@ -15,7 +18,7 @@ use arrow_schema::{Field, Schema, SchemaRef};
 /// ```rust,ignore
 /// use hdbconnect_arrow::schema::SchemaMapper;
 ///
-/// let schema = SchemaMapper::from_result_set(&result_set);
+/// let schema = SchemaMapper::from_result_set(&result_set, FloatingDecimalType::default());
 /// let fields = schema.fields();
 /// ```
 #[derive(Debug, Clone, Default)]
@@ -33,16 +36,14 @@ impl SchemaMapper {
     /// # Arguments
     ///
     /// * `result_set` - The HANA `ResultSet` to extract metadata from
+    /// * `floating` - Arrow type of floating-point DECIMAL columns
     #[must_use]
-    pub fn from_result_set(result_set: &hdbconnect_async::ResultSet) -> Schema {
+    pub fn from_result_set(
+        result_set: &hdbconnect_async::ResultSet,
+        floating: FloatingDecimalType,
+    ) -> Schema {
         // ResultSetMetadata derefs to Vec<FieldMetadata>
-        let metadata = result_set.metadata();
-        let fields: Vec<Field> = metadata
-            .iter()
-            .map(super::super::types::arrow::FieldMetadataExt::to_arrow_field)
-            .collect();
-
-        Schema::new(fields)
+        Self::from_field_metadata(&result_set.metadata(), floating)
     }
 
     /// Build an Arrow schema from a slice of HANA `FieldMetadata`.
@@ -50,11 +51,15 @@ impl SchemaMapper {
     /// # Arguments
     ///
     /// * `metadata` - Slice of HANA field metadata
+    /// * `floating` - Arrow type of floating-point DECIMAL columns
     #[must_use]
-    pub fn from_field_metadata(metadata: &[hdbconnect_async::FieldMetadata]) -> Schema {
+    pub fn from_field_metadata(
+        metadata: &[hdbconnect_async::FieldMetadata],
+        floating: FloatingDecimalType,
+    ) -> Schema {
         let fields: Vec<Field> = metadata
             .iter()
-            .map(super::super::types::arrow::FieldMetadataExt::to_arrow_field)
+            .map(|field| field.to_arrow_field(floating))
             .collect();
 
         Schema::new(fields)
@@ -64,8 +69,11 @@ impl SchemaMapper {
     ///
     /// Returns an `Arc<Schema>` for efficient sharing.
     #[must_use]
-    pub fn schema_ref_from_result_set(result_set: &hdbconnect_async::ResultSet) -> SchemaRef {
-        Arc::new(Self::from_result_set(result_set))
+    pub fn schema_ref_from_result_set(
+        result_set: &hdbconnect_async::ResultSet,
+        floating: FloatingDecimalType,
+    ) -> SchemaRef {
+        Arc::new(Self::from_result_set(result_set, floating))
     }
 
     /// Build an Arrow `SchemaRef` from HANA field metadata.
@@ -74,20 +82,27 @@ impl SchemaMapper {
     #[must_use]
     pub fn schema_ref_from_field_metadata(
         metadata: &[hdbconnect_async::FieldMetadata],
+        floating: FloatingDecimalType,
     ) -> SchemaRef {
-        Arc::new(Self::from_field_metadata(metadata))
+        Arc::new(Self::from_field_metadata(metadata, floating))
     }
 }
 
 /// Extension trait for building Arrow Schema from HANA metadata.
 pub trait SchemaFromHana {
     /// Build an Arrow schema from HANA field metadata.
-    fn from_hana_metadata(metadata: &[hdbconnect_async::FieldMetadata]) -> Schema;
+    fn from_hana_metadata(
+        metadata: &[hdbconnect_async::FieldMetadata],
+        floating: FloatingDecimalType,
+    ) -> Schema;
 }
 
 impl SchemaFromHana for Schema {
-    fn from_hana_metadata(metadata: &[hdbconnect_async::FieldMetadata]) -> Schema {
-        SchemaMapper::from_field_metadata(metadata)
+    fn from_hana_metadata(
+        metadata: &[hdbconnect_async::FieldMetadata],
+        floating: FloatingDecimalType,
+    ) -> Schema {
+        SchemaMapper::from_field_metadata(metadata, floating)
     }
 }
 
@@ -152,7 +167,14 @@ mod tests {
 
         use crate::types::arrow::hana_field_to_arrow;
 
-        let field = hana_field_to_arrow("id", TypeId::INT, false, None, None);
+        let field = hana_field_to_arrow(
+            "id",
+            TypeId::INT,
+            false,
+            None,
+            None,
+            FloatingDecimalType::default(),
+        );
         assert_eq!(field.name(), "id");
         assert!(!field.is_nullable());
         assert_eq!(field.data_type(), &DataType::Int32);
@@ -165,7 +187,14 @@ mod tests {
 
         use crate::types::arrow::hana_field_to_arrow;
 
-        let field = hana_field_to_arrow("value", TypeId::INT, true, None, None);
+        let field = hana_field_to_arrow(
+            "value",
+            TypeId::INT,
+            true,
+            None,
+            None,
+            FloatingDecimalType::default(),
+        );
         assert!(field.is_nullable());
         assert_eq!(field.data_type(), &DataType::Int32);
     }
@@ -177,7 +206,14 @@ mod tests {
 
         use crate::types::arrow::hana_field_to_arrow;
 
-        let field = hana_field_to_arrow("amount", TypeId::DECIMAL, false, Some(18), Some(2));
+        let field = hana_field_to_arrow(
+            "amount",
+            TypeId::DECIMAL,
+            false,
+            Some(18),
+            Some(2),
+            FloatingDecimalType::default(),
+        );
         assert_eq!(field.data_type(), &DataType::Decimal128(18, 2));
     }
 
@@ -188,7 +224,14 @@ mod tests {
 
         use crate::types::arrow::hana_field_to_arrow;
 
-        let field = hana_field_to_arrow("name", TypeId::VARCHAR, true, None, None);
+        let field = hana_field_to_arrow(
+            "name",
+            TypeId::VARCHAR,
+            true,
+            None,
+            None,
+            FloatingDecimalType::default(),
+        );
         assert_eq!(field.data_type(), &DataType::Utf8);
     }
 
@@ -199,7 +242,14 @@ mod tests {
 
         use crate::types::arrow::hana_field_to_arrow;
 
-        let field = hana_field_to_arrow("content", TypeId::CLOB, true, None, None);
+        let field = hana_field_to_arrow(
+            "content",
+            TypeId::CLOB,
+            true,
+            None,
+            None,
+            FloatingDecimalType::default(),
+        );
         assert_eq!(field.data_type(), &DataType::LargeUtf8);
     }
 
@@ -210,7 +260,14 @@ mod tests {
 
         use crate::types::arrow::hana_field_to_arrow;
 
-        let field = hana_field_to_arrow("data", TypeId::BLOB, true, None, None);
+        let field = hana_field_to_arrow(
+            "data",
+            TypeId::BLOB,
+            true,
+            None,
+            None,
+            FloatingDecimalType::default(),
+        );
         assert_eq!(field.data_type(), &DataType::LargeBinary);
     }
 
@@ -221,7 +278,14 @@ mod tests {
 
         use crate::types::arrow::hana_field_to_arrow;
 
-        let field = hana_field_to_arrow("created", TypeId::DAYDATE, true, None, None);
+        let field = hana_field_to_arrow(
+            "created",
+            TypeId::DAYDATE,
+            true,
+            None,
+            None,
+            FloatingDecimalType::default(),
+        );
         assert_eq!(field.data_type(), &DataType::Date32);
     }
 
@@ -232,7 +296,14 @@ mod tests {
 
         use crate::types::arrow::hana_field_to_arrow;
 
-        let field = hana_field_to_arrow("updated", TypeId::LONGDATE, true, None, None);
+        let field = hana_field_to_arrow(
+            "updated",
+            TypeId::LONGDATE,
+            true,
+            None,
+            None,
+            FloatingDecimalType::default(),
+        );
         assert_eq!(
             field.data_type(),
             &DataType::Timestamp(TimeUnit::Nanosecond, None)
@@ -246,7 +317,14 @@ mod tests {
 
         use crate::types::arrow::hana_field_to_arrow;
 
-        let field = hana_field_to_arrow("active", TypeId::BOOLEAN, false, None, None);
+        let field = hana_field_to_arrow(
+            "active",
+            TypeId::BOOLEAN,
+            false,
+            None,
+            None,
+            FloatingDecimalType::default(),
+        );
         assert_eq!(field.data_type(), &DataType::Boolean);
     }
 
@@ -257,7 +335,14 @@ mod tests {
 
         use crate::types::arrow::hana_field_to_arrow;
 
-        let field = hana_field_to_arrow("tiny", TypeId::TINYINT, false, None, None);
+        let field = hana_field_to_arrow(
+            "tiny",
+            TypeId::TINYINT,
+            false,
+            None,
+            None,
+            FloatingDecimalType::default(),
+        );
         assert_eq!(field.data_type(), &DataType::UInt8);
     }
 
@@ -268,7 +353,14 @@ mod tests {
 
         use crate::types::arrow::hana_field_to_arrow;
 
-        let field = hana_field_to_arrow("small", TypeId::SMALLINT, false, None, None);
+        let field = hana_field_to_arrow(
+            "small",
+            TypeId::SMALLINT,
+            false,
+            None,
+            None,
+            FloatingDecimalType::default(),
+        );
         assert_eq!(field.data_type(), &DataType::Int16);
     }
 
@@ -279,7 +371,14 @@ mod tests {
 
         use crate::types::arrow::hana_field_to_arrow;
 
-        let field = hana_field_to_arrow("big", TypeId::BIGINT, false, None, None);
+        let field = hana_field_to_arrow(
+            "big",
+            TypeId::BIGINT,
+            false,
+            None,
+            None,
+            FloatingDecimalType::default(),
+        );
         assert_eq!(field.data_type(), &DataType::Int64);
     }
 
@@ -290,7 +389,14 @@ mod tests {
 
         use crate::types::arrow::hana_field_to_arrow;
 
-        let field = hana_field_to_arrow("real_val", TypeId::REAL, false, None, None);
+        let field = hana_field_to_arrow(
+            "real_val",
+            TypeId::REAL,
+            false,
+            None,
+            None,
+            FloatingDecimalType::default(),
+        );
         assert_eq!(field.data_type(), &DataType::Float32);
     }
 
@@ -301,7 +407,14 @@ mod tests {
 
         use crate::types::arrow::hana_field_to_arrow;
 
-        let field = hana_field_to_arrow("double_val", TypeId::DOUBLE, false, None, None);
+        let field = hana_field_to_arrow(
+            "double_val",
+            TypeId::DOUBLE,
+            false,
+            None,
+            None,
+            FloatingDecimalType::default(),
+        );
         assert_eq!(field.data_type(), &DataType::Float64);
     }
 
@@ -312,7 +425,14 @@ mod tests {
 
         use crate::types::arrow::hana_field_to_arrow;
 
-        let field = hana_field_to_arrow("bin", TypeId::BINARY, true, None, None);
+        let field = hana_field_to_arrow(
+            "bin",
+            TypeId::BINARY,
+            true,
+            None,
+            None,
+            FloatingDecimalType::default(),
+        );
         assert_eq!(field.data_type(), &DataType::Binary);
     }
 
@@ -323,7 +443,14 @@ mod tests {
 
         use crate::types::arrow::hana_field_to_arrow;
 
-        let field = hana_field_to_arrow("time", TypeId::SECONDTIME, true, None, None);
+        let field = hana_field_to_arrow(
+            "time",
+            TypeId::SECONDTIME,
+            true,
+            None,
+            None,
+            FloatingDecimalType::default(),
+        );
         assert_eq!(field.data_type(), &DataType::Time64(TimeUnit::Nanosecond));
     }
 
@@ -334,7 +461,14 @@ mod tests {
 
         use crate::types::arrow::hana_field_to_arrow;
 
-        let field = hana_field_to_arrow("geom", TypeId::GEOMETRY, true, None, None);
+        let field = hana_field_to_arrow(
+            "geom",
+            TypeId::GEOMETRY,
+            true,
+            None,
+            None,
+            FloatingDecimalType::default(),
+        );
         assert_eq!(field.data_type(), &DataType::Binary);
     }
 
@@ -345,7 +479,14 @@ mod tests {
 
         use crate::types::arrow::hana_field_to_arrow;
 
-        let field = hana_field_to_arrow("pt", TypeId::POINT, true, None, None);
+        let field = hana_field_to_arrow(
+            "pt",
+            TypeId::POINT,
+            true,
+            None,
+            None,
+            FloatingDecimalType::default(),
+        );
         assert_eq!(field.data_type(), &DataType::Binary);
     }
 
@@ -359,7 +500,14 @@ mod tests {
 
         use crate::types::arrow::hana_field_to_arrow;
 
-        let field = hana_field_to_arrow("", TypeId::INT, false, None, None);
+        let field = hana_field_to_arrow(
+            "",
+            TypeId::INT,
+            false,
+            None,
+            None,
+            FloatingDecimalType::default(),
+        );
         assert_eq!(field.name(), "");
     }
 
@@ -369,7 +517,14 @@ mod tests {
 
         use crate::types::arrow::hana_field_to_arrow;
 
-        let field = hana_field_to_arrow("col-name_123", TypeId::INT, false, None, None);
+        let field = hana_field_to_arrow(
+            "col-name_123",
+            TypeId::INT,
+            false,
+            None,
+            None,
+            FloatingDecimalType::default(),
+        );
         assert_eq!(field.name(), "col-name_123");
     }
 
@@ -379,7 +534,14 @@ mod tests {
 
         use crate::types::arrow::hana_field_to_arrow;
 
-        let field = hana_field_to_arrow("列名", TypeId::VARCHAR, true, None, None);
+        let field = hana_field_to_arrow(
+            "列名",
+            TypeId::VARCHAR,
+            true,
+            None,
+            None,
+            FloatingDecimalType::default(),
+        );
         assert_eq!(field.name(), "列名");
     }
 }

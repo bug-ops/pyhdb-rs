@@ -8,15 +8,19 @@ on:
 
 permissions:
   contents: read
-  id-token: write
 
 jobs:
   # CPU simulation benchmarks (instruction counting)
   simulation:
     name: Benchmarks (simulation)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # CodSpeed OIDC upload
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Rust toolchain
         uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3 # v1.3.0
@@ -40,8 +44,13 @@ jobs:
   memory:
     name: Benchmarks (memory)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # CodSpeed OIDC upload
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Rust toolchain
         uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3 # v1.3.0
@@ -65,8 +74,13 @@ jobs:
   walltime:
     name: Benchmarks (walltime)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # CodSpeed OIDC upload
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Rust toolchain
         uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3 # v1.3.0
@@ -90,8 +104,13 @@ jobs:
   python:
     name: Benchmarks (Python)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # CodSpeed OIDC upload
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0

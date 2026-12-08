@@ -200,11 +200,11 @@ impl CacheProvider for InMemoryCache {
     }
 
     async fn delete_by_prefix(&self, prefix: &str) -> CacheResult<u64> {
-        let mut store = self.store.write();
-        let before = store.len();
-        store.retain(|k, _| !k.starts_with(prefix));
-        let deleted = (before - store.len()) as u64;
-        drop(store);
+        let deleted = self
+            .store
+            .write()
+            .extract_if(|k, _| k.starts_with(prefix))
+            .count() as u64;
 
         if deleted > 0 {
             self.stats.write().deletes += deleted;
@@ -356,7 +356,7 @@ mod tests {
         let key = CacheKey::table_schema(Some("test"), "users");
 
         cache
-            .set(&key, b"test data", Some(Duration::from_secs(60)))
+            .set(&key, b"test data", Some(Duration::from_mins(1)))
             .await
             .unwrap();
 
@@ -407,7 +407,7 @@ mod tests {
         let key = CacheKey::table_schema(Some("test"), "users");
 
         cache
-            .set(&key, b"test data", Some(Duration::from_secs(60)))
+            .set(&key, b"test data", Some(Duration::from_mins(1)))
             .await
             .unwrap();
 
@@ -536,7 +536,7 @@ mod tests {
         let cache = InMemoryCache::new()
             .with_max_entries(100)
             .with_max_value_size(1024)
-            .with_default_ttl(Duration::from_secs(60));
+            .with_default_ttl(Duration::from_mins(1));
         let debug_str = format!("{cache:?}");
         assert!(debug_str.contains("InMemoryCache"));
         assert!(debug_str.contains("100"));

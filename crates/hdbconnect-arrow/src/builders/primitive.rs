@@ -18,6 +18,7 @@ use arrow_array::builder::{
 use crate::Result;
 use crate::traits::builder::HanaCompatibleBuilder;
 use crate::traits::sealed::private::Sealed;
+use crate::types::conversion::value_kind;
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Macro for Primitive Builder Implementation
@@ -70,7 +71,11 @@ macro_rules! impl_primitive_builder {
                         let converted: $rust_ty = (*v).try_into().map_err(|e| {
                             crate::ArrowConversionError::value_conversion(
                                 stringify!($name),
-                                format!("cannot convert {} to {}: {}", v, stringify!($rust_ty), e),
+                                format!(
+                                    "{} value does not fit {}: {e}",
+                                    stringify!($hana_variant),
+                                    stringify!($rust_ty)
+                                ),
                             )
                         })?;
                         self.builder.append_value(converted);
@@ -78,7 +83,11 @@ macro_rules! impl_primitive_builder {
                     other => {
                         return Err(crate::ArrowConversionError::value_conversion(
                             stringify!($name),
-                            format!("expected {}, got {:?}", stringify!($hana_variant), other),
+                            format!(
+                                "expected {}, got {}",
+                                stringify!($hana_variant),
+                                value_kind(other)
+                            ),
                         ));
                     }
                 }

@@ -28,7 +28,7 @@ use std::task::Poll;
 
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
-use hdbconnect_arrow::{BatchConfig, FieldMetadataExt, HanaBatchProcessor};
+use hdbconnect_arrow::{BatchConfig, HanaBatchProcessor, SchemaMapper};
 use hdbconnect_async::ResultSet;
 use pyo3::prelude::*;
 
@@ -65,12 +65,7 @@ struct BatchStream {
 
 impl BatchStream {
     fn new(result_set: &ResultSet, config: BatchConfig) -> Result<(Self, SchemaRef), PyHdbError> {
-        let fields: Vec<_> = result_set
-            .metadata()
-            .iter()
-            .map(FieldMetadataExt::to_arrow_field)
-            .collect();
-        let schema = Arc::new(arrow_schema::Schema::new(fields));
+        let schema = SchemaMapper::schema_ref_from_result_set(result_set, config.floating_decimal);
         let stream = Self {
             processor: HanaBatchProcessor::new(Arc::clone(&schema), config)?,
             done: false,
@@ -212,8 +207,8 @@ impl PyRecordBatchReader {
 /// result set, when the consumer is dropped, the connection is closed or a pooled
 /// connection is released. Reading after one of the latter two fails.
 ///
-/// `blocking_recv()` in `Iterator::next` is safe because the consumer runs on a Python
-/// thread, never on a tokio worker.
+/// `Iterator::next` calls `blocking_recv()`, which panics in an async context, so the
+/// consumer must not be in one: a Python thread or a `spawn_blocking` thread is fine.
 #[cfg(feature = "async")]
 struct AsyncStreamingReader {
     /// `None` marks a complete result; a channel closed without it was interrupted.

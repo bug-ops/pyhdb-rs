@@ -153,7 +153,7 @@ for batch in reader.to_pyarrow():
 
 </details>
 
-**Full documentation:** [Python package README](python/README.md) — TLS configuration, HA clusters, transaction control, error handling.
+**Full documentation:** [Python package README](python/README.md) — bulk writes from Arrow data, TLS configuration, HA clusters, transaction control, error handling.
 
 ## MCP Server for AI Agents
 

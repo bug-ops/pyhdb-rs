@@ -27,14 +27,19 @@ Statements are answered by the case-insensitive markers they contain:
 ``AFFECT_<n>``      DML reports ``n`` affected rows
 ``BINPARAM``        placeholders are described as VARBINARY instead of INTEGER
 ``TSPARAM``         placeholders are described as TIMESTAMP instead of INTEGER
+``MIXPARAM``        placeholders are described, in turn, as NVARCHAR, DOUBLE, DECIMAL,
+                    BOOLEAN, DAYDATE, LONGDATE, VARBINARY, NCLOB and BLOB
+``STALL_RESET``     every later ROLLBACK of this session is never answered
 ==================  ============================================================
 
 Statements naming ``SYS.`` views are answered from a small catalog, with their placeholders
 described as NVARCHAR. Procedure ``MOVE`` has IN parameters and the OUT parameter ``TOTAL``,
-which a named-argument ``CALL`` returns as the sum of the IN values.
+which a named-argument ``CALL`` returns as the sum of the IN values. Procedure ``FLAG``
+has one BOOLEAN IN parameter ``ENABLED``; procedure ``SLEEP_3000`` has none.
 
 A command holding two statements is rejected like on a real server. Every request is
-appended to the log as one JSON object per line.
+appended to the log as one JSON object per line, with its fetch size and client info if sent.
+Logged parameter strings above 1000 characters are replaced by their length.
 """
 
 from __future__ import annotations
@@ -112,6 +117,7 @@ class PartKind(IntEnum):
     CONNECT_OPTIONS = 42
     OUTPUT_PARAMETERS = 41
     FETCH_SIZE = 45
+    CLIENT_INFO = 57
     PARAMETER_METADATA = 47
     RESULTSET_METADATA = 48
 
@@ -133,7 +139,7 @@ class FunctionCode(IntEnum):
 
 
 Value = int | float | str | bytes | None
-Parameters = list[int | str | None]
+Parameters = list[int | float | str | None]
 
 
 @dataclass(frozen=True)
@@ -375,9 +381,17 @@ def _rows_part(
     return _part(PartKind.RESULTSET, body, len(rows), 0x11 if final else 0)
 
 
-def _decode_parameters(data: bytes) -> list[int | str | None]:
+def _read_decimal(data: bytes, offset: int) -> str:
+    bits = int.from_bytes(data[offset : offset + 16], "little")
+    mantissa = bits & ((1 << 113) - 1)
+    exponent = (bits >> 113 & 0x3FFF) - 6176
+    digits = tuple(map(int, str(mantissa)))
+    return format(decimal.Decimal((bits >> 127, digits, exponent)), "f")
+
+
+def _decode_parameters(data: bytes) -> Parameters:
     """Decode bound parameters; binary values as hex, timestamps in ISO 8601."""
-    values: list[int | str | None] = []
+    values: Parameters = []
     offset = 0
     while offset < len(data):
         type_code = data[offset]
@@ -393,6 +407,19 @@ def _decode_parameters(data: bytes) -> list[int | str | None]:
             since_year_one = datetime.timedelta(microseconds=ticks // 10)
             values.append((datetime.datetime.min + since_year_one).isoformat())
             offset += 8
+        elif type_code == TypeId.DECIMAL:
+            values.append(_read_decimal(data, offset))
+            offset += 16
+        elif type_code == TypeId.DOUBLE:
+            values.append(struct.unpack_from("<d", data, offset)[0])
+            offset += 8
+        elif type_code == TypeId.BOOLEAN:
+            values.append(data[offset] == 2)
+            offset += 1
+        elif type_code == TypeId.DAYDATE:
+            days = struct.unpack_from("<i", data, offset)[0] - 1
+            values.append(datetime.date.fromordinal(days + 1).isoformat())
+            offset += 4
         elif type_code in (12, TypeId.VARBINARY):
             raw, offset = _read_length_prefixed(data, offset)
             values.append(raw.hex())
@@ -461,7 +488,13 @@ def _like(pattern: str, value: str) -> bool:
     return re.fullmatch(regex, value) is not None
 
 
-PROCEDURES = {("SYSTEM", "MOVE"), ("SYSTEM", "FAILPROC"), ("APP", "P1")}
+PROCEDURES = {
+    ("SYSTEM", "MOVE"),
+    ("SYSTEM", "FAILPROC"),
+    ("SYSTEM", "FLAG"),
+    ("SYSTEM", "SLEEP_3000"),
+    ("APP", "P1"),
+}
 SYNONYMS = {("SYSTEM", "MY_MOVE"): ("SYSTEM", "MOVE"), ("PUBLIC", "PUB_MOVE"): ("SYSTEM", "MOVE")}
 
 
@@ -502,6 +535,8 @@ def _procedure_parameters(parameters: Parameters) -> tuple[list[Column], list[li
         Column("SCALE", TypeId.INT, 10),
         Column("HAS_DEFAULT_VALUE", TypeId.NVARCHAR, 5),
     ]
+    if parameters[1:2] == ["FLAG"]:
+        return columns, [["ENABLED", 1, "BOOLEAN", "IN", 1, 1, 0, "FALSE"]]
     if parameters[1:2] != ["MOVE"]:
         return columns, []
     declared = [
@@ -557,11 +592,26 @@ def _parameter_metadata(sql: str) -> bytes:
         type_id = TypeId.LONGDATE
     elif "SYS." in upper:
         type_id = TypeId.NVARCHAR
+    mixed = (
+        TypeId.NVARCHAR,
+        TypeId.DOUBLE,
+        TypeId.DECIMAL,
+        TypeId.BOOLEAN,
+        TypeId.DAYDATE,
+        TypeId.LONGDATE,
+        TypeId.VARBINARY,
+        TypeId.NCLOB,
+        TypeId.BLOB,
+    )
     named = re.findall(r'"([^"]+)"\s*=>\s*\?', sql)
     entries = names = b""
     for index in range(sql.count("?")):
         name = named[index].encode() if index < len(named) else None
         direction = 4 if name == b"TOTAL" else 1
+        if "MIXPARAM" in upper:
+            type_id = mixed[index % len(mixed)]
+        elif name == b"ENABLED":
+            type_id = TypeId.BOOLEAN
         offset = 0xFFFFFFFF if name is None else len(names)
         entries += struct.pack("<BBBBIhhI", 2, type_id, direction, 0, offset, length, 0, 0)
         if name is not None:
@@ -630,6 +680,7 @@ class Session:
     statements: dict[int, str] = field(default_factory=dict)
     next_id: int = 100
     lobs: LobStore = field(default_factory=LobStore)
+    stall_reset: bool = False
 
     def _new_id(self) -> int:
         self.next_id += 1
@@ -726,7 +777,10 @@ class Session:
             event="execute",
             sql=sql,
             parameter_rows=rows,
-            parameters=parameters,
+            parameters=[
+                f"<{len(v)} characters>" if isinstance(v, str) and len(v) > 1000 else v
+                for v in parameters
+            ],
         )
         return await self._execute(sql, parameter_rows=rows, parameters=parameters)
 
@@ -748,6 +802,9 @@ class Session:
         parameters: Parameters | None = None,
     ) -> tuple[FunctionCode, list[bytes]]:
         upper = sql.upper()
+        if self.stall_reset and upper == "ROLLBACK":
+            await asyncio.Event().wait()
+        self.stall_reset |= "STALL_RESET" in upper
         if match := re.search(r"SLEEP_(\d+)", upper):
             await asyncio.sleep(int(match.group(1)) / 1000)
         if "DROP_CONN" in upper:
@@ -811,6 +868,15 @@ async def _read_request(reader: asyncio.StreamReader) -> Request:
     return Request(sequence, message_type, bool(autocommit), parts)
 
 
+def _client_info(data: bytes) -> dict[str, str]:
+    strings: list[str] = []
+    offset = 0
+    while offset < len(data):
+        raw, offset = _read_length_prefixed(data, offset)
+        strings.append(raw.decode("utf-8", "replace"))
+    return dict(zip(strings[::2], strings[1::2], strict=False))
+
+
 class StandIn:
     def __init__(self, log: RequestLog) -> None:
         self.log = log
@@ -850,7 +916,13 @@ class StandIn:
         while True:
             request = await _read_request(reader)
             command = request.parts.get(PartKind.COMMAND)
+            extra: dict[str, object] = {}
+            if fetch_size := request.parts.get(PartKind.FETCH_SIZE):
+                extra["fetch_size"] = struct.unpack("<I", fetch_size[1])[0]
+            if client_info := request.parts.get(PartKind.CLIENT_INFO):
+                extra["client_info"] = _client_info(client_info[1])
             self.log.write(
+                **extra,
                 session=session.session_id,
                 event="request",
                 type=request.message_type,

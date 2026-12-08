@@ -16,7 +16,7 @@ Quality attributes that apply to all capability specs. A listed issue is a known
 
 ## NFR-REL-001
 
-No data from the server, arguments from a caller or order of object release SHALL abort or panic the host process. Gap: #344.
+No data from the server, arguments from a caller or order of object release SHALL abort or panic the host process.
 
 ## NFR-REL-002
 
@@ -24,7 +24,7 @@ An operation that fails SHALL surface an error and leave the object in a defined
 
 ## NFR-REL-003
 
-Network operations SHALL be bounded by a configurable timeout. Gap: #343.
+Network operations SHALL be bounded by a configurable timeout.
 
 ## NFR-PERF-001
 

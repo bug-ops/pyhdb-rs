@@ -16,6 +16,7 @@ use crate::reader::PyRecordBatchReader;
 use crate::runtime::{InRuntime, blocking};
 use crate::session::{Executed, OpenResult, Session, SlotHandle, no_result_set};
 use crate::statement::{StatementOutcome, build_description, description_list};
+use crate::types::arrow_params::ArrowParameterStream;
 use crate::types::hana_value_to_python;
 use crate::types::params::{ParameterBatch, ParameterRow};
 use crate::utils::procedure_call;
@@ -187,6 +188,43 @@ impl PyCursor {
         let batch = ParameterBatch::from_python(sequence)?;
         let executed = blocking(py, self.session.execute_batch(sql, &batch))?;
         self.apply(executed)?;
+        Ok(())
+    }
+
+    /// Execute a DML statement once per row of Arrow data.
+    ///
+    /// Columns bind to the `?` placeholders in order. Rows are sent in chunks of at most
+    /// 10,000 rows or 16 MiB; under autocommit each chunk commits on its own, so turn
+    /// autocommit off to apply all rows or none. `rowcount` is the number of affected rows.
+    /// Integer columns are refused for date and time parameters. An integer or float
+    /// column value that a `DOUBLE` or `REAL` parameter cannot hold exactly raises
+    /// `DataError`; decimal and text values are rounded to the nearest float.
+    ///
+    /// Args:
+    ///     sql: INSERT, UPSERT, REPLACE, UPDATE, DELETE or MERGE statement
+    ///     data: Object with `__arrow_c_stream__` or `__arrow_c_array__` (`PyArrow`, Polars,
+    ///         pandas 2.2+)
+    ///
+    /// Raises:
+    ///     `NotSupportedError`: If a column has an unsupported Arrow type
+    ///     `DataError`: If a value cannot be represented in HANA
+    ///     `ProgrammingError`: If `data` is not Arrow data, the statement is not DML or the
+    ///         column count differs
+    ///
+    /// Example:
+    /// ```python
+    /// cursor.executemany_arrow("INSERT INTO T VALUES (?, ?)", polars_frame)
+    /// ```
+    fn executemany_arrow(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        data: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        self.reset();
+        let stream = ArrowParameterStream::from_python(data)?;
+        let rowcount = blocking(py, self.session.execute_arrow_batches(sql, stream))?;
+        self.data.lock().rowcount = rowcount;
         Ok(())
     }
 

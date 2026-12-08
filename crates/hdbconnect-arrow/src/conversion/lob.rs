@@ -48,6 +48,7 @@ pub(super) async fn load_lobs(
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::future::Future;
     use std::pin::pin;
     use std::task::{Context, Poll, Waker};
@@ -63,10 +64,10 @@ mod tests {
         let Poll::Ready(loaded) = future.poll(&mut Context::from_waker(Waker::noop())) else {
             panic!("no LOB to wait for");
         };
-        assert!(matches!(
+        assert_matches!(
             loaded.unwrap().as_slice(),
             [HdbValue::INT(7), HdbValue::NULL]
-        ));
+        );
     }
 
     #[test]

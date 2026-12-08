@@ -175,6 +175,35 @@ async with pool.acquire() as conn:
 
 Parameterized statements are prepared once and cached per connection (16 by default). Change the size with `ConnectionConfig(max_cached_statements=...)`; `0` disables the cache. Integers must fit in 64 bits, otherwise `DataError` is raised.
 
+## Bulk writes from Arrow data
+
+`executemany_arrow` runs a DML statement once per row of a Polars, PyArrow or pandas frame, without building Python tuples. Columns bind to the `?` placeholders in order.
+
+```python
+import polars as pl
+from pyhdb_rs import ConnectionBuilder
+
+orders = pl.DataFrame({"ORDER_ID": [1, 2], "ORDER_STATUS": ["NEW", "SHIPPED"]})
+
+conn = ConnectionBuilder.from_url("hdbsql://USER:PASSWORD@HOST:39017").build()
+cursor = conn.cursor()
+cursor.executemany_arrow("INSERT INTO SALES_ORDERS (ORDER_ID, ORDER_STATUS) VALUES (?, ?)", orders)
+print(cursor.rowcount)
+conn.close()
+```
+
+On an async cursor, write `await cursor.executemany_arrow(sql, data)`.
+
+- **Statements:** `INSERT`, `UPSERT`, `REPLACE`, `UPDATE`, `DELETE` and `MERGE` only. Anything else, including `CALL`, raises `ProgrammingError`.
+- **Input:** any object with `__arrow_c_stream__` or `__arrow_c_array__`.
+- **Chunks:** rows are sent in chunks of at most 10,000 rows or 16 MiB (a larger single row goes alone).
+- **Transactions:** under autocommit, each chunk commits on its own, so a failure leaves earlier chunks committed. Turn autocommit off to apply all rows or none.
+- **Empty data:** nothing is sent, and neither the statement nor the column count is checked against the database.
+- **pandas:** requires pandas 2.2 or later. A non-default index arrives as an extra column; pass `pyarrow.Table.from_pandas(df, preserve_index=False)` to drop it.
+- **Types:** dictionary columns (pandas `category`, Polars `Categorical` and `Enum`) and `Float16` are not supported and raise `NotSupportedError`; cast them first. A time with a fraction of a second, or a timestamp finer than 100 ns, raises `DataError`.
+- **Dates and times:** integer columns are refused for date and time parameters.
+- **`DOUBLE` and `REAL`:** an integer or float value that the parameter cannot hold exactly raises `DataError`. Decimal and text values are rounded to the nearest float.
+
 ## Connection URL options
 
 ```text
@@ -211,7 +240,15 @@ You can also use `TlsConfig.from_directory(path)` (`.pem`, `.crt` and `.cer` fil
 
 - `close()` disconnects and invalidates the connection's cursors and readers. Consume readers first.
 - Read a pooled connection's results inside the `acquire()` block. A reader fails once the connection is released.
-- A returned pooled connection is rolled back, and its autocommit setting and original schema are restored. Other session variables and temporary tables are kept.
+- A returned pooled connection is rolled back before it is lent again. Autocommit, the original schema, and the configured fetch size, LOB lengths and read timeout are restored.
+- Client info cannot be unset. A connection on which you called a `set_application*` method is discarded, so the pool reconnects for a later borrower.
+- Session state set by SQL statements, such as session variables, the isolation level and temporary tables, is not reset.
+
+## Timeouts
+
+`ConnectionPoolBuilder.connection_timeout(seconds)` (default 30) bounds the whole `acquire()`: waiting for a free connection, connecting and resetting. When it expires, `OperationalError` is raised. `0` raises `ProgrammingError`.
+
+For `read_timeout`, `None` or `0` means no timeout (`ConnectionConfig(read_timeout=0).read_timeout` is `None`). Negative, non-finite, too large or sub-nanosecond values raise `ProgrammingError`.
 
 ## Threads
 
@@ -229,14 +266,17 @@ reader = conn.execute_arrow(
 )
 ```
 
-`DECIMAL` columns declared without precision and scale (floating decimals) arrive as Arrow `decimal256(76, 38)`. PyArrow and pandas read this type, Polars does not. For Polars, cast in SQL:
+`DECIMAL` columns declared without precision and scale (floating decimals) arrive as Arrow `decimal256(76, 38)` by default. PyArrow and pandas read this type, Polars does not. For Polars, choose a scale from 0 to 38 to get `decimal128(38, scale)`:
 
 ```python
-reader = conn.execute_arrow("SELECT CAST(PRICE AS DECIMAL(18, 4)) AS PRICE FROM ITEMS")
+from pyhdb_rs import ArrowConfig, DecimalRounding
+
+config = ArrowConfig(floating_decimal_scale=6, decimal_rounding=DecimalRounding.HalfEven)
+reader = conn.execute_arrow("SELECT PRICE FROM ITEMS", config=config)
 df = pl.DataFrame(reader)
 ```
 
-A decimal value that cannot be represented exactly raises an error instead of being rounded.
+With the default `DecimalRounding.Exact`, a value with more fraction digits than the column scale raises an error. `DecimalRounding.HalfEven` rounds it half to even instead. A value too large for the column is an error in both modes.
 
 ## Error handling
 

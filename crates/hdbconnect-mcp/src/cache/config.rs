@@ -56,9 +56,9 @@ pub struct CacheTtlConfig {
 impl Default for CacheTtlConfig {
     fn default() -> Self {
         Self {
-            default: Duration::from_secs(300),
-            schema: Duration::from_secs(3600),
-            query: Duration::from_secs(60),
+            default: Duration::from_mins(5),
+            schema: Duration::from_hours(1),
+            query: Duration::from_mins(1),
         }
     }
 }
@@ -114,9 +114,9 @@ impl CacheConfig {
             enabled: false,
             backend: CacheBackend::Memory,
             ttl: CacheTtlConfig {
-                default: Duration::from_secs(300),
-                schema: Duration::from_secs(3600),
-                query: Duration::from_secs(60),
+                default: Duration::from_mins(5),
+                schema: Duration::from_hours(1),
+                query: Duration::from_mins(1),
             },
             max_entries: Some(10000),
             max_value_size: DEFAULT_MAX_VALUE_SIZE,
@@ -169,9 +169,9 @@ mod tests {
     #[test]
     fn test_cache_ttl_config_default() {
         let ttl = CacheTtlConfig::default();
-        assert_eq!(ttl.default, Duration::from_secs(300));
-        assert_eq!(ttl.schema, Duration::from_secs(3600));
-        assert_eq!(ttl.query, Duration::from_secs(60));
+        assert_eq!(ttl.default, Duration::from_mins(5));
+        assert_eq!(ttl.schema, Duration::from_hours(1));
+        assert_eq!(ttl.query, Duration::from_mins(1));
     }
 
     #[test]
@@ -188,7 +188,7 @@ mod tests {
         let config = CacheConfig::new();
         assert!(!config.enabled);
         assert_eq!(config.backend, CacheBackend::Memory);
-        assert_eq!(config.ttl.default, Duration::from_secs(300));
+        assert_eq!(config.ttl.default, Duration::from_mins(5));
         assert_eq!(config.max_value_size, DEFAULT_MAX_VALUE_SIZE);
     }
 

@@ -4,7 +4,6 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
 
 use parking_lot::Mutex;
 use pyo3::prelude::*;
@@ -19,7 +18,7 @@ use crate::error::PyHdbError;
 use crate::reader::PyRecordBatchReader;
 use crate::session::{self, Session};
 use crate::types::params::ParameterRow;
-use crate::utils::{VALIDATION_QUERY, validate_non_negative_f64, validate_positive_u32};
+use crate::utils::{VALIDATION_QUERY, parse_timeout_secs, validate_positive_u32};
 
 /// One borrow of a pool object.
 pub struct Lease {
@@ -67,6 +66,13 @@ pub struct SessionRef {
 }
 
 impl SessionRef {
+    /// Keep a pooled session whose client info changed from being lent again.
+    fn mark_client_info_changed(&self) {
+        if let Some(lease) = &self.lease {
+            lease.object.mark_client_info_changed();
+        }
+    }
+
     pub(crate) fn revocation(&self) -> Revocation {
         self.lease.as_ref().map_or_else(
             || Revocation {
@@ -205,12 +211,11 @@ impl SessionSource {
         py: Python<'py>,
         value: Option<f64>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        validate_non_negative_f64(value, "read_timeout")?;
+        let timeout = parse_timeout_secs(value, "read_timeout")?;
         self.run(py, move |lease| async move {
             let connection = lease.session.connection()?;
-            let duration = value.filter(|&v| v > 0.0).map(Duration::from_secs_f64);
             connection
-                .set_read_timeout(duration)
+                .set_read_timeout(timeout)
                 .await
                 .map_err(PyHdbError::from)?;
             Ok(())
@@ -224,6 +229,7 @@ impl SessionSource {
     ) -> PyResult<Bound<'py, PyAny>> {
         self.run(py, move |lease| async move {
             let connection = lease.session.connection()?;
+            lease.mark_client_info_changed();
             connection.set_application(&name).await;
             Ok(())
         })
@@ -236,6 +242,7 @@ impl SessionSource {
     ) -> PyResult<Bound<'py, PyAny>> {
         self.run(py, move |lease| async move {
             let connection = lease.session.connection()?;
+            lease.mark_client_info_changed();
             connection.set_application_user(&user).await;
             Ok(())
         })
@@ -248,6 +255,7 @@ impl SessionSource {
     ) -> PyResult<Bound<'py, PyAny>> {
         self.run(py, move |lease| async move {
             let connection = lease.session.connection()?;
+            lease.mark_client_info_changed();
             connection.set_application_version(&version).await;
             Ok(())
         })
@@ -260,6 +268,7 @@ impl SessionSource {
     ) -> PyResult<Bound<'py, PyAny>> {
         self.run(py, move |lease| async move {
             let connection = lease.session.connection()?;
+            lease.mark_client_info_changed();
             connection.set_application_source(&source).await;
             Ok(())
         })

@@ -58,6 +58,7 @@ pub struct Catalog<'a> {
 
 impl Catalog<'_> {
     async fn rows(&self, sql: &str, params: Vec<String>, max: usize) -> Result<Vec<Row>> {
+        self.conn.limit_fetch(max).await;
         let request = async {
             let result_set = if params.is_empty() {
                 self.conn.query(sql).await?
@@ -117,9 +118,9 @@ impl Catalog<'_> {
             .ok_or(Error::NoCurrentSchema)
     }
 
-    /// All schemas of the database, unfiltered.
-    pub async fn schemas(&self) -> Result<Vec<String>> {
-        self.typed(SCHEMAS, Vec::new(), usize::MAX).await
+    /// At most `max` schemas of the database, unfiltered.
+    pub async fn schemas(&self, max: usize) -> Result<Vec<String>> {
+        self.typed(SCHEMAS, Vec::new(), max).await
     }
 
     pub async fn relations(&self, schema: &str, max: usize) -> Result<Vec<TableInfo>> {
@@ -187,18 +188,9 @@ impl Catalog<'_> {
             .map(ToString::to_string)
             .chain(names.iter().cloned())
             .collect();
-        let synonyms: Vec<(String, String, String, String)> =
-            self.typed(PROCEDURE_SYNONYMS, params, usize::MAX).await?;
-        let (target_schema, target) = owners
-            .iter()
-            .flat_map(|owner| names.iter().map(move |name| (*owner, name)))
-            .find_map(|(owner, name)| {
-                synonyms
-                    .iter()
-                    .find(|synonym| synonym.0 == owner && synonym.1 == *name)
-                    .map(|synonym| (synonym.2.clone(), synonym.3.clone()))
-            })
-            .ok_or_else(|| Error::ProcedureNotFound {
+        let synonyms: Vec<SynonymRow> = self.typed(PROCEDURE_SYNONYMS, params, usize::MAX).await?;
+        let (target_schema, target) =
+            synonym_target(&synonyms, owners, &names).ok_or_else(|| Error::ProcedureNotFound {
                 schema,
                 name: name.to_string(),
             })?;
@@ -244,6 +236,9 @@ impl Catalog<'_> {
 
 /// Schema, relation, column, data type, nullability and position.
 type ColumnRow = (String, String, String, String, String, i32);
+
+/// Owner and name of a synonym, then schema and name of what it stands for.
+type SynonymRow = (String, String, String, String);
 
 /// Name, schema, type and whether it is read-only.
 type ProcedureRow = (String, String, String, String);
@@ -310,6 +305,19 @@ fn procedure_parameter(row: ParameterRow) -> Result<ProcedureParameter> {
     })
 }
 
+/// What the synonym of the first matching owner, then spelling, stands for.
+fn synonym_target(
+    synonyms: &[SynonymRow],
+    owners: [&str; 2],
+    names: &[String; 2],
+) -> Option<(String, String)> {
+    owners
+        .iter()
+        .flat_map(|owner| names.iter().map(move |name| (*owner, name)))
+        .find_map(|(owner, name)| synonyms.iter().find(|s| s.0 == owner && s.1 == *name))
+        .map(|s| (s.2.clone(), s.3.clone()))
+}
+
 /// The relation among `rows` that matches the spellings most exactly.
 fn best_match(
     rows: &[ColumnRow],
@@ -325,6 +333,8 @@ fn best_match(
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     fn row(schema: &str, name: &str) -> ColumnRow {
@@ -343,8 +353,8 @@ mod tests {
     fn catalog_rows_are_mapped() {
         let owned = str::to_string;
         let kind = |kind: &str| table_info((owned("A"), owned(kind), owned("ROW"))).kind;
-        assert!(matches!(kind("VIEW"), RelationKind::View));
-        assert!(matches!(kind("TABLE"), RelationKind::Table));
+        assert_matches!(kind("VIEW"), RelationKind::View);
+        assert_matches!(kind("TABLE"), RelationKind::Table);
 
         let rows = vec![row("S", "T"), row("S", "OTHER"), row("X", "T")];
         let columns = columns_of(rows, "S", "T");
@@ -373,6 +383,35 @@ mod tests {
             (None, Some(10), None)
         );
         assert!(parameter.has_default);
+    }
+
+    #[test]
+    fn columns_need_both_the_schema_and_the_table_to_match() {
+        for other in [row("X", "T"), row("S", "OTHER")] {
+            assert!(columns_of(vec![other], "S", "T").is_empty());
+        }
+    }
+
+    #[test]
+    fn synonyms_are_selected_by_owner_then_spelling() {
+        let synonym = |owner: &str, name: &str, target: &str| {
+            let owned = str::to_string;
+            (owned(owner), owned(name), owned("T"), owned(target))
+        };
+        let synonyms = [
+            synonym("PUBLIC", "p", "PUBLIC_WRITTEN"),
+            synonym("APP", "OTHER", "UNRELATED"),
+            synonym("OTHER", "p", "FOREIGN"),
+            synonym("APP", "P", "OWN_FOLDED"),
+        ];
+        let names = ["p".to_string(), "P".to_string()];
+        let target = |owners| synonym_target(&synonyms, owners, &names).map(|found| found.1);
+        assert_eq!(target(["APP", "PUBLIC"]).as_deref(), Some("OWN_FOLDED"));
+        assert_eq!(
+            target(["NONE", "PUBLIC"]).as_deref(),
+            Some("PUBLIC_WRITTEN")
+        );
+        assert_eq!(target(["NONE", "NONE"]), None);
     }
 
     #[test]

@@ -150,6 +150,12 @@ pub struct ConnectSpec {
 }
 
 impl ConnectSpec {
+    /// The driver settings every connection of this spec starts with.
+    #[cfg(feature = "async")]
+    pub(crate) const fn config(&self) -> &ConnectionConfiguration {
+        &self.config
+    }
+
     fn params(&self) -> Result<ConnectParams, PyHdbError> {
         let mut builder = ConnectParams::builder();
         builder.hostname(&self.host);

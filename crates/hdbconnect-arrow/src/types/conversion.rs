@@ -3,7 +3,35 @@
 //! This module contains conversion utilities between HANA values and
 //! Rust/Arrow types.
 
-use hdbconnect_async::TypeId;
+use hdbconnect_async::{HdbValue, TypeId};
+
+/// Names the variant of a driver value, so that errors never carry row data.
+pub(crate) const fn value_kind(value: &HdbValue<'_>) -> &'static str {
+    match value {
+        HdbValue::NULL => "NULL",
+        HdbValue::TINYINT(_) => "TINYINT",
+        HdbValue::SMALLINT(_) => "SMALLINT",
+        HdbValue::INT(_) => "INT",
+        HdbValue::BIGINT(_) => "BIGINT",
+        HdbValue::DECIMAL(_) => "DECIMAL",
+        HdbValue::REAL(_) => "REAL",
+        HdbValue::DOUBLE(_) => "DOUBLE",
+        HdbValue::BINARY(_) => "BINARY",
+        HdbValue::BOOLEAN(_) => "BOOLEAN",
+        HdbValue::STRING(_) => "STRING",
+        HdbValue::DBSTRING(_) => "DBSTRING",
+        HdbValue::STR(_) => "STR",
+        HdbValue::LONGDATE(_) => "LONGDATE",
+        HdbValue::SECONDDATE(_) => "SECONDDATE",
+        HdbValue::DAYDATE(_) => "DAYDATE",
+        HdbValue::SECONDTIME(_) => "SECONDTIME",
+        HdbValue::GEOMETRY(_) => "GEOMETRY",
+        HdbValue::POINT(_) => "POINT",
+        HdbValue::ARRAY(_) => "ARRAY",
+        // The LOB variants depend on the driver features enabled in the build.
+        _ => "LOB",
+    }
+}
 
 /// Classification of HANA types into logical categories.
 ///
@@ -18,9 +46,9 @@ pub enum TypeCategory {
     Boolean,
     /// Character string types (CHAR, VARCHAR, NCHAR, NVARCHAR, etc.)
     String,
-    /// Binary types (BINARY, VARBINARY)
+    /// Binary types (BINARY, VARBINARY, BSTRING)
     Binary,
-    /// Large object types (CLOB, NCLOB, BLOB, TEXT)
+    /// Large object types (CLOB, NCLOB, BLOB, TEXT, BINTEXT)
     Lob,
     /// Date and time types (DAYDATE, SECONDTIME, SECONDDATE, LONGDATE)
     Temporal,
@@ -52,11 +80,14 @@ impl TypeCategory {
             | TypeId::NVARCHAR
             | TypeId::SHORTTEXT
             | TypeId::ALPHANUM
-            | TypeId::STRING => Self::String,
+            | TypeId::STRING
+            | TypeId::NSTRING => Self::String,
 
-            TypeId::BINARY | TypeId::VARBINARY => Self::Binary,
+            TypeId::BINARY | TypeId::VARBINARY | TypeId::BSTRING => Self::Binary,
 
-            TypeId::CLOB | TypeId::NCLOB | TypeId::BLOB | TypeId::TEXT => Self::Lob,
+            TypeId::CLOB | TypeId::NCLOB | TypeId::BLOB | TypeId::TEXT | TypeId::BINTEXT => {
+                Self::Lob
+            }
 
             TypeId::DAYDATE | TypeId::SECONDTIME | TypeId::SECONDDATE | TypeId::LONGDATE => {
                 Self::Temporal
@@ -64,7 +95,7 @@ impl TypeCategory {
 
             TypeId::GEOMETRY | TypeId::POINT => Self::Spatial,
 
-            _ => Self::Unknown,
+            TypeId::BLOCATOR => Self::Unknown,
         }
     }
 
@@ -262,6 +293,16 @@ mod tests {
             TypeCategory::from_type_id(TypeId::POINT),
             TypeCategory::Spatial
         );
+    }
+
+    #[test]
+    fn test_value_kind_names_the_variant_without_the_value() {
+        assert_eq!(
+            value_kind(&HdbValue::STRING("secret".to_string())),
+            "STRING"
+        );
+        assert_eq!(value_kind(&HdbValue::INT(12345)), "INT");
+        assert_eq!(value_kind(&HdbValue::NULL), "NULL");
     }
 
     #[test]

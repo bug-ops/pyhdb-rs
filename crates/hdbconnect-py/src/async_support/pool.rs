@@ -4,7 +4,14 @@
 //! and TLS support.
 //!
 //! A returned connection is rolled back, put back into autocommit and into the schema it
-//! started with before it is handed out again.
+//! started with, and gets the configured fetch size, LOB lengths and read timeout again
+//! before it is handed out. Client info cannot be unset, so a connection on which a
+//! `set_application*` method was called is discarded instead: a borrower that sets client
+//! info costs the next one a reconnect. Session variables and other state set by SQL
+//! statements are not reset.
+//!
+//! `connection_timeout` bounds the whole acquisition: waiting for a free slot, connecting
+//! and resetting.
 //!
 //! # Statement Cache
 //!
@@ -32,10 +39,11 @@
 //! ```
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use deadpool::managed::{Manager, Metrics, Object, PoolError, RecycleError, RecycleResult};
-use hdbconnect_async::Connection;
+use hdbconnect_async::{Connection, ConnectionConfiguration};
 use parking_lot::Mutex;
 use pyo3::prelude::*;
 
@@ -79,11 +87,16 @@ impl Default for PoolConfig {
 pub struct PooledSession {
     session: Arc<Session>,
     schema: String,
+    client_info_changed: AtomicBool,
 }
 
 impl PooledSession {
     pub(crate) const fn session(&self) -> &Arc<Session> {
         &self.session
+    }
+
+    pub(crate) fn mark_client_info_changed(&self) {
+        self.client_info_changed.store(true, Ordering::SeqCst);
     }
 }
 
@@ -106,8 +119,17 @@ fn set_schema_statement(schema: &str) -> String {
 }
 
 /// Undo what the previous borrower may have left behind.
-async fn reset(pooled: &PooledSession) -> Result<(), PyHdbError> {
+async fn reset(pooled: &PooledSession, config: &ConnectionConfiguration) -> Result<(), PyHdbError> {
     let connection = pooled.session.connection()?;
+    // First, so that the reset itself does not run under a borrower's read timeout.
+    connection.set_read_timeout(config.read_timeout()).await?;
+    connection.set_fetch_size(config.fetch_size()).await;
+    connection
+        .set_lob_read_length(config.lob_read_length())
+        .await;
+    connection
+        .set_lob_write_length(config.lob_write_length())
+        .await;
     connection.rollback().await?;
     connection.set_auto_commit(true).await;
     connection
@@ -125,7 +147,11 @@ impl Manager for HanaConnectionManager {
     async fn create(&self) -> Result<Self::Type, Self::Error> {
         let session = self.spec.connect().await?;
         let schema = current_schema(&*session.connection()?).await?;
-        Ok(PooledSession { session, schema })
+        Ok(PooledSession {
+            session,
+            schema,
+            client_info_changed: AtomicBool::new(false),
+        })
     }
 
     async fn recycle(
@@ -133,7 +159,12 @@ impl Manager for HanaConnectionManager {
         pooled: &mut Self::Type,
         _metrics: &Metrics,
     ) -> RecycleResult<Self::Error> {
-        reset(pooled).await.map_err(RecycleError::Backend)
+        if pooled.client_info_changed.load(Ordering::SeqCst) {
+            return Err(RecycleError::message("client info was changed"));
+        }
+        reset(pooled, self.spec.config())
+            .await
+            .map_err(RecycleError::Backend)
     }
 }
 
@@ -147,6 +178,7 @@ pub type Pool = deadpool::managed::Pool<HanaConnectionManager>;
 #[pyclass(name = "AcquireGuard", module = "pyhdb_rs._core")]
 pub struct AcquireGuard {
     pool: Pool,
+    connection_timeout: Duration,
     /// Slot shared with the `PooledConnection` returned by `__aenter__`.
     shared: PooledSlot,
 }
@@ -162,11 +194,21 @@ impl AcquireGuard {
     fn __aenter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let pool = self.pool.clone();
         let shared = Arc::clone(&self.shared);
+        let timeout = self.connection_timeout;
         future_into_py(py, async move {
-            let object = Box::pin(pool.get()).await.map_err(|e| match e {
-                PoolError::Backend(e) => e,
-                other => PyHdbError::operational(other.to_string()),
-            })?;
+            // deadpool's per-phase timeouts do not add up to a bound on the whole call.
+            let object = tokio::time::timeout(timeout, Box::pin(pool.get()))
+                .await
+                .map_err(|_| {
+                    PyHdbError::operational(format!(
+                        "timed out after {}s acquiring a pooled connection",
+                        timeout.as_secs()
+                    ))
+                })?
+                .map_err(|e| match e {
+                    PoolError::Backend(e) => e,
+                    other => PyHdbError::operational(other.to_string()),
+                })?;
             release(&shared);
             *shared.lock() = Some(Lease::new(object));
             Ok(PooledConnection::new(shared))
@@ -234,6 +276,7 @@ impl AcquireGuard {
 #[pyclass(name = "ConnectionPool", module = "pyhdb_rs._core")]
 pub struct PyConnectionPool {
     pool: Pool,
+    connection_timeout: Duration,
 }
 
 impl std::fmt::Debug for PyConnectionPool {
@@ -260,6 +303,7 @@ impl PyConnectionPool {
     fn acquire(&self) -> AcquireGuard {
         AcquireGuard {
             pool: self.pool.clone(),
+            connection_timeout: self.connection_timeout,
             shared: Arc::new(Mutex::new(None)),
         }
     }
@@ -346,6 +390,13 @@ impl std::fmt::Debug for PyConnectionPoolBuilder {
     }
 }
 
+fn acquisition_timeout(seconds: u64) -> Result<Duration, PyHdbError> {
+    if seconds == 0 {
+        return Err(PyHdbError::programming("connection_timeout must be > 0"));
+    }
+    Ok(Duration::from_secs(seconds))
+}
+
 /// The URL without its password, for `repr`.
 fn redact_password(url: &str) -> String {
     let Ok(mut parsed) = url::Url::parse(url) else {
@@ -402,17 +453,23 @@ impl PyConnectionPoolBuilder {
         slf
     }
 
-    /// Set connection acquisition timeout.
+    /// Set the deadline of one acquisition: waiting, connecting and resetting.
     ///
     /// Args:
-    ///     seconds: Timeout in seconds (default: 30)
+    ///     seconds: Timeout in whole seconds, at least 1 (default: 30)
     ///
     /// Returns:
     ///     Self for method chaining.
+    ///
+    /// Raises:
+    ///     `ProgrammingError`: If `seconds` is 0
     #[pyo3(text_signature = "(self, seconds)")]
-    fn connection_timeout(mut slf: PyRefMut<'_, Self>, seconds: u64) -> PyRefMut<'_, Self> {
-        slf.connection_timeout = Duration::from_secs(seconds);
-        slf
+    fn connection_timeout(
+        mut slf: PyRefMut<'_, Self>,
+        seconds: u64,
+    ) -> PyResult<PyRefMut<'_, Self>> {
+        slf.connection_timeout = acquisition_timeout(seconds)?;
+        Ok(slf)
     }
 
     /// Configure TLS for secure connections.
@@ -497,12 +554,13 @@ impl PyConnectionPoolBuilder {
             spec: spec.build()?,
         })
         .max_size(self.max_size)
-        .wait_timeout(Some(self.connection_timeout))
-        .runtime(deadpool::Runtime::Tokio1)
         .build()
         .map_err(|e| PyHdbError::operational(e.to_string()))?;
 
-        Ok(PyConnectionPool { pool })
+        Ok(PyConnectionPool {
+            pool,
+            connection_timeout: self.connection_timeout,
+        })
     }
 
     fn __repr__(&self) -> String {
@@ -953,13 +1011,13 @@ mod tests {
     fn test_pool_config_clone() {
         let config = PoolConfig {
             max_size: 20,
-            connection_timeout: Duration::from_secs(60),
+            connection_timeout: Duration::from_mins(1),
             max_cached_statements: 32,
         };
 
         let cloned = config;
         assert_eq!(cloned.max_size, 20);
-        assert_eq!(cloned.connection_timeout, Duration::from_secs(60));
+        assert_eq!(cloned.connection_timeout, Duration::from_mins(1));
         assert_eq!(cloned.max_cached_statements, 32);
     }
 
@@ -1079,6 +1137,12 @@ mod tests {
             ..builder_with_url()
         };
         assert!(builder.__repr__().contains("tls=true"));
+    }
+
+    #[test]
+    fn connection_timeout_zero_is_rejected() {
+        assert!(acquisition_timeout(0).is_err());
+        assert_eq!(acquisition_timeout(1).unwrap(), Duration::from_secs(1));
     }
 
     #[test]

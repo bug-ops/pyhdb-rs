@@ -454,7 +454,7 @@ query_timeout_secs = 300
         let builder = load_from_file(temp_file.path(), ConfigBuilder::new()).unwrap();
         let config = builder.build().unwrap();
 
-        assert_eq!(config.query_timeout, Duration::from_secs(300));
+        assert_eq!(config.query_timeout, Duration::from_mins(5));
     }
 
     #[test]

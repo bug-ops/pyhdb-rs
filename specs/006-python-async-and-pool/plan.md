@@ -29,7 +29,7 @@ related:
 | Decision | Choice | Rationale |
 |----------|--------|-----------|
 | Connection health | Mark the slot in-flight before each exchange, clear on completion; discard if still marked | FR-005, FR-007 |
-| Recycle | Roll back, restore autocommit and settings, validate | FR-005 |
+| Recycle | Restore driver settings, roll back, restore autocommit and schema, validate; discard after a client info change | FR-005 |
 | Streaming | Producer task with bounded channel | FR-003 |
 
 ## 3. Testing Strategy
@@ -40,9 +40,10 @@ pytest with the HANA stand-in (`tests/e2e`): concurrency limits, timeouts, resta
 
 | Item | Preconditions | Postconditions | Undefined behaviour |
 |------|---------------|----------------|---------------------|
-| `acquire()` | Pool open | Healthy connection, or `OperationalError` after timeout | Entering one guard twice |
+| `acquire()` | Pool open | Healthy connection, or `OperationalError` within `connection_timeout` | Entering one guard twice |
 | `__aexit__` | Entered guard | Connection returned or discarded | none |
 | `execute_arrow` | Held, open connection | Streaming reader | Concurrent statements on the connection while streaming |
+| `AsyncCursor.executemany_arrow` | As [[005-python-dbapi/plan\|005]] | As in 005 | Concurrent statements on the connection |
 | `ConnectionPool.close` | none | No further acquisitions | Borrowed connections' return order |
 
 ## See Also

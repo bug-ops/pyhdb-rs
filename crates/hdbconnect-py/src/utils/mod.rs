@@ -9,4 +9,4 @@ pub mod validation;
 
 pub(crate) use procedure::procedure_call;
 pub use url_parser::{ClientLocale, ParsedConnectionUrl};
-pub use validation::{VALIDATION_QUERY, validate_non_negative_f64, validate_positive_u32};
+pub use validation::{VALIDATION_QUERY, parse_timeout_secs, validate_positive_u32};

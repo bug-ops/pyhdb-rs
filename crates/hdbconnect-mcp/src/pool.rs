@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use deadpool::managed::{self, Metrics, RecycleError, RecycleResult};
-use hdbconnect_async::{ConnectParamsBuilder, Connection, HdbError, IntoConnectParamsBuilder};
+use hdbconnect_async::{
+    ConnectParamsBuilder, Connection, ConnectionConfiguration, HdbError, IntoConnectParamsBuilder,
+};
 use percent_encoding::percent_decode_str;
 use url::Url;
 
@@ -58,6 +60,13 @@ impl SessionLease {
         track(&self.abandoned_request, Box::pin(request))
     }
 
+    /// Ask the database for no more than `rows` rows per round trip.
+    ///
+    /// Call before every statement that reads rows: the setting stays on the session.
+    pub async fn limit_fetch(&self, rows: usize) {
+        self.set_fetch_size(fetch_size_for(rows)).await;
+    }
+
     /// Never reuse this session, for state that is not restored.
     pub const fn discard_on_return(&mut self) {
         self.schema_changed = true;
@@ -96,6 +105,12 @@ impl Drop for SessionLease {
             drop(PooledConnection::take(connection));
         }
     }
+}
+
+/// Fetch size for a reader of at most `rows` rows, never above the driver default.
+fn fetch_size_for(rows: usize) -> u32 {
+    let default = ConnectionConfiguration::DEFAULT_FETCH_SIZE;
+    u32::try_from(rows).map_or(default, |rows| rows.clamp(1, default))
 }
 
 /// Leaves `abandoned` set if `request` is dropped before completion or times out.
@@ -271,6 +286,20 @@ mod tests {
         }
         let params = connect_params("hdbsql://u:p%40ss@localhost:30015").unwrap();
         assert_eq!(params.get_password().unwrap().unsecure(), "p@ss");
+    }
+
+    #[test]
+    fn fetch_size_follows_the_row_limit_up_to_the_driver_default() {
+        for (rows, expected) in [
+            (0, 1),
+            (1, 1),
+            (2, 2),
+            (10_000, 10_000),
+            (10_001, 10_000),
+            (usize::MAX, 10_000),
+        ] {
+            assert_eq!(fetch_size_for(rows), expected, "{rows}");
+        }
     }
 
     #[tokio::test]

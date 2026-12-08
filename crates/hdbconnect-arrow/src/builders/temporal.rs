@@ -18,6 +18,12 @@ use arrow_array::builder::{Date32Builder, Time64NanosecondBuilder, TimestampNano
 use crate::Result;
 use crate::traits::builder::HanaCompatibleBuilder;
 use crate::traits::sealed::private::Sealed;
+use crate::types::conversion::value_kind;
+
+/// A parse error that names the failing part, never the parsed row data.
+fn invalid_part(column: &str, part: &str, kind: &str) -> crate::ArrowConversionError {
+    crate::ArrowConversionError::value_conversion(column, format!("invalid {part} in {kind} value"))
+}
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Date32 Builder (Days since Unix epoch)
@@ -47,21 +53,18 @@ impl Date32BuilderWrapper {
         // Format: "YYYY-MM-DD"
         let parts: Vec<&str> = s.split('-').collect();
         if parts.len() != 3 {
-            return Err(crate::ArrowConversionError::value_conversion(
-                "date",
-                format!("invalid date format: {s}"),
-            ));
+            return Err(invalid_part("date", "date format", "DAYDATE"));
         }
 
-        let year: i32 = parts[0].parse().map_err(|_| {
-            crate::ArrowConversionError::value_conversion("date", format!("invalid year in: {s}"))
-        })?;
-        let month: u32 = parts[1].parse().map_err(|_| {
-            crate::ArrowConversionError::value_conversion("date", format!("invalid month in: {s}"))
-        })?;
-        let day: u32 = parts[2].parse().map_err(|_| {
-            crate::ArrowConversionError::value_conversion("date", format!("invalid day in: {s}"))
-        })?;
+        let year: i32 = parts[0]
+            .parse()
+            .map_err(|_| invalid_part("date", "year", "DAYDATE"))?;
+        let month: u32 = parts[1]
+            .parse()
+            .map_err(|_| invalid_part("date", "month", "DAYDATE"))?;
+        let day: u32 = parts[2]
+            .parse()
+            .map_err(|_| invalid_part("date", "day", "DAYDATE"))?;
 
         // Calculate days since Unix epoch (1970-01-01)
         // Using a simplified algorithm
@@ -80,7 +83,7 @@ impl Date32BuilderWrapper {
             }
             other => Err(crate::ArrowConversionError::value_conversion(
                 "date",
-                format!("expected date type, got {other:?}"),
+                format!("expected date type, got {}", value_kind(other)),
             )),
         }
     }
@@ -143,21 +146,18 @@ impl Time64NanosecondBuilderWrapper {
         // Format: "HH:MM:SS"
         let parts: Vec<&str> = s.split(':').collect();
         if parts.len() != 3 {
-            return Err(crate::ArrowConversionError::value_conversion(
-                "time",
-                format!("invalid time format: {s}"),
-            ));
+            return Err(invalid_part("time", "time format", "SECONDTIME"));
         }
 
-        let hour: u32 = parts[0].parse().map_err(|_| {
-            crate::ArrowConversionError::value_conversion("time", format!("invalid hour in: {s}"))
-        })?;
-        let minute: u32 = parts[1].parse().map_err(|_| {
-            crate::ArrowConversionError::value_conversion("time", format!("invalid minute in: {s}"))
-        })?;
-        let second: u32 = parts[2].parse().map_err(|_| {
-            crate::ArrowConversionError::value_conversion("time", format!("invalid second in: {s}"))
-        })?;
+        let hour: u32 = parts[0]
+            .parse()
+            .map_err(|_| invalid_part("time", "hour", "SECONDTIME"))?;
+        let minute: u32 = parts[1]
+            .parse()
+            .map_err(|_| invalid_part("time", "minute", "SECONDTIME"))?;
+        let second: u32 = parts[2]
+            .parse()
+            .map_err(|_| invalid_part("time", "second", "SECONDTIME"))?;
 
         // Convert to nanoseconds since midnight
         let total_seconds = i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second);
@@ -176,7 +176,7 @@ impl Time64NanosecondBuilderWrapper {
             }
             other => Err(crate::ArrowConversionError::value_conversion(
                 "time",
-                format!("expected time type, got {other:?}"),
+                format!("expected time type, got {}", value_kind(other)),
             )),
         }
     }
@@ -243,39 +243,24 @@ impl TimestampNanosecondBuilderWrapper {
         // Split date and time parts
         let parts: Vec<&str> = s.split('T').collect();
         if parts.len() != 2 {
-            return Err(crate::ArrowConversionError::value_conversion(
-                "timestamp",
-                format!("invalid datetime format: {s}"),
-            ));
+            return Err(invalid_part("timestamp", "datetime format", "timestamp"));
         }
 
         // Parse date part
         let date_parts: Vec<&str> = parts[0].split('-').collect();
         if date_parts.len() != 3 {
-            return Err(crate::ArrowConversionError::value_conversion(
-                "timestamp",
-                format!("invalid date in: {s}"),
-            ));
+            return Err(invalid_part("timestamp", "date", "timestamp"));
         }
 
-        let year: i32 = date_parts[0].parse().map_err(|_| {
-            crate::ArrowConversionError::value_conversion(
-                "timestamp",
-                format!("invalid year in: {s}"),
-            )
-        })?;
-        let month: u32 = date_parts[1].parse().map_err(|_| {
-            crate::ArrowConversionError::value_conversion(
-                "timestamp",
-                format!("invalid month in: {s}"),
-            )
-        })?;
-        let day: u32 = date_parts[2].parse().map_err(|_| {
-            crate::ArrowConversionError::value_conversion(
-                "timestamp",
-                format!("invalid day in: {s}"),
-            )
-        })?;
+        let year: i32 = date_parts[0]
+            .parse()
+            .map_err(|_| invalid_part("timestamp", "year", "timestamp"))?;
+        let month: u32 = date_parts[1]
+            .parse()
+            .map_err(|_| invalid_part("timestamp", "month", "timestamp"))?;
+        let day: u32 = date_parts[2]
+            .parse()
+            .map_err(|_| invalid_part("timestamp", "day", "timestamp"))?;
 
         // Parse time part (may include fractional seconds)
         let time_str = parts[1];
@@ -290,30 +275,18 @@ impl TimestampNanosecondBuilderWrapper {
 
         let time_parts: Vec<&str> = time_part.split(':').collect();
         if time_parts.len() != 3 {
-            return Err(crate::ArrowConversionError::value_conversion(
-                "timestamp",
-                format!("invalid time in: {s}"),
-            ));
+            return Err(invalid_part("timestamp", "time", "timestamp"));
         }
 
-        let hour: u32 = time_parts[0].parse().map_err(|_| {
-            crate::ArrowConversionError::value_conversion(
-                "timestamp",
-                format!("invalid hour in: {s}"),
-            )
-        })?;
-        let minute: u32 = time_parts[1].parse().map_err(|_| {
-            crate::ArrowConversionError::value_conversion(
-                "timestamp",
-                format!("invalid minute in: {s}"),
-            )
-        })?;
-        let second: u32 = time_parts[2].parse().map_err(|_| {
-            crate::ArrowConversionError::value_conversion(
-                "timestamp",
-                format!("invalid second in: {s}"),
-            )
-        })?;
+        let hour: u32 = time_parts[0]
+            .parse()
+            .map_err(|_| invalid_part("timestamp", "hour", "timestamp"))?;
+        let minute: u32 = time_parts[1]
+            .parse()
+            .map_err(|_| invalid_part("timestamp", "minute", "timestamp"))?;
+        let second: u32 = time_parts[2]
+            .parse()
+            .map_err(|_| invalid_part("timestamp", "second", "timestamp"))?;
 
         // Calculate total nanoseconds since epoch
         let days = days_from_ymd(year, month, day);
@@ -326,7 +299,7 @@ impl TimestampNanosecondBuilderWrapper {
         i64::try_from(seconds * 1_000_000_000 + i128::from(frac_nanos)).map_err(|_| {
             crate::ArrowConversionError::value_conversion(
                 "timestamp",
-                format!("{s} is out of range for a nanosecond timestamp"),
+                "value is out of range for a nanosecond timestamp",
             )
         })
     }
@@ -348,7 +321,7 @@ impl TimestampNanosecondBuilderWrapper {
             }
             other => Err(crate::ArrowConversionError::value_conversion(
                 "timestamp",
-                format!("expected timestamp type, got {other:?}"),
+                format!("expected timestamp type, got {}", value_kind(other)),
             )),
         }
     }
@@ -812,5 +785,36 @@ mod tests {
                 .unwrap(),
             expected
         );
+    }
+
+    #[test]
+    fn test_parse_errors_do_not_echo_the_input() {
+        let date = Date32BuilderWrapper::parse_date_string;
+        let time = Time64NanosecondBuilderWrapper::parse_time_string;
+        let timestamp = TimestampNanosecondBuilderWrapper::parse_datetime_string;
+        let errors = [
+            date("secret").unwrap_err(),
+            date("secret-01-01").unwrap_err(),
+            date("2024-secret-01").unwrap_err(),
+            date("2024-01-secret").unwrap_err(),
+            time("secret").unwrap_err(),
+            time("secret:00:00").unwrap_err(),
+            time("00:secret:00").unwrap_err(),
+            time("00:00:secret").unwrap_err(),
+            timestamp("secret").unwrap_err(),
+            timestamp("secretTsecret").unwrap_err(),
+            timestamp("secret-01-01T00:00:00").unwrap_err(),
+            timestamp("2024-secret-01T00:00:00").unwrap_err(),
+            timestamp("2024-01-secretT00:00:00").unwrap_err(),
+            timestamp("2024-01-01Tsecret").unwrap_err(),
+            timestamp("2024-01-01Tsecret:00:00").unwrap_err(),
+            timestamp("2024-01-01T00:secret:00").unwrap_err(),
+            timestamp("2024-01-01T00:00:secret").unwrap_err(),
+        ];
+        for error in errors {
+            assert!(!error.to_string().contains("secret"), "{error}");
+        }
+        let error = timestamp("9999-12-31T00:00:00").unwrap_err();
+        assert!(!error.to_string().contains("9999"), "{error}");
     }
 }

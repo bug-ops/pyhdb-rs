@@ -70,7 +70,7 @@ impl OidcConfig {
             client_id: ClientId::new(client_id.to_string()),
             client_secret: None,
             audience: vec![],
-            clock_skew: Duration::from_secs(60),
+            clock_skew: Duration::from_mins(1),
             verify_nonce: false,
         })
     }
@@ -107,8 +107,8 @@ impl OidcConfig {
             jwks_uri: None,
             clock_skew: self.clock_skew,
             hs_secret: None,
-            jwks_cache_ttl: Duration::from_secs(3600),
-            jwks_refresh_interval: Duration::from_secs(300),
+            jwks_cache_ttl: Duration::from_hours(1),
+            jwks_refresh_interval: Duration::from_mins(5),
         }
     }
 }

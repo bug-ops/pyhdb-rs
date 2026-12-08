@@ -4,7 +4,6 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
 
 use pyo3::prelude::*;
 
@@ -17,7 +16,7 @@ use crate::reader::PyRecordBatchReader;
 use crate::runtime::blocking;
 use crate::session::{self, OpenResult, Session};
 use crate::types::prepared_cache::CacheStatistics;
-use crate::utils::{VALIDATION_QUERY, validate_non_negative_f64, validate_positive_u32};
+use crate::utils::{VALIDATION_QUERY, parse_timeout_secs, validate_positive_u32};
 
 /// Python-exposed cache statistics.
 #[pyclass(name = "CacheStats", module = "pyhdb_rs._core", frozen)]
@@ -242,10 +241,9 @@ impl PyConnection {
     ///     `OperationalError`: If connection is closed
     #[setter]
     fn set_read_timeout(&self, py: Python<'_>, value: Option<f64>) -> PyResult<()> {
-        validate_non_negative_f64(value, "read_timeout")?;
+        let timeout = parse_timeout_secs(value, "read_timeout")?;
         let connection = self.session.connection()?;
-        let duration = value.filter(|&v| v > 0.0).map(Duration::from_secs_f64);
-        blocking(py, connection.set_read_timeout(duration)).map_err(PyHdbError::from)?;
+        blocking(py, connection.set_read_timeout(timeout)).map_err(PyHdbError::from)?;
         Ok(())
     }
 

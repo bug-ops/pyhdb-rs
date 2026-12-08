@@ -76,16 +76,35 @@ fn process_results(result_set: hdbconnect::ResultSet) -> Result<()> {
 ### Schema mapping
 
 ```rust,ignore
-use hdbconnect_arrow::{hana_type_to_arrow, hana_field_to_arrow};
+use hdbconnect_arrow::{FloatingDecimalType, SchemaMapper, hana_type_to_arrow};
 use hdbconnect::TypeId;
 
 // Convert individual types
-let arrow_type = hana_type_to_arrow(TypeId::DECIMAL, Some(18), Some(2));
+let arrow_type = hana_type_to_arrow(
+    TypeId::DECIMAL,
+    Some(18),
+    Some(2),
+    FloatingDecimalType::default(),
+);
 // Returns: DataType::Decimal128(18, 2)
 
-// Convert entire field metadata
-let arrow_field = hana_field_to_arrow(&hana_field_metadata);
+// Map a whole result set
+let schema = SchemaMapper::from_result_set(&result_set, FloatingDecimalType::default());
 ```
+
+### Decimal options
+
+Floating `DECIMAL` columns map to `Decimal256(76,38)` by default. To get `Decimal128(38,s)`, pass the type to the schema mapping. To round values finer than the column scale instead of failing, set `DecimalRounding::HalfEven` on the `BatchConfig`:
+
+```rust,ignore
+use hdbconnect_arrow::{BatchConfig, DecimalRounding, FloatingDecimalType, SchemaMapper};
+
+let floating = FloatingDecimalType::decimal128(6)?;
+let schema = SchemaMapper::schema_ref_from_result_set(&result_set, floating);
+let config = BatchConfig::default().decimal_rounding(DecimalRounding::HalfEven);
+```
+
+The column types come from the schema: setting `BatchConfig::floating_decimal` alone does not change them.
 
 ### Custom batch size
 
@@ -256,7 +275,7 @@ hdbconnect-arrow = { version = "0.5", features = ["test-utils", "profiling"] }
 | REAL | Float32 | |
 | DOUBLE | Float64 | |
 | DECIMAL(p,s), FIXED8/12/16 | Decimal128(p,s) | |
-| DECIMAL, SMALLDECIMAL (floating) | Decimal256(76,38) | Not readable by Polars; `CAST` to `DECIMAL(p,s)` |
+| DECIMAL, SMALLDECIMAL (floating) | Decimal256(76,38) | Default is not readable by Polars; `Decimal128(38,s)` on request |
 | CHAR, VARCHAR, NCHAR, NVARCHAR, NSTRING | Utf8 | |
 | BINARY, VARBINARY, BSTRING | Binary | |
 | CLOB, NCLOB | LargeUtf8 | Large text |
@@ -267,7 +286,7 @@ hdbconnect-arrow = { version = "0.5", features = ["test-utils", "profiling"] }
 | BOOLEAN | Boolean | |
 | GEOMETRY, POINT | Binary | WKB format |
 
-Conversions are exact or fail: a decimal that does not fit the column's precision and scale, or a non-string value in a string column, returns an error.
+By default, conversions are exact or fail: a decimal that does not fit the column's precision and scale, or a non-string value in a string column, returns an error.
 
 </details>
 

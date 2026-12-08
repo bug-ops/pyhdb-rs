@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`pyhdb-rs`**: `executemany_arrow` on sync and async cursors for bulk DML from Arrow, Polars and pandas data; integer columns are refused for date/time parameters, and integer or float values reach `DOUBLE`/`REAL` only when exact (#374)
+- **`hdbconnect-arrow`**, **`pyhdb-rs`**: opt-in floating `DECIMAL` to `Decimal128` mapping and half-even `DECIMAL` rounding (#374)
+- **Tests/CI**: floating `DECIMAL` benchmark and a zizmor workflow check (#374)
 - **Docs**: draft specification set in `specs/` covering all three crates and planned features (#315)
 - **Tests/CI**: in-repo HANA stand-in with end-to-end tests of the wheel and the MCP server, and an MCP image build job (#336)
 - **`pyhdb-rs`**: async cursor and `execute_arrow` accept parameters; async `executemany`; `ArrowConfig(max_lob_bytes=...)`; `CursorHoldability`, `ConnectionStatistics`, `CacheStats` exports (#358)
@@ -17,6 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **BREAKING** **`hdbconnect-arrow`**: `BatchConfig::coerce_types` removed; schema mapping functions and `FieldMetadataExt` take a `FloatingDecimalType` (#374)
+- **BREAKING** **`pyhdb-rs`**: `connection_timeout(0)` and sub-nanosecond `read_timeout` are rejected; `read_timeout=0` reads back as `None` (#374)
+- **BREAKING** **`hdbconnect-mcp`**: `CacheNamespace` has a new `SchemaList` variant (#374)
+- **`pyhdb-rs`**: all extras require `pyarrow>=22.0` (#374)
+- **CI**: hardened GitHub workflows (#374)
 - **CI**: skip lint, build and test jobs for documentation-only changes (#315)
 - **BREAKING** **`hdbconnect-mcp`**: `JwtValidator::new` now returns `Result` and rejects an empty HS secret (`jsonwebtoken` 11.1 → 12.0) (#241)
 - **BREAKING** **`hdbconnect-arrow`**: `FIXED8/12/16` columns map to `Decimal128(p,s)` instead of `FixedSizeBinary` (#336)
@@ -42,6 +50,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`pyhdb-rs`**: pooled connections restore driver settings before reuse and are discarded after client info changes (#374)
+- **`pyhdb-rs`**: `connection_timeout` bounds the whole pool acquisition; invalid `read_timeout` raises `ProgrammingError` instead of panicking (#374)
+- **`hdbconnect-arrow`**: conversion errors no longer include row values; `TypeCategory` classifies `NSTRING`, `BSTRING` and `BINTEXT` (#374)
+- **`hdbconnect-mcp`**: fetch size follows the row limit; `list_schemas` is cached; a timed-out or interrupted `call_procedure` outside a transaction reports an unknown outcome (#374)
 - **`hdbconnect-arrow`**: CLOB, NCLOB and BLOB values convert; out-of-range timestamps return an error instead of overflowing (#336)
 - **`pyhdb-rs`**: no process abort on parameterized execution or object teardown; DML/DDL and binary parameters work (#336)
 - **`pyhdb-rs`**: `execute_arrow` streams and propagates fetch errors; a failed `execute` no longer leaves previous rows (#336)

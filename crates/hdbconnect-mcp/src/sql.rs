@@ -330,7 +330,7 @@ mod tests {
     fn read_only_rejects_sql_without_a_statement() {
         for sql in ["", "  \n ", ";", "-- note", "/* note */"] {
             let result = Script::parse(sql).unwrap().require_read_only();
-            assert!(matches!(result, Err(Error::InvalidStatement(_))), "{sql:?}");
+            assert_matches!(result, Err(Error::InvalidStatement(_)), "{sql:?}");
         }
     }
 
