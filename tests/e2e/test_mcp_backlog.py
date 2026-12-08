@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import signal
 import time
 from typing import TYPE_CHECKING, Any
@@ -186,3 +187,112 @@ def test_boolean_procedure_parameter_is_bound_as_boolean(
     with mcp(tmp_path, *PROCEDURE_FLAGS, HANA_URL=standin.url) as client:
         client.result("call_procedure", procedure="FLAG", parameters={"enabled": value})
     assert [e["parameters"] for e in standin.executions() if "FLAG" in e["sql"]] == [[value]]
+
+
+@pytest.mark.parametrize(
+    ("parameters", "name"),
+    [
+        ({"VALUE": 1e39, "RATIO": 1}, "VALUE"),
+        ({"VALUE": "-1e39", "RATIO": 1}, "VALUE"),
+        ({"VALUE": 1, "RATIO": "1e309"}, "RATIO"),
+    ],
+)
+def test_out_of_range_float_parameter_is_refused(
+    standin: Server, tmp_path: Path, parameters: dict[str, object], name: str
+) -> None:
+    with mcp(tmp_path, *PROCEDURE_FLAGS, HANA_URL=standin.url) as client:
+        reply = client.call("call_procedure", procedure="REALPARAM", parameters=parameters)
+    message = error_message(reply)
+    assert f"parameter {name}" in message and "out of range" in message, message
+    assert not [e for e in standin.executions() if e["sql"].startswith("CALL")]
+
+
+def test_spelled_infinity_and_nan_are_bound_as_floats(standin: Server, tmp_path: Path) -> None:
+    with mcp(tmp_path, *PROCEDURE_FLAGS, HANA_URL=standin.url) as client:
+        client.result(
+            "call_procedure", procedure="REALPARAM", parameters={"VALUE": "-inf", "RATIO": "NaN"}
+        )
+    [[value, ratio]] = [
+        e["parameters"] for e in standin.executions() if e["sql"].startswith("CALL")
+    ]
+    assert value == -math.inf and math.isnan(ratio)
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        ("INSERT INTO STALL_RESET VALUES (FAIL_QUERY)", "stand-in failure"),
+        ("UPDATE STALL_RESET SET A = AFFECT_5 WHERE B = 1", "limit"),
+    ],
+    ids=["error", "row-limit"],
+)
+def test_timed_out_dml_rollback_is_bounded_and_its_session_discarded(
+    standin: Server, tmp_path: Path, sql: str, expected: str
+) -> None:
+    flags = (*DML_FLAGS, "--dml-max-rows", "2", "--query-timeout", "1")
+    with mcp(tmp_path, *flags, HANA_URL=standin.url) as client:
+        started = time.monotonic()
+        message = error_message(client.call("execute_dml", sql=sql))
+        assert time.monotonic() - started < 5
+        client.result("ping")
+    assert expected in message, message
+    requests = [e for e in standin.entries() if e["event"] == "request" and e["sql"]]
+    stalled = next(e["session"] for e in requests if e["sql"] == sql)
+    assert requests[-1]["session"] != stalled, requests
+    assert requests[-1]["autocommit"], requests
+
+
+@pytest.mark.parametrize(
+    ("procedure", "parameters", "name"),
+    [
+        ("DECPARAM", {"AMOUNT": "1e7000"}, "AMOUNT"),
+        ("DECPARAM", {"AMOUNT": "7" * 34}, "AMOUNT"),
+        ("DECPARAM", {"AMOUNT": str(2**112)}, "AMOUNT"),
+        ("FIXEDPARAM", {"F8": "1e17", "F12": 1, "F16": 1}, "F8"),
+        ("FIXEDPARAM", {"F8": 1, "F12": str(2**95), "F16": 1}, "F12"),
+        ("FIXEDPARAM", {"F8": 1, "F12": 1, "F16": "1e37"}, "F16"),
+    ],
+)
+def test_unsendable_decimal_parameter_is_refused_and_the_session_kept(
+    standin: Server,
+    tmp_path: Path,
+    procedure: str,
+    parameters: dict[str, object],
+    name: str,
+) -> None:
+    with mcp(tmp_path, *PROCEDURE_FLAGS, "--pool-size", "1", HANA_URL=standin.url) as client:
+        reply = client.call("call_procedure", procedure=procedure, parameters=parameters)
+        client.result("ping")
+    message = error_message(reply)
+    assert f"parameter {name}:" in message and "DECIMAL parameter" in message, message
+    assert "committed" not in message, message
+    assert not [e for e in standin.executions() if e["sql"].startswith("CALL")]
+    assert len([e for e in standin.entries() if e["event"] == "login"]) == 1
+
+
+def test_largest_intact_decimal_mantissa_is_bound_unchanged(
+    standin: Server, tmp_path: Path
+) -> None:
+    value = str(2**112 - 1)
+    with mcp(tmp_path, *PROCEDURE_FLAGS, HANA_URL=standin.url) as client:
+        client.result("call_procedure", procedure="DECPARAM", parameters={"AMOUNT": value})
+    sent = [e["parameters"] for e in standin.executions() if e["sql"].startswith("CALL")]
+    assert sent == [[value]]
+
+
+def test_long_decimal_is_truncated_to_the_digits_that_arrive(
+    standin: Server, tmp_path: Path
+) -> None:
+    tenth = "0.1000000000000000055511151231257827021181583404541015625"
+    with mcp(tmp_path, *PROCEDURE_FLAGS, HANA_URL=standin.url) as client:
+        client.result("call_procedure", procedure="DECPARAM", parameters={"AMOUNT": tenth})
+    sent = [e["parameters"] for e in standin.executions() if e["sql"].startswith("CALL")]
+    assert sent == [["0.1000000000000000055511151231257827"]]
+
+
+def test_decimal_cut_off_to_zero_is_bound_as_zero(standin: Server, tmp_path: Path) -> None:
+    parameters = {"F8": "1e-100", "F12": 1, "F16": 1}
+    with mcp(tmp_path, *PROCEDURE_FLAGS, HANA_URL=standin.url) as client:
+        client.result("call_procedure", procedure="FIXEDPARAM", parameters=parameters)
+    sent = [e["parameters"] for e in standin.executions() if e["sql"].startswith("CALL")]
+    assert sent == [["0", "100", "100"]]

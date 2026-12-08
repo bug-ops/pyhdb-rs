@@ -215,6 +215,13 @@ impl ServerHandler {
         conn.run(self.query_guard.execute(conn.commit())).await
     }
 
+    /// Roll back under the query timeout; unless it succeeds the lease is not reused.
+    async fn rollback(&self, conn: &mut SessionLease) -> crate::Result<()> {
+        conn.run(self.query_guard.execute(conn.rollback())).await?;
+        conn.end_transaction().await;
+        Ok(())
+    }
+
     /// Everything up to sending the `CALL`; a failure here has run nothing.
     async fn prepare_call(
         &self,
@@ -610,15 +617,13 @@ impl ServerHandler {
             // closes the session, which ends the transaction.
             Err(e @ Error::QueryTimeout(_)) => return Err(ErrorData::from(e)),
             Err(e) => {
-                // Rollback on error and re-enable auto-commit
-                match conn.rollback().await {
-                    Ok(()) => conn.end_transaction().await,
-                    Err(rollback_err) => tracing::warn!(
+                if let Err(rollback_err) = self.rollback(&mut conn).await {
+                    tracing::warn!(
                         tool = "execute_dml",
                         operation = %operation,
                         error = %rollback_err,
                         "Failed to rollback after DML error (in error recovery path)"
-                    ),
+                    );
                 }
                 return Err(ErrorData::from(e));
             }
@@ -631,8 +636,14 @@ impl ServerHandler {
             && affected_rows_u64 > u64::from(limit.get())
         {
             // ROLLBACK: limit exceeded
-            match conn.rollback().await {
-                Ok(()) => conn.end_transaction().await,
+            match self.rollback(&mut conn).await {
+                Ok(()) => tracing::warn!(
+                    tool = "execute_dml",
+                    operation = %operation,
+                    affected_rows = affected_rows,
+                    limit = limit.get(),
+                    "Row limit exceeded, operation rolled back"
+                ),
                 Err(e) => tracing::error!(
                     tool = "execute_dml",
                     operation = %operation,
@@ -642,14 +653,6 @@ impl ServerHandler {
                     "Failed to rollback after row limit exceeded"
                 ),
             }
-
-            tracing::warn!(
-                tool = "execute_dml",
-                operation = %operation,
-                affected_rows = affected_rows,
-                limit = limit.get(),
-                "Row limit exceeded, operation rolled back"
-            );
 
             return Err(ErrorData::from(Error::DmlRowLimitExceeded {
                 actual: affected_rows_u64,

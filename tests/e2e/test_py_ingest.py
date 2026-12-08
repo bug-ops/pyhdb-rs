@@ -449,3 +449,179 @@ def test_conversion_refusals_name_the_executemany_row(
         """,
     )
     assert not standin.executions()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_a_number_out_of_decimal_range_is_refused_and_the_connection_stays_usable(
+    standin: Server, asynchronous: bool
+) -> None:
+    run(
+        standin.url,
+        f"""
+        import asyncio
+        import pyhdb_rs.aio
+
+        sql = "INSERT INTO MIXPARAM VALUES (?,?,?)"
+        huge, fine = Decimal("1e7000"), ["a", 1.0, Decimal("1.5")]
+        column = pa.array([str(huge)])
+        data = pa.table({{"s": ["a"], "d": [1.0], "n": column}})
+        calls = (
+            ("parameter 3", lambda cur: cur.execute(sql, ["a", 1.0, huge])),
+            ("row 2: parameter 3", lambda cur: cur.executemany(sql, [fine, ["a", 1.0, huge]])),
+            ('row 1: column "n"', lambda cur: cur.executemany_arrow(sql, data)),
+        )
+
+        def check(named, error):
+            assert str(error).startswith(named) and "out of range" in str(error), error
+
+        async def main():
+            async with await pyhdb_rs.aio.connect(URL) as conn:
+                cur = conn.cursor()
+                for named, call in calls:
+                    try:
+                        await call(cur)
+                    except pyhdb_rs.DataError as e:
+                        check(named, e)
+                    else:
+                        raise AssertionError(named)
+                await cur.execute(sql, fine)
+
+        if {asynchronous}:
+            asyncio.run(main())
+        else:
+            cur = pyhdb_rs.connect(URL).cursor()
+            for named, call in calls:
+                try:
+                    call(cur)
+                except pyhdb_rs.DataError as e:
+                    check(named, e)
+                else:
+                    raise AssertionError(named)
+            cur.execute(sql, fine)
+        """,
+    )
+    assert [e["parameters"] for e in standin.executions()] == [["a", 1.0, "1.5"]]
+
+
+@pytest.mark.parametrize("bad", ["1.5, 0.1", "'1.5', 'abc'"])
+def test_arrow_refusals_name_the_row_over_the_whole_input(standin: Server, bad: str) -> None:
+    run(
+        standin.url,
+        f"""
+        # The stand-in does not decompress requests.
+        cur = pyhdb_rs.connect(URL + "?no_compression").cursor()
+        good, failing = {bad}
+        data = pa.table({{"a": pa.chunked_array([[good] * 10_001, [good, failing]])}})
+        try:
+            cur.executemany_arrow("INSERT INTO REALPARAM VALUES (?)", data)
+        except pyhdb_rs.DataError as e:
+            assert str(e).startswith('row 10003: column "a": '), e
+            assert "abc" not in str(e), e
+        else:
+            raise AssertionError("accepted")
+        """,
+    )
+    assert _chunks(standin) == [10_000]
+
+
+def test_float32_reaches_a_character_parameter_with_its_own_digits(standin: Server) -> None:
+    run(
+        standin.url,
+        """
+        cur = pyhdb_rs.connect(URL).cursor()
+        data = pa.table({"s": pa.array([0.1], pa.float32())})
+        cur.executemany_arrow("INSERT INTO MIXPARAM VALUES (?)", data)
+        """,
+    )
+    assert [e["parameters"] for e in standin.executions()] == [["0.1"]]
+
+
+def test_a_number_out_of_fixed_range_is_refused(standin: Server) -> None:
+    run(
+        standin.url,
+        """
+        cur = pyhdb_rs.connect(URL).cursor()
+        sql = "INSERT INTO FIXEDPARAM VALUES (?,?,?)"
+        fine = [Decimal("1.5")] * 3
+        for position, huge in ((1, "1e30"), (2, "1e40"), (3, "1e40"), (2, "1e999999999")):
+            row = list(fine)
+            row[position - 1] = Decimal(huge)
+            try:
+                cur.execute(sql, row)
+            except pyhdb_rs.DataError as e:
+                assert str(e).startswith(f"parameter {position}: "), e
+            else:
+                raise AssertionError(huge)
+        cur.execute(sql, fine)
+        """,
+    )
+    assert [e["parameters"] for e in standin.executions()] == [["150"] * 3]
+
+
+def test_a_decimal_the_driver_would_corrupt_is_refused(standin: Server) -> None:
+    run(
+        standin.url,
+        """
+        cur = pyhdb_rs.connect(URL).cursor()
+        sql = "INSERT INTO MIXPARAM VALUES (?,?,?)"
+        for value in (Decimal("7" * 34), Decimal(2**112), str(2**112)):
+            row = ["a", 1.0, value]
+            data = pa.table({"s": ["a"], "d": [1.0], "n": pa.array([str(value)])})
+            wide = data.set_column(2, "n", pa.array([Decimal(value)], pa.decimal128(38, 0)))
+            for named, call in (
+                ("parameter 3: ", lambda: cur.execute(sql, row)),
+                ("row 1: parameter 3: ", lambda: cur.executemany(sql, [row])),
+                ('row 1: column "n": ', lambda: cur.executemany_arrow(sql, data)),
+                ('row 1: column "n": ', lambda: cur.executemany_arrow(sql, wide)),
+            ):
+                try:
+                    call()
+                except pyhdb_rs.DataError as e:
+                    assert str(e).startswith(named) and "different number" in str(e), e
+                else:
+                    raise AssertionError(value)
+        cur.execute(sql, ["a", 1.0, Decimal(2**112 - 1)])
+        cur.execute(sql, ["a", 1.0, Decimal(0.3)])
+        cur.execute(sql, ["a", 1.0, Decimal(0.1)])
+        cur.executemany(sql, [["a", 1.0, Decimal(0.1)]])
+        text = pa.table({"s": ["a"], "d": [1.0], "n": pa.array([str(Decimal(0.1))])})
+        cur.executemany_arrow(sql, text)
+        """,
+    )
+    assert [e["parameters"][2] for e in standin.executions()] == [
+        str(2**112 - 1),
+        "0.2999999999999999888977697537484345",
+        *["0.1000000000000000055511151231257827"] * 3,
+    ]
+
+
+def test_the_column_the_driver_refuses_is_named(standin: Server) -> None:
+    run(
+        standin.url,
+        """
+        cur = pyhdb_rs.connect(URL).cursor()
+        data = pa.table({"s": ["a"], "d": ["abc"], "n": ["1"]})
+        try:
+            cur.executemany_arrow("INSERT INTO MIXPARAM VALUES (?,?,?)", data)
+        except pyhdb_rs.DataError as e:
+            assert str(e).startswith('row 1: column "d": '), e
+        else:
+            raise AssertionError("accepted")
+        """,
+    )
+    assert not standin.executions()
+
+
+def test_a_very_long_decimal_is_shortened_before_the_driver_parses_it(standin: Server) -> None:
+    run(
+        standin.url,
+        """
+        import time
+
+        cur = pyhdb_rs.connect(URL).cursor()
+        started = time.monotonic()
+        cur.execute("INSERT INTO MIXPARAM VALUES (?,?,?)", ["a", 1.0, "0." + "1" * 400_000])
+        assert time.monotonic() - started < 10
+        """,
+    )
+    assert [e["parameters"][2] for e in standin.executions()] == ["0." + "1" * 34]

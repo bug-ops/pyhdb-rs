@@ -17,7 +17,7 @@ related:
 > [!info] Metadata
 > **Baseline**: version 0.5.0, commit bc9eea8
 > **Evidence**: current behavior below comes from code reading unless an issue states otherwise; no live HANA was available.
-> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA. The backlog sweep delta (`changes/archive/2026-12-07-p0-p3-backlog-sweep.md`) is applied with the same level of evidence, as is the second sweep (`changes/archive/2026-12-08-p1-p4-backlog-sweep.md`) and the third (`changes/archive/2026-12-08-issue-365-backlog-sweep.md`).
+> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA. The backlog sweep delta (`changes/archive/2026-12-07-p0-p3-backlog-sweep.md`) is applied with the same level of evidence, as is the second sweep (`changes/archive/2026-12-08-p1-p4-backlog-sweep.md`) and the third (`changes/archive/2026-12-08-issue-365-backlog-sweep.md`). The parameter range fixes (`changes/archive/2026-12-08-issue-387-binding-and-mcp-fixes.md`) are applied with the same level of evidence.
 
 ## 1. Overview
 
@@ -90,6 +90,12 @@ WHEN a LOB column is converted THE SYSTEM SHALL materialize its full content, an
 WHEN a column type has no mapping THE SYSTEM SHALL report the unsupported type rather than guess one.
 
 **Priority**: should
+
+### FR-008
+
+THE SYSTEM SHALL provide the range checks that parameter binding applies before the driver sees a value: `DecimalParameter` for `DECIMAL` and `FIXED` parameters (accept, replace with zero or a truncated text, or refuse) and `float_text_overflows` for `REAL` and `DOUBLE` text.
+
+**Priority**: must
 
 ## 4. Non-Functional Requirements
 

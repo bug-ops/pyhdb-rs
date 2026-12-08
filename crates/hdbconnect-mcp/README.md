@@ -323,6 +323,8 @@ Execute a stored procedure. Disabled by default — requires `--no-read-only --a
 - `explicit_transaction` (optional) — Disable auto-commit for this call
 - `force` (optional) — Skip the interactive confirmation prompt
 
+**Number limits:** pass `DECIMAL` values and large integers as JSON strings, e.g. `{ "AMOUNT": "12345678901234567890.12" }`. A JSON number with a fraction or exponent, or an integer beyond 64 bits, is rounded before any check and can be accepted with a different value (see [#392](https://github.com/bug-ops/pyhdb-rs/issues/392)). A number out of range for a `REAL`, `DOUBLE` or `DECIMAL` parameter is refused. A `DECIMAL` declared without precision and scale cannot receive every 34 or 35 digit number intact: such a number is refused if it would otherwise be sent exactly, and a longer one, which is cut off anyway, may lose one more digit.
+
 **Unknown outcome:** without `explicit_transaction`, the call runs with auto-commit, so a call reported as failed may still have committed. Every error raised after the `CALL` was sent says so, such as a timeout or an exceeded result set limit. With `explicit_transaction`, the commit must finish within `--query-timeout`, and a commit that fails or times out reports an unknown outcome too. If the call fails after it was sent but before the commit, the error says that the transaction was not committed, but that a procedure that commits itself or runs DDL may have left changes. Check the data before you retry. In addition, a server shutdown reply states that a call that had already started has an unknown outcome.
 
 **Returns** the result sets and the values of `OUT` and `INOUT` parameters:

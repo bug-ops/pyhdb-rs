@@ -18,7 +18,7 @@ related:
 > [!info] Metadata
 > **Baseline**: version 0.5.0, commit bc9eea8
 > **Scope**: `Connection`, `ConnectionBuilder`, `Cursor`, Arrow export, TLS, configuration, exceptions, type stubs.
-> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA. The backlog sweep delta (`changes/archive/2026-12-07-p0-p3-backlog-sweep.md`) is applied with the same level of evidence, as is the second sweep (`changes/archive/2026-12-08-p1-p4-backlog-sweep.md`) and the third (`changes/archive/2026-12-08-issue-365-backlog-sweep.md`).
+> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA. The backlog sweep delta (`changes/archive/2026-12-07-p0-p3-backlog-sweep.md`) is applied with the same level of evidence, as is the second sweep (`changes/archive/2026-12-08-p1-p4-backlog-sweep.md`) and the third (`changes/archive/2026-12-08-issue-365-backlog-sweep.md`). The parameter range fixes (`changes/archive/2026-12-08-issue-387-binding-and-mcp-fixes.md`) are applied with the same level of evidence.
 
 ## 1. Overview
 
@@ -78,7 +78,7 @@ WHEN `executemany` receives a sequence of parameter rows THE SYSTEM SHALL execut
 
 ### FR-005
 
-WHEN parameters are bound THE SYSTEM SHALL preserve `None`, `bool`, `int`, `float`, `str`, `bytes`, `Decimal`, `date`, `time` and `datetime` values exactly, and raise `DataError` for unsupported types or values it cannot represent. `bytearray` is accepted and bound like `bytes`. A timezone-aware `datetime` is converted to UTC. A `time` with microseconds or a time zone raises `DataError`. `execute`, `executemany`, `callproc` and `execute_arrow` parameters, sync and async, are checked against the parameter types of the prepared statement: an `int` for a date, time or timestamp parameter raises `ProgrammingError`; an `int` for a `DOUBLE` parameter, or an `int` or `float` for a `REAL` parameter, that cannot be held exactly raises `DataError`. A `Decimal` or `str` number too large for a `DOUBLE` or `REAL` parameter raises `DataError`; otherwise the driver rounds it to the nearest float (underflow gives zero), and text spelling infinity or NaN is passed on unchanged. A `float` for a `DECIMAL` parameter is sent as the shortest text that reads back as the same float; NaN and infinity raise `DataError`, and a column with a fixed scale cuts off further digits, as for `Decimal` values. A row of `executemany` that is refused, or that the driver rejects while adding it to the batch, sends nothing, and the error names the row.
+WHEN parameters are bound THE SYSTEM SHALL preserve `None`, `bool`, `int`, `float`, `str`, `bytes`, `Decimal`, `date`, `time` and `datetime` values exactly, and raise `DataError` for unsupported types or values it cannot represent. `bytearray` is accepted and bound like `bytes`. A timezone-aware `datetime` is converted to UTC. A `time` with microseconds or a time zone raises `DataError`. `execute`, `executemany`, `callproc` and `execute_arrow` parameters, sync and async, are checked against the parameter types of the prepared statement: an `int` for a date, time or timestamp parameter raises `ProgrammingError`; an `int` for a `DOUBLE` parameter, or an `int` or `float` for a `REAL` parameter, that cannot be held exactly raises `DataError`. A `Decimal` or `str` number too large for a `DOUBLE` or `REAL` parameter raises `DataError`; otherwise the driver rounds it to the nearest float (underflow gives zero), and text spelling infinity or NaN is passed on unchanged. A `float` for a `DECIMAL` parameter is sent as the shortest text that reads back as the same float; NaN and infinity raise `DataError`, and a column with a fixed scale cuts off further digits, as for `Decimal` values. A number out of range for a `DECIMAL` or `FIXED` parameter raises `DataError`. A floating `DECIMAL` cannot receive every 34 or 35 digit number intact: such a number raises `DataError` if it would otherwise be sent exactly, and a longer one, which is cut off anyway, may lose one more digit. A row of `executemany` that is refused, or that the driver rejects while adding it to the batch, sends nothing, and the error names the row.
 
 **Priority**: must
 
@@ -150,6 +150,8 @@ WHEN `Cursor.executemany_arrow(sql, data)` is called with tabular Arrow data (`_
 - Rows are collected across input batches into chunks of at most 10,000 rows or 16 MiB of converted values, counting per-value and per-row overhead; a larger row is sent alone. The stream is read with the GIL released. Strings and bytes bound to LOB parameters are sent inline.
 - The caller's autocommit applies: under autocommit each chunk commits on its own. A failure in a later chunk leaves earlier chunks applied (committed under autocommit).
 - A float column bound to a `DECIMAL` parameter follows the FR-005 rule; a Float32 value keeps single precision. The 16 MiB chunk limit counts the values as they are bound.
+- A Float32 column bound to a `VARCHAR`, `NVARCHAR`, `TEXT` or `SHORTTEXT` parameter is written with its shortest single-precision text. The FR-005 `DECIMAL` limits apply to every column bound to `DECIMAL`. Variable-length values are bounds- and UTF-8-checked again when read.
+- A value refused while rows are converted or added names its row, counted from 1 over the whole input, and its column where it can be determined.
 - Empty data sends nothing, sets `rowcount` to 0 and does not check the column count.
 
 | Arrow type | Bound as |
@@ -209,10 +211,7 @@ See [[nfr]]; in particular NFR-REL-001, NFR-PERF-002 and NFR-SEC-001.
 | Post-quantum key exchange with HANA is unverified | NFR-SEC-002 | no live HANA | #353 |
 | PEM anchors rely on a temporary DER directory | FR-002 (workaround) | driver code | #352 |
 | Statement reuse unconfirmed against a real server | FR-013 | stand-in only | #355 |
-| `executemany_arrow` errors do not name the failing row | FR-016 | reproduced on the stand-in | #384 |
-| A Float32 column bound to a character parameter is written with Float64 digits | FR-016 | reproduced on the stand-in | #385 |
-| A very large `Decimal` on a `DECIMAL` parameter is not refused and breaks the connection | FR-005 | reproduced on the stand-in | #387 |
-| Hardening: variable-length Arrow values are read unchecked after validation, so a producer that modifies exported buffers is not detected | FR-016 | security review | #388 |
+| The floating `DECIMAL` digit limit is a workaround for the driver encoder | FR-005 (workaround) | driver code | #394 |
 
 ## 8. Success Criteria
 

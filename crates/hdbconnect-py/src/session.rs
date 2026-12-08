@@ -12,9 +12,7 @@ use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
-use hdbconnect_async::{
-    Connection, HdbResult, HdbReturnValue, ParameterDescriptor, PreparedStatement, ResultSet, Row,
-};
+use hdbconnect_async::{Connection, HdbResult, HdbReturnValue, PreparedStatement, ResultSet, Row};
 use parking_lot::Mutex;
 use tokio::sync::watch;
 
@@ -25,6 +23,7 @@ use crate::tls::TrustDir;
 use crate::types::arrow_params::{ArrowParameterStream, BoundParameterStream};
 use crate::types::params::{ParameterBatch, ParameterRow};
 use crate::types::prepared_cache::{CacheStatistics, PreparedStatementCache, StatementCache};
+use crate::types::target::ParameterType;
 
 /// Most rows one single-row fetch reads, so that most such fetches need not release the GIL.
 const READ_AHEAD: usize = 256;
@@ -481,7 +480,7 @@ impl Session {
                 .statement
                 .parameter_descriptors()
                 .iter_in()
-                .map(ParameterDescriptor::type_id),
+                .map(ParameterType::from),
         );
         let bound = match bound {
             Ok(bound) => bound,
@@ -506,7 +505,7 @@ impl Session {
             .statement
             .parameter_descriptors()
             .iter_in()
-            .map(ParameterDescriptor::type_id)
+            .map(ParameterType::from)
             .collect();
         // A failed row drops the statement together with the rows already added to it.
         for (index, row) in batch.rows().iter().enumerate() {
@@ -544,7 +543,7 @@ impl Session {
                 .statement
                 .parameter_descriptors()
                 .iter_in()
-                .map(ParameterDescriptor::type_id),
+                .map(ParameterType::from),
         );
         let mut stream = match bound {
             Ok(stream) => stream,
@@ -554,6 +553,7 @@ impl Session {
             }
         };
         let mut total = 0_i64;
+        let mut sent = 0_usize;
         loop {
             // Nothing of a refused chunk was added, so the statement stays usable.
             let chunk = match off_runtime(stream, BoundParameterStream::next_chunk).await {
@@ -568,7 +568,16 @@ impl Session {
             };
             let Some(batch) = chunk else { break };
             for row in batch.rows() {
-                checked_out.statement.add_batch(row)?;
+                sent += 1;
+                if let Err(error) = checked_out.statement.add_batch(row) {
+                    let descriptors = checked_out.statement.parameter_descriptors();
+                    let error = PyHdbError::from(error);
+                    return Err(match stream.rejected_column(row, descriptors.iter_in()) {
+                        Some(column) => error.in_column(column),
+                        None => error,
+                    }
+                    .in_row(sent));
+                }
             }
             // The driver holds its own serialized copy of the rows.
             drop(batch);

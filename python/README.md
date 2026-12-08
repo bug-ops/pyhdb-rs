@@ -181,6 +181,8 @@ Parameterized statements are prepared once and cached per connection (16 by defa
 - An integer bound to `DOUBLE`, or an integer or float bound to `REAL`, raises `DataError` if the parameter cannot hold it exactly.
 - A float bound to `DECIMAL` is sent as the shortest text that reads back as the same float, so `0.1` stays `0.1`. NaN and infinity raise `DataError`. A column with a fixed scale cuts off further digits, as it does for `Decimal` values.
 - A `Decimal` or text number too large for `REAL` or `DOUBLE` raises `DataError`. Text that spells infinity or NaN is passed on unchanged.
+- A number out of range for a `DECIMAL` parameter raises `DataError`.
+- A `DECIMAL` declared without precision and scale cannot receive every 34 or 35 digit number intact. Such a number raises `DataError` if it would otherwise be sent exactly. A longer number, which is cut off anyway, may lose one more digit: `Decimal(0.1)` arrives as `0.1000000000000000055511151231257827`.
 
 In `executemany`, a `DataError` or `ProgrammingError` raised while a row is added to the batch names that row (`row N: ...`).
 
@@ -212,7 +214,8 @@ On an async cursor, write `await cursor.executemany_arrow(sql, data)`.
 - **Types:** dictionary columns (pandas `category`, Polars `Categorical` and `Enum`) bind as their values. `Float16` and nested types raise `NotSupportedError`; cast them first. A time with a fraction of a second, or a timestamp finer than 100 ns, raises `DataError`.
 - **Dates and times:** integer columns are refused for date and time parameters.
 - **`DOUBLE` and `REAL`:** an integer or float value that the parameter cannot hold exactly raises `DataError`. Decimal and text values are rounded to the nearest float, and a number too large for the parameter raises `DataError`.
-- **`DECIMAL`:** float columns follow the rule in [Query parameters](#query-parameters). A `Float32` value keeps its single precision (`0.1`, not `0.10000000149011612`).
+- **`DECIMAL`:** float columns follow the rule in [Query parameters](#query-parameters). A `Float32` value keeps its single precision (`0.1`, not `0.10000000149011612`). The range and digit limits in [Query parameters](#query-parameters) apply to every column bound to `DECIMAL`.
+- **Errors:** a value refused while rows are converted or added names its row, counted from 1 over the whole input, and its column (`row 4: column "PRICE": ...`).
 
 ## Connection URL options
 

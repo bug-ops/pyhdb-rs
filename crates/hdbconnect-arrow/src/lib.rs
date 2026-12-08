@@ -62,4 +62,6 @@ pub use traits::sealed::FromHanaValue;
 pub use traits::streaming::{BatchConfig, BatchProcessor, LendingBatchIterator};
 pub use types::arrow::{FieldMetadataExt, hana_field_to_arrow, hana_type_to_arrow};
 pub use types::conversion::TypeCategory;
+pub use types::decimal_parameter::{DecimalBindError, DecimalFit, DecimalParameter};
+pub use types::float_parameter::float_text_overflows;
 pub use types::hana::{DecimalPrecision, DecimalRounding, DecimalScale, FloatingDecimalType};
