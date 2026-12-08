@@ -40,8 +40,11 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-hdbconnect-py = "0.5"
+hdbconnect-py = "0.6"
 ```
+
+> [!NOTE]
+> This crate is not published to crates.io (`publish = false`). To use the driver from Python, install [`pyhdb_rs`](https://pypi.org/project/pyhdb_rs/) from PyPI.
 
 > [!IMPORTANT]
 > Requires Rust 1.96 or later. Uses PyO3 ABI3 for Python 3.12+ compatibility from a single wheel.
@@ -59,6 +62,8 @@ hdbconnect-py = "0.5"
 - `AsyncConnection` — Async database connection
 - `AsyncCursor` — Async query execution
 - `ConnectionPool` — Managed connection pool with configurable size
+
+Both APIs run parameterized statements and `executemany_arrow` bulk DML from Arrow data. TLS uses `rustls` with the `aws-lc-rs` provider and prefers post-quantum key exchange.
 
 ### Exceptions
 
@@ -90,7 +95,7 @@ Enables async/await support with tokio runtime and deadpool connection pool.
 
 ```toml
 [dependencies]
-hdbconnect-py = { version = "0.5", features = ["async"] }
+hdbconnect-py = { version = "0.6", features = ["async"] }
 ```
 
 > [!TIP]

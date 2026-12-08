@@ -26,7 +26,7 @@ graph LR
 
 | Module | Role |
 |--------|------|
-| `types/` | HANA to Arrow type mapping, decimal precision and scale newtypes |
+| `types/` | HANA to Arrow type mapping, decimal precision and scale newtypes, parameter range checks (`DecimalParameter`, `float_text_overflows`) shared by the Python and MCP crates |
 | `schema/` | `SchemaMapper`, `SchemaFromHana` |
 | `builders/` | Sealed per-type builders and dispatch |
 | `conversion/` | `HanaBatchProcessor`, homogeneous-schema fast path |

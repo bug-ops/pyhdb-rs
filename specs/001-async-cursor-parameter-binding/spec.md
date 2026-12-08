@@ -15,15 +15,15 @@ related:
 
 > [!info] Metadata
 > **Priority**: P2, enhancement
-> **Code base**: version 0.5.0, commit bc9eea8
+> **Baseline**: version 0.6.0, commit e4f1339 (implemented; the problem statement describes the behavior before this feature)
 
 ## 1. Overview
 
 ### Problem Statement
 
-Async users, including all `ConnectionPool` users, cannot pass bound values. They must build SQL strings, which invites SQL injection.
+Before this feature, async users, including all `ConnectionPool` users, could not pass bound values. They must build SQL strings, which invites SQL injection.
 
-| API | Current behavior |
+| API | Behavior before this feature |
 |-----|------------------|
 | `AsyncCursor.execute(sql, parameters)` | `NotSupportedError` |
 | `AsyncCursor.callproc(name, parameters)` | `NotSupportedError` |

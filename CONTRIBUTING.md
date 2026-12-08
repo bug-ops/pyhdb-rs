@@ -31,6 +31,7 @@ This project adheres to the Contributor Covenant code of conduct. By participati
 
 - Rust 1.96+ (see `rust-version` in Cargo.toml for MSRV)
 - Python 3.12+
+- [uv](https://docs.astral.sh/uv/) for the Python environment
 - [maturin](https://github.com/PyO3/maturin) for building Python wheels
 - [cargo-nextest](https://nexte.st/) for running tests
 - [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) for security audits
@@ -51,13 +52,10 @@ rustup install nightly
 # Install development tools
 cargo install cargo-nextest cargo-deny cargo-llvm-cov
 
-# Set up Python virtual environment
-cd python
-python -m venv .venv
-source .venv/bin/activate  # On Windows: .venv\Scripts\activate
-
 # Install Python dependencies
-pip install maturin pytest pytest-cov polars pandas pyarrow
+cd python
+uv sync --extra dev --no-install-project
+source .venv/bin/activate  # On Windows: .venv\Scripts\activate
 
 # Build the Python extension in development mode
 maturin develop
@@ -112,9 +110,12 @@ Key style points:
 We use [ruff](https://github.com/astral-sh/ruff) for Python linting and formatting.
 
 ```bash
-# Run ruff
-ruff check python/
-ruff format python/
+# Run from the repository root
+ruff check --config python/ruff.toml python/ tests/
+ruff format --config python/ruff.toml python/ tests/
+
+# Type check
+cd python && mypy pyhdb_rs
 ```
 
 ## Testing
@@ -122,34 +123,53 @@ ruff format python/
 ### Running Tests
 
 ```bash
-# Run all Rust tests
-cargo nextest run --workspace
+# Rust tests (hdbconnect-py is separate: it links libpython)
+cargo nextest run --workspace --all-features --exclude hdbconnect-py
+cargo nextest run -p hdbconnect-py --all-features
 
-# Run tests with all features
-cargo nextest run --workspace --all-features
+# Doc tests
+cargo test --doc -p hdbconnect-arrow
 
-# Run Python tests
-pytest tests/python/ -v
+# Python tests (run from python/, with the extension built)
+cd python && pytest --benchmark-disable
 
-# Run with coverage
-cargo llvm-cov --workspace --all-features
+# Coverage
+cargo llvm-cov --workspace --all-features --exclude hdbconnect-py
 ```
+
+### End-to-end tests
+
+`tests/e2e/` runs the wheel and the MCP server against an in-repository HANA stand-in, so no database is needed. `HDB_MCP_BIN` names the server binary; the main MCP tests are skipped without it.
+
+```bash
+cargo build -p hdbconnect-mcp --all-features
+cd python
+maturin build --out dist
+uv sync --frozen --extra dev --no-install-project
+uv pip install --no-index --find-links dist pyhdb_rs --reinstall-package pyhdb_rs
+PYTHONSAFEPATH=1 HDB_MCP_BIN="$PWD/../target/debug/hdbconnect-mcp" uv run --no-sync pytest ../tests/e2e
+```
+
+The ML-DSA TLS test needs OpenSSL 3.5 or later, both as a CLI and in Python. CI sets `REQUIRE_MLDSA_TLS=1` so that it cannot be skipped there.
 
 ### Property tests and fuzzing
 
 Property tests (`proptest`) run as part of the normal test suite. Fuzz targets live in `fuzz/` and need nightly and `cargo-fuzz`:
 
 ```bash
-cargo +nightly fuzz run sql_guards      # or tool_arguments, connection_url
+cargo +nightly fuzz run sql_guards fuzz/corpus/sql_guards fuzz/seeds/sql_guards
 ```
+
+The other targets are `connection_url`, `tool_arguments` and `json_numbers`. Create the corpus directory first. CI fuzzes each target weekly.
 
 ### Writing Tests
 
 - All new features should include tests
 - Bug fixes should include regression tests
 - Tests should be placed in:
-  - `tests/rust/` for Rust integration tests
+  - `crates/<crate>/tests/` for Rust integration tests
   - `tests/python/` for Python tests
+  - `tests/e2e/` for end-to-end tests against the stand-in
   - Inline `#[cfg(test)]` modules for unit tests
 
 ### Testing with SAP HANA
@@ -160,7 +180,7 @@ Some tests require a HANA instance. Set the connection via environment variable:
 export HANA_TEST_URI="hdbsql://user:pass@host:39017"
 ```
 
-Tests that require HANA are marked with `#[ignore]` by default.
+Python tests that require HANA are skipped when `HANA_TEST_URI` is not set.
 
 ## Pull Request Process
 
@@ -173,9 +193,12 @@ Tests that require HANA are marked with `#[ignore]` by default.
    cargo +nightly fmt --check && \
    cargo clippy --workspace --all-features --all-targets -- -D warnings && \
    cargo check --workspace && \
-   cargo nextest run --workspace && \
+   cargo nextest run --workspace --all-features --exclude hdbconnect-py && \
+   RUSTDOCFLAGS="--deny rustdoc::broken_intra_doc_links" cargo doc --no-deps --workspace && \
    cargo deny check
    ```
+
+   For Python or binding changes, also run the ruff, pytest and end-to-end commands above.
 
 4. **Update documentation**: If your changes affect the public API, update the relevant documentation
 
@@ -191,6 +214,11 @@ Tests that require HANA are marked with `#[ignore]` by default.
 - Include tests for new functionality
 - Update documentation as needed
 - Ensure all CI checks pass
+- Add a `CHANGELOG.md` entry, and mark breaking changes
+
+CI requires the `CI Gate` check. It covers formatting, clippy, ruff, Rust tests on Linux, macOS and Windows, Python 3.12 to 3.14 tests with a type stub check, both end-to-end jobs, the MCP Docker image, the MSRV build and a `zizmor` workflow audit. `cargo deny` and dependency review run in a separate workflow. Documentation-only changes skip most build and test jobs.
+
+Pin GitHub Actions to a full commit SHA with the version in a trailing comment.
 - Respond to review comments promptly
 
 ## Commit Messages

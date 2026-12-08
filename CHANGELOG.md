@@ -7,96 +7,77 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-08
+
+### Breaking Changes
+
+- **`hdbconnect-arrow`**
+  - `FIXED8/12/16` map to `Decimal128`, floating `DECIMAL` to `Decimal256(76,38)` (not readable by Polars, use `CAST`); `BSTRING`/`BINTEXT` map to binary types (#336, #358)
+  - Inexact decimals, non-string values in Utf8 columns or `String::from_hana`, and `TINYINT` above 127 read as `i8` are errors (#358, #382)
+  - Batch processor constructors return `Result`; schema mapping functions and `FieldMetadataExt` take a `FloatingDecimalType` (#358, #374)
+  - Removed `BatchConfig::coerce_types`, `SchemaProfile::analyze` (use `from_kinds`), duplicate builder factories, unused type markers and the `async` feature (#358, #374)
+- **`pyhdb-rs`**
+  - `fetch*` without a result set, and an `int` for a date/time parameter, raise `ProgrammingError` (#336, #382)
+  - Aware `datetime` is converted to UTC; `time` with microseconds or `tzinfo` raises `DataError` (#336)
+  - `float` for `DECIMAL` is sent as shortest round-trip text, NaN/infinity are refused, and out-of-range values for `REAL`/`DOUBLE` raise `DataError` (#389)
+  - Floating `DECIMAL` values the driver would corrupt are refused or truncated by one more digit (#396)
+  - Unknown URL options, out-of-range integers, negative `fetchmany` sizes, `connection_timeout(0)` and sub-nanosecond `read_timeout` are rejected; `read_timeout=0` reads back as `None` (#358, #374)
+  - Stricter procedure names; PEM is validated on construction and the certificate environment variable is read at connection or pool build (#358)
+  - Exceptions follow server error codes, live in module `pyhdb_rs` and pickle; async counters are unsigned; async `fetchmany` takes `size` (#358)
+  - `close()` disconnects and invalidates cursors and readers; pooled connections are reset on return; pool `min_idle` removed (#358)
+  - No async result enters Python after the exit wait; later submissions raise `OperationalError` (#358)
+- **`hdbconnect-mcp`**
+  - Configuration precedence is CLI > environment > file > default; filters merge per field; invalid or incomplete values fail startup; `load_config_from_path` is now `load_config(path)` (#336, #358)
+  - `HANA_USER`/`HANA_PASSWORD` apply to every URL source; `--verbose` wins over `RUST_LOG`; cache backend defaults to memory (#358)
+  - Read-only mode accepts only query statements; callers cannot raise row limits; responses are capped at 8 MiB (#336, #358)
+  - List tools return objects with `truncated`, `QueryResult` gains `truncated`; `describe_table` errors on a missing relation (#336, #358)
+  - `call_procedure` binds by name, returns OUT values and requires every INOUT value; out-of-range `DECIMAL`/`FIXED` values are refused (#358, #396)
+  - JSON numbers that cannot be parsed exactly are refused; send them as strings (#405)
+  - `JwtValidator::new` returns `Result` and rejects an empty HS secret; `aud` is required when configured, `nbf` is enforced, non-`sig` JWKS keys are ignored, `JwksCache::get_key` is private (#241, #405)
+  - Public error, identifier, DML, cache and server APIs are typed; `CacheNamespace` gains `SchemaList`; `/admin/reload` and runtime config removed (#358, #374)
+
 ### Added
 
-- **`hdbconnect-mcp`**: the `auth` library API (`JwtValidator`) verifies ML-DSA-44/65/87 tokens (JWK `kty: AKP`) (#405)
-- **Tests/CI**: end-to-end TLS case with an ML-DSA-65 certificate chain (#405)
-- **`hdbconnect-arrow`**: `DecimalParameter` range check and `float_text_overflows` for bound values; `bigdecimal` is now a mandatory dependency (#396)
-- **`pyhdb-rs`**: `executemany_arrow` accepts dictionary-encoded columns (#382)
-- **`pyhdb-rs`**: `executemany_arrow` on sync and async cursors for bulk DML from Arrow, Polars and pandas data; integer columns are refused for date/time parameters, and integer or float values reach `DOUBLE`/`REAL` only when exact (#374)
-- **`hdbconnect-arrow`**, **`pyhdb-rs`**: opt-in floating `DECIMAL` to `Decimal128` mapping and half-even `DECIMAL` rounding (#374)
-- **Tests/CI**: floating `DECIMAL` benchmark and a zizmor workflow check (#374)
-- **Docs**: draft specification set in `specs/` covering all three crates and planned features (#315)
-- **Tests/CI**: in-repo HANA stand-in with end-to-end tests of the wheel and the MCP server, and an MCP image build job (#336)
-- **`pyhdb-rs`**: async cursor and `execute_arrow` accept parameters; async `executemany`; `ArrowConfig(max_lob_bytes=...)`; `CursorHoldability`, `ConnectionStatistics`, `CacheStats` exports (#358)
-- **`hdbconnect-mcp`**: `list_schemas`, views in discovery tools, tool annotations and output schemas, `MCP_HTTP_ALLOWED_HOSTS`, PS256/384/512 and EdDSA keys (#358)
-- **Tests/CI**: lint gates for unsafe and unwrap/expect, property tests and scheduled fuzzing, end-to-end tests of a release wheel (#358)
+- **`hdbconnect-arrow`**: opt-in floating `DECIMAL` to `Decimal128` mapping and half-even rounding; `DecimalParameter` and `float_text_overflows` range checks (`bigdecimal` is now mandatory) (#374, #396)
+- **`pyhdb-rs`**
+  - `executemany_arrow` for bulk DML from Arrow, Polars and pandas, including dictionary-encoded columns (#374, #382)
+  - Parameters for the async cursor and `execute_arrow`; async `executemany`; `ArrowConfig(max_lob_bytes=...)`; `CursorHoldability`, `ConnectionStatistics`, `CacheStats` exports (#358)
+  - Opt-in floating `DECIMAL` mapping and half-even rounding (#374)
+- **`hdbconnect-mcp`**: `list_schemas`, views in discovery tools, tool annotations and output schemas, `MCP_HTTP_ALLOWED_HOSTS`, PS256/384/512, EdDSA and ML-DSA-44/65/87 token keys (#358, #405)
+- **Docs**: specification set in `specs/` (#315)
+- **Tests/CI**: HANA stand-in with end-to-end tests (including ML-DSA TLS), MCP image build, property tests, fuzzing, benchmarks and lint gates (#336, #358, #374, #405)
 
 ### Changed
 
-- **BREAKING** **`hdbconnect-mcp`**: a request with a JSON number that cannot be parsed without changing its value is refused; send such values as strings (#405)
-- **BREAKING** **`hdbconnect-mcp`**: `JwtValidator` with an audience configured rejects tokens without `aud`; `nbf` is enforced; `JwksCache::get_key` is no longer public (#405)
-- **BREAKING** **`hdbconnect-mcp`**: JWKS keys whose `use` is not `sig` are ignored, including classical keys (#405)
-- **BREAKING** **`pyhdb-rs`**: a `float` for a `DECIMAL` parameter is sent as its shortest round-trip text and NaN/infinity are refused; out-of-range `Decimal`/text for `REAL`/`DOUBLE` raises `DataError` (#389)
-- **BREAKING** **`pyhdb-rs`**: an `int` for a date/time parameter raises `ProgrammingError`; the `CursorHoldability` stub is no longer an `IntEnum` (#382)
-- **BREAKING** **`hdbconnect-arrow`**: `BatchConfig::floating_decimal` removed; `String::from_hana` rejects non-string values (#382)
-- **`pyhdb-rs`**: `executemany_arrow` chunk budget counts per-value overhead (#382)
-- **CI**: Dependabot cooldown and zizmor scan of `dependabot.yml` (#382)
-- **BREAKING** **`hdbconnect-arrow`**: `BatchConfig::coerce_types` removed; schema mapping functions and `FieldMetadataExt` take a `FloatingDecimalType` (#374)
-- **BREAKING** **`pyhdb-rs`**: `connection_timeout(0)` and sub-nanosecond `read_timeout` are rejected; `read_timeout=0` reads back as `None` (#374)
-- **BREAKING** **`hdbconnect-mcp`**: `CacheNamespace` has a new `SchemaList` variant (#374)
 - **`pyhdb-rs`**: all extras require `pyarrow>=22.0` (#374)
-- **CI**: hardened GitHub workflows (#374)
-- **CI**: skip lint, build and test jobs for documentation-only changes (#315)
-- **BREAKING** **`hdbconnect-mcp`**: `JwtValidator::new` now returns `Result` and rejects an empty HS secret (`jsonwebtoken` 11.1 → 12.0) (#241)
-- **BREAKING** **`hdbconnect-arrow`**: `FIXED8/12/16` columns map to `Decimal128(p,s)` instead of `FixedSizeBinary` (#336)
-- **BREAKING** **`pyhdb-rs`**: `fetchone`/`fetchmany`/`fetchall` without a result set raise `ProgrammingError` (#336)
-- **BREAKING** **`pyhdb-rs`**: aware `datetime` parameters are converted to UTC; `time` with microseconds or `tzinfo` raises `DataError` (#336)
-- **BREAKING** **`hdbconnect-mcp`**: `load_config_from_path` is replaced by `load_config(path)` (#336)
-- **BREAKING** **`hdbconnect-mcp`**: configuration precedence is CLI flag > environment > config file > default (#336)
-- **BREAKING** **`hdbconnect-mcp`**: schema filter settings are merged per field across layers; an incomplete filter configuration fails startup (#336)
-- **BREAKING** **`hdbconnect-mcp`**: `QueryResult` has a new `truncated` field; responses are capped at 8 MiB (#336)
-- **BREAKING** **`hdbconnect-arrow`**: floating `DECIMAL` maps to `Decimal256(76,38)` (not readable by Polars, use `CAST`); inexact decimals are errors (#358)
-- **BREAKING** **`hdbconnect-arrow`**: batch processor constructors return `Result`; non-string values in Utf8 columns are errors; `BSTRING`/`BINTEXT` map to binary types (#358)
-- **BREAKING** **`hdbconnect-arrow`**: removed duplicate builder factory APIs, unused type markers and the `async` feature; `SchemaProfile::analyze` replaced by `from_kinds`; `TINYINT` above 127 read as `i8` is an error (#358)
-- **BREAKING** **`pyhdb-rs`**: unknown URL options, out-of-range integers and negative `fetchmany` sizes raise DB-API errors; stricter procedure names; PEM is validated on construction and the certificate environment variable is read at connection or pool build (#358)
-- **BREAKING** **`pyhdb-rs`**: exception classes follow server error codes, live in module `pyhdb_rs` and pickle; async connection counters are unsigned; async `fetchmany` takes `size` (#358)
-- **BREAKING** **`pyhdb-rs`**: `close()` disconnects and invalidates cursors and readers; pooled connections are reset on return and invalidate their readers; pool `min_idle` removed (#358)
-- **BREAKING** **`pyhdb-rs`**: no async result enters Python after the exit wait; later submissions raise `OperationalError` (#358)
-- **BREAKING** **`hdbconnect-mcp`**: list tools return objects with `truncated`; `call_procedure` binds by name, returns OUT values and requires a value for every INOUT parameter; callers cannot raise row limits; `describe_table` errors on a missing relation (#358)
-- **BREAKING** **`hdbconnect-mcp`**: read-only mode accepts only query statements (#358)
-- **BREAKING** **`hdbconnect-mcp`**: invalid option values fail startup; `HANA_USER`/`HANA_PASSWORD` apply to every URL source; `--verbose` wins over `RUST_LOG`; cache backend defaults to memory (#358)
-- **BREAKING** **`hdbconnect-mcp`**: public error, identifier, DML, cache and server APIs are typed; `/admin/reload` and runtime config removed (#358)
 - **Build**: release profile unwinds on panic (#358)
-- **CI**: actions pinned to commit SHAs; Labeler and Dependabot auto-merge run on `pull_request`; Python tests use the built wheel; clippy covers all targets (#358)
+- **Dependencies**: `metrics` 0.25, `metrics-exporter-prometheus` 0.19, `jsonwebtoken` 12 (#241, #244, #245)
+- **CI**: hardened workflows with SHA-pinned actions, zizmor and Dependabot cooldown; docs-only changes skip build and test jobs (#315, #358, #374, #382)
 
 ### Fixed
 
-- **`hdbconnect-mcp`**: a request with a number beyond the `f64` range is answered instead of dropped (#405)
-- **BREAKING** **`pyhdb-rs`**, **`hdbconnect-mcp`**: floating `DECIMAL` values the driver would silently corrupt are refused (exact 34-35 digit inputs) or truncated by one more digit (longer inputs), and MCP `call_procedure` refuses out-of-range `DECIMAL`/`FIXED` values (#396)
-- **`pyhdb-rs`**, **`hdbconnect-mcp`**: very long numbers bound to `DECIMAL` parameters are processed in linear time (#396)
-- **`pyhdb-rs`**: values out of range for `DECIMAL`/`FIXED` parameters raise `DataError` instead of breaking the connection (#396)
-- **`pyhdb-rs`**: `executemany_arrow` errors name row and column, `Float32` reaches `VARCHAR`/`NVARCHAR`/`TEXT`/`SHORTTEXT` parameters as its shortest text, and variable-length values are bounds-checked (#396)
-- **`hdbconnect-mcp`**: `call_procedure` refuses `REAL`/`DOUBLE` overflow, and `execute_dml` rollbacks are bounded by the query timeout (#396)
-- **`pyhdb-rs`**: `executemany_arrow` validates a shared dictionary once per ingestion (#389)
-- **`pyhdb-rs`**: `executemany` errors caused by one row name that row (#389)
-- **`hdbconnect-mcp`**: commits are bounded by the query timeout, and failed commits and failed `explicit_transaction` calls report that the outcome may be unknown (#389)
-- **`pyhdb-rs`**: `execute`, `executemany` and `callproc` bind `float` to `REAL` and `int` to `DOUBLE`/`REAL` when exact (#382)
-- **`hdbconnect-mcp`**: `call_procedure` errors after the call was sent say the outcome may be unknown (#382)
-- **`pyhdb-rs`**: pooled connections restore driver settings before reuse and are discarded after client info changes (#374)
-- **`pyhdb-rs`**: `connection_timeout` bounds the whole pool acquisition; invalid `read_timeout` raises `ProgrammingError` instead of panicking (#374)
-- **`hdbconnect-arrow`**: conversion errors no longer include row values; `TypeCategory` classifies `NSTRING`, `BSTRING` and `BINTEXT` (#374)
-- **`hdbconnect-mcp`**: fetch size follows the row limit; `list_schemas` is cached; a timed-out or interrupted `call_procedure` outside a transaction reports an unknown outcome (#374)
-- **`hdbconnect-arrow`**: CLOB, NCLOB and BLOB values convert; out-of-range timestamps return an error instead of overflowing (#336)
-- **`pyhdb-rs`**: no process abort on parameterized execution or object teardown; DML/DDL and binary parameters work (#336)
-- **`pyhdb-rs`**: `execute_arrow` streams and propagates fetch errors; a failed `execute` no longer leaves previous rows (#336)
-- **`pyhdb-rs`**: async scripts no longer abort at interpreter exit while a result is still being delivered (#336)
-- **`hdbconnect-mcp`**: failed or cancelled `call_procedure`/`execute_dml` transactions no longer return a dirty connection to the pool (#336)
-- **`hdbconnect-mcp`**: a timed-out or cancelled query no longer lets the next request read its reply; `--url` errors no longer print the password (#336)
-- **`hdbconnect-mcp`**: TLS connections and connection teardown no longer panic; the pool discards broken connections (#336)
-- **`hdbconnect-mcp`**: date, time, binary and LOB values, `execute_dml` with `schema`, environment variables and the Dockerfile work (#336)
-- **`pyhdb-rs`**: PEM trust anchors work; URL options apply to every connection path; prepared statements are cached; sync calls release the GIL (#358)
-- **`pyhdb-rs`**: async `autocommit(False)` reaches the server; async context managers work; `dbapi.NUMBER` matches decimal type codes; stubs match the module (#358)
-- **`hdbconnect-mcp`**: database errors keep their cause; SQL checks ignore literals and comments; metrics are recorded; graceful shutdown; https OTLP; PEM anchors; server name; procedures reached through synonyms; cache key collisions (#358)
+- **`hdbconnect-arrow`**: CLOB, NCLOB and BLOB values convert; out-of-range timestamps return an error; errors no longer include row values; `NSTRING`, `BSTRING`, `BINTEXT` are classified (#336, #374)
+- **`pyhdb-rs`**
+  - No process abort on parameterized execution, object teardown or interpreter exit; DML/DDL and binary parameters work (#336)
+  - `execute_arrow` streams and propagates fetch errors; a failed `execute` leaves no previous rows (#336)
+  - PEM trust anchors, URL options, statement caching, GIL release, async `autocommit(False)` and context managers, `dbapi.NUMBER` and type stubs work (#358)
+  - Pooled connections restore settings before reuse; `connection_timeout` bounds acquisition; invalid `read_timeout` no longer panics (#374)
+  - Exact `float`/`int` values bind to `REAL`/`DOUBLE`; out-of-range `DECIMAL`/`FIXED` raises `DataError`; long numbers are processed in linear time (#382, #396)
+  - `executemany` and `executemany_arrow` errors name the failing row (#389, #396)
+- **`hdbconnect-mcp`**
+  - TLS, teardown, pool recycling and dirty or timed-out connections no longer panic or leak into the next request (#336)
+  - Date, time, binary and LOB values, `execute_dml` with `schema`, environment variables and the Dockerfile work; `--url` errors hide the password (#336)
+  - Database errors keep their cause; SQL checks ignore literals and comments; metrics, graceful shutdown, https OTLP, PEM anchors, synonyms and cache keys work (#358)
+  - Commits and rollbacks are bounded by the query timeout; unknown outcomes are reported (#374, #382, #389, #396)
+  - Fetch size follows the row limit; `list_schemas` is cached; `REAL`/`DOUBLE` overflow is refused; numbers beyond `f64` get a reply (#374, #396, #405)
 - **Docs**: examples no longer use nonexistent APIs (#358)
 
 ### Security
 
-- **Dependencies**: Fix `RUSTSEC-2026-0620` by moving to `curve25519-dalek` 5.1.0; drop the obsolete `RUSTSEC-2026-0387` ignore (#241)
-- **Dependencies**: Fix `RUSTSEC-2026-0649` and `RUSTSEC-2026-0650` by updating `serde_json` to 1.0.157; replace yanked `pin-project-lite` 0.2.17 (#277)
-- **`hdbconnect-py`**: Use the `aws-lc-rs` TLS provider with post-quantum key exchange instead of `ring` (`rustls` 0.23.48) (#323)
-- Connection passwords no longer appear in `repr`/`Debug` output (#358)
+- **Dependencies**: fixed `RUSTSEC-2026-0592` (`url`), `RUSTSEC-2026-0620` (`curve25519-dalek`), `RUSTSEC-2026-0649` and `RUSTSEC-2026-0650` (`serde_json`); replaced yanked `pin-project-lite` (#235, #241, #277)
+- **`pyhdb-rs`**: `aws-lc-rs` TLS provider with post-quantum key exchange instead of `ring` (#323)
 - **`hdbconnect-mcp`**: `ring` removed from the OIDC client; `rustix` advisory resolved (#358)
+- Connection passwords no longer appear in `repr`/`Debug` output (#358)
 
 ## [0.5.0] - 2026-11-16
 
@@ -969,7 +950,8 @@ Initial release of pyhdb-rs — high-performance Python driver for SAP HANA.
 - Build provenance attestations for all release artifacts
 - Dependency auditing with cargo-deny
 
-[Unreleased]: https://github.com/bug-ops/pyhdb-rs/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/bug-ops/pyhdb-rs/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/bug-ops/pyhdb-rs/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/bug-ops/pyhdb-rs/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/bug-ops/pyhdb-rs/compare/v0.3.14...v0.4.0
 [0.3.14]: https://github.com/bug-ops/pyhdb-rs/compare/v0.3.13...v0.3.14

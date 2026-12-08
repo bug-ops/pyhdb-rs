@@ -16,7 +16,7 @@ status: draft
 > [!info] Metadata
 > **Type**: research / parity gap
 > **Priority**: P2
-> **Baseline**: version 0.5.0, commit 650d338, `hdbconnect_impl` 0.33.0
+> **Baseline**: version 0.6.0, commit e4f1339, `hdbconnect_impl` 0.33.0
 > **Branch**: tracking issue #268
 
 ## 1. Overview
@@ -36,8 +36,8 @@ Verified by reading the source:
 | Upstream driver | `TypeId` has no vector entry. No upstream issue exists in `https://github.com/emabee/rust-hdbconnect` |
 | Upstream driver | An unknown type code in result set or parameter metadata is rejected with `Illegal type code`; it is not passed through |
 | Upstream driver | The driver announces `DataFormatVersion2 = 8` when connecting |
-| `hdbconnect-arrow` | No vector mapping. The `Utf8` fallback for unknown types applies only to types the driver already recognizes, so it does not by itself cover vectors |
-| MCP server | Values without an explicit JSON mapping are rendered as debug text |
+| `hdbconnect-arrow` | No vector mapping. The type mapping covers the driver's `TypeId` values and has no fallback for others |
+| MCP server | No vector encoding; result values are encoded per driver value variant |
 
 > [!warning] Not verified
 > No live HANA instance was available. It is unknown what the server returns to this driver for a vector column: a native vector type code (which would fail as above), a downgraded binary or LOB type, a text type, or a server error. [[#FR-001]] is the required first step, and the scope of all later requirements depends on its result.
@@ -62,7 +62,7 @@ Stages 3 and 4 may depend on upstream driver changes.
 - Sparse or binary vector types
 - Hand-written replacement of the upstream wire protocol layer inside this project
 - Parameter binding on the async cursor in general (see spec 001)
-- Bulk ingestion from Arrow into HANA
+- Vector support in Arrow bulk ingestion ([[005-python-dbapi/spec|005]] FR-016 rejects nested Arrow types)
 
 ## 2. User Stories
 

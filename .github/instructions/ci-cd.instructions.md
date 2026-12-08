@@ -7,7 +7,7 @@ applyTo: ".github/workflows/**/*"
 ## Workflow Quality
 
 - **All jobs must have timeouts** - prevent hanging workflows
-- **Pin action versions** - use specific versions (e.g., `@v4`), not `@latest`
+- **Pin actions to a full commit SHA** - with the version in a trailing comment; `zizmor` audits workflows
 - **Fail-fast strategy** - appropriate for lint jobs, disabled for test matrix
 - **Use concurrency control** - cancel in-progress runs for same PR
 
@@ -21,16 +21,8 @@ concurrency:
 
 Use two-tier caching for Rust builds:
 
-1. **Swatinem/rust-cache** - Cargo registry + target directory
-2. **sccache** - Compiled artifacts
-
-```yaml
-- uses: Swatinem/rust-cache@v2
-  with:
-    shared-key: "build"
-    save-if: ${{ github.ref == 'refs/heads/main' }}
-- uses: mozilla-actions/sccache-action@v0.0.4
-```
+1. **moonrepo/setup-rust** - toolchain, Cargo registry and target caching
+2. **mozilla-actions/sccache-action** - Compiled artifacts
 
 ## Security
 
@@ -70,6 +62,6 @@ strategy:
 
 ## Tooling
 
-- Use `dtolnay/rust-toolchain` for Rust setup
+- Use `moonrepo/setup-rust` for Rust setup
 - Use `taiki-e/install-action` for tool installation (nextest, cargo-llvm-cov, cargo-deny)
 - Use `codecov/codecov-action` for coverage reporting

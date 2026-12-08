@@ -23,7 +23,7 @@ This directory contains comprehensive examples demonstrating the new features in
 uv pip install pyhdb_rs[all]
 
 # Or with specific features
-uv pip install pyhdb_rs[polars,async]
+uv pip install pyhdb_rs[polars]
 ```
 
 ### Configuration
@@ -75,8 +75,9 @@ conn = (ConnectionBuilder()
     .port(30015)
     .credentials("SYSTEM", "password")
     .tls(TlsConfig.with_system_roots())
-    .autocommit(False)
     .build())
+
+conn.autocommit = False
 ```
 
 ### 2. TlsConfig (5 Methods)

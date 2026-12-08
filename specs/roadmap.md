@@ -11,7 +11,9 @@ related:
   - "[[MOC-specs]]"
 ---
 
-# Roadmap: open public issues by capability
+# Roadmap: public issues by capability
+
+State as of release 0.6.0 (commit e4f1339).
 
 The issue tracker is authoritative for scope, priority and acceptance. Tick an item only when its fix is merged and verified.
 
@@ -48,7 +50,7 @@ The issue tracker is authoritative for scope, priority and acceptance. Tick an i
 - [x] Features: #267 ([[001-async-cursor-parameter-binding/tasks|001]]), #269 ([[003-mcp-view-and-schema-discovery/tasks|003]])
 - [x] Project: #239, #251
 - [x] Project, verified by CI on pull requests: #334, #339
-- [ ] Project, awaiting a Dependabot run: #324 (startup failure gone; auto-merge path not exercised)
+- [ ] Project: #324 (closed; startup failure gone, but the auto-merge step has not yet run on a patch or minor Dependabot update)
 - [x] Pool: #343, #345 ([[006-python-async-and-pool/spec|006]])
 - [x] Python: #373 ([[005-python-dbapi/spec|005]])
 - [x] Python: #379 ([[005-python-dbapi/spec|005]])
@@ -79,7 +81,8 @@ The issue tracker is authoritative for scope, priority and acceptance. Tick an i
 - [x] MCP: #393 ([[008-mcp-server-runtime/spec|008]])
 - [ ] MCP: #398, #399, #400, #401, #402, #403, #404 ([[008-mcp-server-runtime/spec|008]])
 - [ ] TLS: #397 ([[nfr]])
-- [ ] Arrow: #394, #395 ([[004-arrow-conversion/spec|004]])
+- [x] Project: #395 (done in the untracked local `CLAUDE.md`)
+- [ ] Arrow: #394 ([[004-arrow-conversion/spec|004]])
 - [ ] Project: #238, #354, #355
 
 ## See Also

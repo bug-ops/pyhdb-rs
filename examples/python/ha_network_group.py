@@ -56,9 +56,8 @@ async def async_ha_connection():
     )
 
     try:
-        cursor = conn.cursor()
-        await cursor.execute("SELECT DATABASE_NAME, VERSION FROM SYS.M_DATABASE")
-        db_name, version = await cursor.fetchone()
+        reader = await conn.execute_arrow("SELECT DATABASE_NAME, VERSION FROM SYS.M_DATABASE")
+        db_name, version = pl.DataFrame(reader).row(0)
         print(f"Connected to {db_name} version {version}")
 
     finally:

@@ -181,7 +181,7 @@ async with pool.acquire() as conn:
 
 Check your connection string format:
 ```
-hdbsql://[USER[:PASSWORD]@]HOST[:PORT][/DATABASE]
+hdbsql://[USER[:PASSWORD]@]HOST[:PORT][?db=TENANT]
 ```
 
 ### TLS Certificate Issues
@@ -199,8 +199,9 @@ tls = TlsConfig.with_system_roots()
 
 Use streaming with sync API:
 ```python
-reader = conn.execute_arrow("SELECT * FROM huge_table", batch_size=10000)
-for batch in reader:
+config = ArrowConfig(batch_size=10000)
+reader = conn.execute_arrow("SELECT * FROM huge_table", config=config)
+for batch in reader.to_pyarrow():
     process_batch(batch)
 ```
 

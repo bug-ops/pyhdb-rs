@@ -27,9 +27,8 @@ async def basic_async_connection():
     )
 
     try:
-        cursor = conn.cursor()
-        await cursor.execute("SELECT * FROM DUMMY")
-        result = await cursor.fetchone()
+        reader = await conn.execute_arrow("SELECT * FROM DUMMY")
+        result = pl.DataFrame(reader).row(0)
         print(f"Query result: {result}")
     finally:
         await conn.close()
@@ -50,9 +49,8 @@ async def async_with_tls():
     )
 
     try:
-        cursor = conn.cursor()
-        await cursor.execute("SELECT CURRENT_USER, CURRENT_SCHEMA FROM DUMMY")
-        user, schema = await cursor.fetchone()
+        reader = await conn.execute_arrow("SELECT CURRENT_USER, CURRENT_SCHEMA FROM DUMMY")
+        user, schema = pl.DataFrame(reader).row(0)
         print(f"Connected as user: {user}")
         print(f"Current schema: {schema}")
     finally:
@@ -98,9 +96,8 @@ async def async_context_manager():
         .tls(TlsConfig.with_system_roots())
         .build()
     ) as conn:
-        cursor = conn.cursor()
-        await cursor.execute("SELECT DATABASE_NAME FROM SYS.M_DATABASE")
-        db_name = await cursor.fetchone()
+        reader = await conn.execute_arrow("SELECT DATABASE_NAME FROM SYS.M_DATABASE")
+        db_name = pl.DataFrame(reader).row(0)
         print(f"Database name: {db_name[0]}")
 
 
@@ -116,9 +113,8 @@ async def async_from_url():
     )
 
     try:
-        cursor = conn.cursor()
-        await cursor.execute("SELECT * FROM DUMMY")
-        result = await cursor.fetchone()
+        reader = await conn.execute_arrow("SELECT * FROM DUMMY")
+        result = pl.DataFrame(reader).row(0)
         print(f"Query result: {result}")
     finally:
         await conn.close()

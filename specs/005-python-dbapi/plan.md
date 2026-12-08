@@ -56,7 +56,7 @@ graph TD
 
 ## 3. Testing Strategy
 
-Offline pytest (signatures, stubs, conversion), wire-level HANA stand-in for execution paths (`tests/e2e`), live integration tests gated by `HANA_HOST`, benchmarks.
+Offline pytest (signatures, stubs, conversion), wire-level HANA stand-in for execution paths (`tests/e2e`), live integration tests gated by `HANA_TEST_URI`, benchmarks.
 
 ## 4. Contracts
 

@@ -28,7 +28,7 @@ Apache Arrow integration for the [hdbconnect](https://crates.io/crates/hdbconnec
 
 ```toml
 [dependencies]
-hdbconnect-arrow = "0.5"
+hdbconnect-arrow = "0.6"
 ```
 
 Or with cargo-add:
@@ -112,6 +112,22 @@ use hdbconnect_arrow::BatchConfig;
 let config = BatchConfig::with_batch_size(10_000); // panics on 0; see try_with_batch_size
 ```
 
+### Checking bound parameters
+
+If you bind parameters yourself, check numbers before the driver sees them. The driver can break the connection or send a different number for values it cannot encode.
+
+```rust,ignore
+use hdbconnect_arrow::{DecimalParameter, float_text_overflows};
+use hdbconnect_async::TypeId;
+
+if let Some(parameter) = DecimalParameter::new(TypeId::FIXED8, 2) {
+    // `Err` refuses the value; a replacement, if any, is the text to bind instead.
+    let replacement = parameter.check("12.50")?.replacement();
+}
+
+assert!(float_text_overflows(TypeId::REAL, "1e39"));
+```
+
 ## Performance
 
 The crate is optimized for high-throughput data transfer with several performance enhancements in v0.3.2:
@@ -134,7 +150,7 @@ Enable the optional `profiling` feature flag to integrate [dhat](https://docs.rs
 
 ```toml
 [dependencies]
-hdbconnect-arrow = { version = "0.5", features = ["profiling"] }
+hdbconnect-arrow = { version = "0.6", features = ["profiling"] }
 ```
 
 This enables allocation tracking with zero impact on release builds through conditional compilation. See `src/profiling.rs` for usage examples.
@@ -247,7 +263,7 @@ Enable optional features in `Cargo.toml`:
 
 ```toml
 [dependencies]
-hdbconnect-arrow = { version = "0.5", features = ["test-utils", "profiling"] }
+hdbconnect-arrow = { version = "0.6", features = ["test-utils", "profiling"] }
 ```
 
 | Feature | Description | Default |
