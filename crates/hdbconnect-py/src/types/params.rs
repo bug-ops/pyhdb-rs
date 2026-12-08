@@ -2,13 +2,12 @@
 
 use std::borrow::Cow;
 
-use hdbconnect_async::TypeId;
 use pyo3::prelude::*;
 use pyo3::types::{PyByteArray, PyBytes, PyFloat, PyInt, PySequence, PyString};
 use serde::{Serialize, Serializer};
 
 use super::cache::{get_date_cls, get_datetime_cls, get_decimal_cls, get_time_cls};
-use super::target::{Target, ValueClass};
+use super::target::{Binding, ParameterType, ValueClass};
 use crate::error::PyHdbError;
 
 /// One bound SQL parameter.
@@ -129,18 +128,20 @@ impl ParameterRow {
     /// The row as the parameters of the prepared statement take it.
     pub(crate) fn bound_to(
         &self,
-        parameters: impl Iterator<Item = TypeId>,
+        parameters: impl Iterator<Item = impl Into<ParameterType>>,
     ) -> Result<Cow<'_, Self>, PyHdbError> {
         let mut bound = Cow::Borrowed(self);
         for (index, (value, parameter)) in self.0.iter().zip(parameters).enumerate() {
             let position = index + 1;
-            let target = Target::of(value.class(), parameter).ok_or_else(|| {
+            let parameter = parameter.into();
+            let binding = Binding::of(value.class(), parameter).ok_or_else(|| {
                 PyHdbError::programming(format!(
-                    "parameter {position}: an integer cannot be bound to a {parameter:?} \
-                     parameter; bind a date, time or datetime value"
+                    "parameter {position}: an integer cannot be bound to a {:?} \
+                     parameter; bind a date, time or datetime value",
+                    parameter.id
                 ))
             })?;
-            let converted = target
+            let converted = binding
                 .apply(value)
                 .map_err(|problem| PyHdbError::data(format!("parameter {position}: {problem}")))?;
             if let Some(converted) = converted {
@@ -148,6 +149,10 @@ impl ParameterRow {
             }
         }
         Ok(bound)
+    }
+
+    pub(crate) fn values(&self) -> &[SqlValue] {
+        &self.0
     }
 
     #[cfg(test)]
@@ -294,6 +299,8 @@ fn python_to_sql(obj: &Bound<'_, PyAny>) -> Result<SqlValue, ConversionError> {
 mod tests {
     use std::assert_matches;
 
+    use hdbconnect_async::TypeId;
+
     use super::*;
 
     fn bind(value: SqlValue, parameter: TypeId) -> Result<SqlValue, PyHdbError> {
@@ -370,6 +377,15 @@ mod tests {
                 bind(text(value), TypeId::REAL),
                 Ok(SqlValue::String(kept)) if kept == value
             );
+        }
+    }
+
+    #[test]
+    fn numbers_a_decimal_parameter_cannot_hold_are_refused() {
+        for parameter in [TypeId::DECIMAL, TypeId::FIXED8, TypeId::FIXED16] {
+            let error = bind(SqlValue::String("1E+7000".into()), parameter).unwrap_err();
+            assert!(error.to_string().contains("parameter 1"), "{error}");
+            assert!(error.to_string().contains("out of range"), "{error}");
         }
     }
 

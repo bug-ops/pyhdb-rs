@@ -152,6 +152,7 @@ Features: `auth`, `cache`, `http`, `metrics`, `telemetry`; all off by default.
 | Server authentication uses classical signatures | NFR-SEC-002 | dependency and server support | #335 |
 | Post-quantum key exchange with HANA is unverified | FR-013 | no live HANA | #353 |
 | No ML-DSA JWT algorithms | FR-006 | code reading | #248 |
+| A request with a number beyond the `f64` range gets no reply | none | reproduced on the stand-in | #393 |
 
 ## 8. Success Criteria
 

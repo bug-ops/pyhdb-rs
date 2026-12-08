@@ -23,6 +23,7 @@ The issue tracker is authoritative for scope, priority and acceptance. Tick an i
 - [x] #263 FIXED decimals ([[004-arrow-conversion/spec|004]])
 - [x] #264 DML and DDL raise after applying ([[005-python-dbapi/spec|005]])
 - [x] #246 MCP TLS panic ([[008-mcp-server-runtime/spec|008]])
+- [x] #390, #391 `DECIMAL` parameter corruption and missing range checks ([[005-python-dbapi/spec|005]], [[007-mcp-tools-and-guardrails/spec|007]])
 
 ## Phase 2: P1
 
@@ -34,7 +35,8 @@ The issue tracker is authoritative for scope, priority and acceptance. Tick an i
 - [x] #256, #290 ([[008-mcp-server-runtime/spec|008]])
 - [x] #278, then #279; #280, #281 ([[007-mcp-tools-and-guardrails/spec|007]])
 - [x] #365 ([[005-python-dbapi/spec|005]])
-- [ ] Python: #387 ([[005-python-dbapi/spec|005]])
+- [x] Python: #387 ([[005-python-dbapi/spec|005]])
+- [ ] MCP: #392 ([[007-mcp-tools-and-guardrails/spec|007]])
 
 ## Phase 3: P2
 
@@ -69,8 +71,11 @@ The issue tracker is authoritative for scope, priority and acceptance. Tick an i
 - [x] Python: #377, #380, #381 ([[005-python-dbapi/spec|005]])
 - [x] MCP: #375, #376, #378 ([[007-mcp-tools-and-guardrails/spec|007]])
 - [ ] Arrow: #183
-- [ ] Python: #335, #352, #353, #384, #385, #388
-- [ ] MCP: #383, #386
+- [x] Python: #384, #385, #388 ([[005-python-dbapi/spec|005]])
+- [x] MCP: #383, #386 ([[007-mcp-tools-and-guardrails/spec|007]])
+- [ ] Python: #335, #352, #353
+- [ ] MCP: #393 ([[008-mcp-server-runtime/spec|008]])
+- [ ] Arrow: #394, #395 ([[004-arrow-conversion/spec|004]])
 - [ ] Project: #238, #354, #355
 
 ## See Also

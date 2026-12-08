@@ -1,5 +1,6 @@
 //! Turning the JSON arguments of `call_procedure` into a statement with bound values.
 
+use hdbconnect_arrow::{DecimalParameter, float_text_overflows};
 use hdbconnect_async::{HdbValue, ParameterDescriptor, TypeId};
 use serde_json::{Map, Value};
 
@@ -94,7 +95,7 @@ pub fn bind(
         name: name.to_string(),
         reason,
     };
-    let text = match value {
+    let mut text = match value {
         Value::Null => return Ok(HdbValue::NULL),
         Value::Bool(flag) if descriptor.type_id() == TypeId::BOOLEAN => {
             return Ok(HdbValue::BOOLEAN(*flag));
@@ -106,6 +107,18 @@ pub fn bind(
             return Err(invalid("arrays and objects cannot be bound".into()));
         }
     };
+    if float_text_overflows(descriptor.type_id(), &text) {
+        return Err(invalid(format!(
+            "number is out of range for {}",
+            descriptor.type_id()
+        )));
+    }
+    if let Some(decimal) = DecimalParameter::new(descriptor.type_id(), descriptor.scale()) {
+        let fit = decimal.check(&text).map_err(|e| invalid(e.to_string()))?;
+        if let Some(replacement) = fit.replacement() {
+            text = replacement;
+        }
+    }
     descriptor
         .parse_value(text)
         .map_err(|e| invalid(crate::DriverError::from(e).to_string()))

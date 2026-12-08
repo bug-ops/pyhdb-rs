@@ -16,14 +16,14 @@ workspace = true
 [features]
 default = []
 profiling = ["dep:dhat"]
-test-utils = ["dep:bigdecimal"]
+test-utils = []
 
 # Dependencies sorted ALPHABETICALLY
 [dependencies]
 arrow-array = { workspace = true }
 arrow-buffer = { workspace = true }
 arrow-schema = { workspace = true }
-bigdecimal = { workspace = true, optional = true }
+bigdecimal = { workspace = true }
 dhat = { workspace = true, optional = true }
 hdbconnect_async = { workspace = true }
 num-bigint = { workspace = true }

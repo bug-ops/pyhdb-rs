@@ -67,6 +67,7 @@ axum = { workspace = true, optional = true }
 base64 = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 deadpool = { workspace = true, features = ["managed", "rt_tokio_1"] }
+hdbconnect-arrow = { workspace = true }
 hdbconnect_async = { workspace = true }
 jsonwebtoken = { workspace = true, optional = true }
 metrics = { workspace = true, optional = true }

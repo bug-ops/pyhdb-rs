@@ -4,9 +4,74 @@
 
 use std::fmt::Display;
 
-use hdbconnect_async::TypeId;
+use hdbconnect_arrow::{DecimalBindError, DecimalParameter, float_text_overflows};
+use hdbconnect_async::{ParameterDescriptor, TypeId};
 
 use super::params::SqlValue;
+
+/// What the binding rules need to know about a parameter of a prepared statement.
+#[derive(Debug, Clone, Copy)]
+pub struct ParameterType {
+    pub(crate) id: TypeId,
+    scale: i16,
+}
+
+impl From<&ParameterDescriptor> for ParameterType {
+    fn from(descriptor: &ParameterDescriptor) -> Self {
+        Self {
+            id: descriptor.type_id(),
+            scale: descriptor.scale(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl From<TypeId> for ParameterType {
+    fn from(id: TypeId) -> Self {
+        Self { id, scale: 0 }
+    }
+}
+
+/// The rules for binding one value or column to one parameter.
+#[derive(Debug, Clone, Copy)]
+pub struct Binding {
+    target: Target,
+    decimal: Option<DecimalParameter>,
+}
+
+impl Binding {
+    /// `None` if values of this class must not be bound to this parameter.
+    pub(crate) fn of(class: ValueClass, parameter: ParameterType) -> Option<Self> {
+        Some(Self {
+            target: Target::of(class, parameter.id)?,
+            decimal: DecimalParameter::new(parameter.id, parameter.scale),
+        })
+    }
+
+    /// The value to bind instead of `value`, `None` to bind it as it is.
+    pub(crate) fn apply(self, value: &SqlValue) -> Result<Option<SqlValue>, &'static str> {
+        let converted = self.target.apply(value)?;
+        let Some(decimal) = self.decimal else {
+            return Ok(converted);
+        };
+        let fitted = fit_decimal(decimal, converted.as_ref().unwrap_or(value))?;
+        Ok(fitted.or(converted))
+    }
+}
+
+/// The value to bind instead of `value`, `None` to bind it as it is.
+fn fit_decimal(
+    parameter: DecimalParameter,
+    value: &SqlValue,
+) -> Result<Option<SqlValue>, &'static str> {
+    let fit = match value {
+        SqlValue::Int(v) => parameter.check(&v.to_string()),
+        SqlValue::String(text) => parameter.check(text),
+        _ => return Ok(None),
+    };
+    fit.map(|fit| fit.replacement().map(SqlValue::String))
+        .map_err(DecimalBindError::reason)
+}
 
 /// The kind of number a value or column holds, as far as binding rules care.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +92,8 @@ pub enum Target {
     /// A float for a `DECIMAL`, which the driver would cut off after 15 decimal places.
     Decimal,
     SingleDecimal,
+    /// A single precision float for a character parameter, written with its own digits.
+    SingleText,
     /// Text for a float parameter, which the driver would parse to infinity when too large.
     TextDouble,
     TextReal,
@@ -53,6 +120,11 @@ impl Target {
                 ValueClass::Single,
                 TypeId::DECIMAL | TypeId::FIXED8 | TypeId::FIXED12 | TypeId::FIXED16,
             ) => Some(Self::SingleDecimal),
+            // The types the driver itself writes a float to as text.
+            (
+                ValueClass::Single,
+                TypeId::VARCHAR | TypeId::NVARCHAR | TypeId::TEXT | TypeId::SHORTTEXT,
+            ) => Some(Self::SingleText),
             (ValueClass::Other, TypeId::DOUBLE) => Some(Self::TextDouble),
             (ValueClass::Other, TypeId::REAL) => Some(Self::TextReal),
             _ => Some(Self::AsConverted),
@@ -75,12 +147,15 @@ impl Target {
             (Self::SingleDecimal, SqlValue::Float(v)) => {
                 Some(decimal_text(single(*v), v.is_finite())?)
             }
+            (Self::SingleText, SqlValue::Float(v)) => {
+                Some(SqlValue::String(single(*v).to_string()))
+            }
             (Self::TextDouble, SqlValue::String(v)) => {
-                in_range(v, v.parse().is_ok_and(f64::is_infinite))?;
+                in_range(TypeId::DOUBLE, v)?;
                 None
             }
             (Self::TextReal, SqlValue::String(v)) => {
-                in_range(v, v.parse().is_ok_and(f32::is_infinite))?;
+                in_range(TypeId::REAL, v)?;
                 None
             }
             _ => None,
@@ -105,9 +180,8 @@ fn decimal_text(value: impl Display, finite: bool) -> Result<SqlValue, &'static 
     }
 }
 
-/// Text that overflowed to infinity is refused unless it spells infinity.
-fn in_range(text: &str, infinite: bool) -> Result<(), &'static str> {
-    if infinite && text.bytes().any(|b| b.is_ascii_digit()) {
+fn in_range(parameter: TypeId, text: &str) -> Result<(), &'static str> {
+    if float_text_overflows(parameter, text) {
         Err("number is out of range for the floating-point parameter")
     } else {
         Ok(())

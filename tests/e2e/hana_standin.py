@@ -28,6 +28,8 @@ Statements are answered by the case-insensitive markers they contain:
 ``BINPARAM``        placeholders are described as VARBINARY instead of INTEGER
 ``TSPARAM``         placeholders are described as TIMESTAMP instead of INTEGER
 ``REALPARAM``       placeholders are described as REAL instead of INTEGER
+``FIXEDPARAM``      placeholders are described, in turn, as FIXED8, FIXED12 and FIXED16
+                    with scale 2
 ``MIXPARAM``        placeholders are described, in turn, as NVARCHAR, DOUBLE, DECIMAL,
                     BOOLEAN, DAYDATE, LONGDATE, VARBINARY, NCLOB and BLOB
 ``FAILCOMMIT``      the next COMMIT of this session is a server error
@@ -39,7 +41,10 @@ Statements naming ``SYS.`` views are answered from a small catalog, with their p
 described as NVARCHAR. Procedure ``MOVE`` has IN parameters and the OUT parameter ``TOTAL``,
 which a named-argument ``CALL`` returns as the sum of the IN values. Procedure ``FLAG``
 has one BOOLEAN IN parameter ``ENABLED``; procedure ``SLEEP_3000`` has none. Procedure
-``TWOSETS`` returns two result sets.
+``TWOSETS`` returns two result sets. Procedure ``REALPARAM`` has the IN parameters
+``VALUE`` (REAL) and ``RATIO`` (DOUBLE).
+Procedure ``DECPARAM`` has the DECIMAL IN parameter ``AMOUNT``; ``FIXEDPARAM`` has
+``F8``, ``F12`` and ``F16``.
 
 A command holding two statements is rejected like on a real server. Every request is
 appended to the log as one JSON object per line, with its fetch size and client info if sent.
@@ -412,6 +417,11 @@ def _decode_parameters(data: bytes) -> Parameters:
             since_year_one = datetime.timedelta(microseconds=ticks // 10)
             values.append((datetime.datetime.min + since_year_one).isoformat())
             offset += 8
+        elif type_code in _FIXED_WIDTHS:
+            width = _FIXED_WIDTHS[TypeId(type_code)]
+            # The unscaled integer, as text: it can exceed what JSON readers keep exact.
+            values.append(str(int.from_bytes(data[offset : offset + width], "little", signed=True)))
+            offset += width
         elif type_code == TypeId.DECIMAL:
             values.append(_read_decimal(data, offset))
             offset += 16
@@ -500,6 +510,9 @@ PROCEDURES = {
     ("SYSTEM", "MOVE"),
     ("SYSTEM", "FAILPROC"),
     ("SYSTEM", "FLAG"),
+    ("SYSTEM", "REALPARAM"),
+    ("SYSTEM", "DECPARAM"),
+    ("SYSTEM", "FIXEDPARAM"),
     ("SYSTEM", "FAILCOMMIT"),
     ("SYSTEM", "STALLCOMMIT"),
     ("SYSTEM", "TWOSETS"),
@@ -548,6 +561,18 @@ def _procedure_parameters(parameters: Parameters) -> tuple[list[Column], list[li
     ]
     if parameters[1:2] == ["FLAG"]:
         return columns, [["ENABLED", 1, "BOOLEAN", "IN", 1, 1, 0, "FALSE"]]
+    if parameters[1:2] == ["REALPARAM"]:
+        return columns, [
+            [name, position, kind, "IN", 10, 10, 0, "FALSE"]
+            for position, (name, kind) in enumerate((("VALUE", "REAL"), ("RATIO", "DOUBLE")), 1)
+        ]
+    if parameters[1:2] == ["DECPARAM"]:
+        return columns, [["AMOUNT", 1, "DECIMAL", "IN", 34, 34, 0, "FALSE"]]
+    if parameters[1:2] == ["FIXEDPARAM"]:
+        return columns, [
+            [name, position, "DECIMAL", "IN", 38, 38, 2, "FALSE"]
+            for position, name in enumerate(("F8", "F12", "F16"), 1)
+        ]
     if parameters[1:2] != ["MOVE"]:
         return columns, []
     declared = [
@@ -625,8 +650,15 @@ def _parameter_metadata(sql: str) -> bytes:
             type_id = mixed[index % len(mixed)]
         elif name == b"ENABLED":
             type_id = TypeId.BOOLEAN
+        elif name == b"RATIO":
+            type_id = TypeId.DOUBLE
+        elif name == b"AMOUNT":
+            type_id = TypeId.DECIMAL
+        scale = 0
+        if "FIXEDPARAM" in upper:
+            type_id, scale = tuple(_FIXED_WIDTHS)[index % len(_FIXED_WIDTHS)], 2
         offset = 0xFFFFFFFF if name is None else len(names)
-        entries += struct.pack("<BBBBIhhI", 2, type_id, direction, 0, offset, length, 0, 0)
+        entries += struct.pack("<BBBBIhhI", 2, type_id, direction, 0, offset, length, scale, 0)
         if name is not None:
             names += _length_prefixed(name)
     return entries + names

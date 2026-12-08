@@ -30,6 +30,7 @@ test-utils = ["hdbconnect-arrow/test-utils"]
 # Dependencies sorted ALPHABETICALLY
 [dependencies]
 arrow-array = { workspace = true }
+arrow-buffer = { workspace = true }
 arrow-schema = { workspace = true }
 deadpool = { workspace = true, optional = true, features = ["managed"] }
 hdbconnect-arrow = { workspace = true }
@@ -42,13 +43,13 @@ pyo3-arrow = { workspace = true }
 pyo3-async-runtimes = { workspace = true, optional = true, features = ["tokio-runtime"] }
 rustls = { workspace = true, features = ["aws-lc-rs", "prefer-post-quantum"] }
 serde = { workspace = true, features = ["derive"] }
+serde_db = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
 url = { workspace = true }
 
 [dev-dependencies]
-arrow-buffer = { workspace = true }
 criterion = { workspace = true }
 proptest = { workspace = true }
 

@@ -8,22 +8,27 @@ use std::iter::Fuse;
 use arrow_array::cast::AsArray;
 use arrow_array::temporal_conversions::timestamp_s_to_datetime;
 use arrow_array::types::{
-    Date32Type, Date64Type, Decimal128Type, Decimal256Type, Float32Type, Float64Type, Int8Type,
-    Int16Type, Int32Type, Int64Type, Time32MillisecondType, Time32SecondType,
-    Time64MicrosecondType, Time64NanosecondType, TimestampMicrosecondType,
+    ByteArrayType, ByteViewType, Date32Type, Date64Type, Decimal128Type, Decimal256Type,
+    Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, Time32MillisecondType,
+    Time32SecondType, Time64MicrosecondType, Time64NanosecondType, TimestampMicrosecondType,
     TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type,
     UInt32Type, UInt64Type,
 };
-use arrow_array::{AnyDictionaryArray, Array, ArrayRef, NullArray, RecordBatch, RecordBatchReader};
+use arrow_array::{
+    AnyDictionaryArray, Array, ArrayRef, GenericByteArray, GenericByteViewArray, NullArray,
+    RecordBatch, RecordBatchReader,
+};
+use arrow_buffer::ArrowNativeType;
 use arrow_schema::{ArrowError, DataType, TimeUnit};
-use hdbconnect_async::TypeId;
+use hdbconnect_async::ParameterDescriptor;
 use pyo3::prelude::*;
 use pyo3::types::PyCapsule;
 use pyo3_arrow::input::AnyRecordBatch;
 use pyo3_arrow::{PyRecordBatch, PyRecordBatchReader};
+use serde_db::ser::to_params;
 
 use super::params::{ParameterBatch, ParameterRow, SqlValue};
-use super::target::{Target, ValueClass};
+use super::target::{Binding, ParameterType, ValueClass};
 use crate::error::PyHdbError;
 
 /// Most rows of one batch execution.
@@ -128,6 +133,9 @@ impl ColumnKind {
                 array.as_primitive::<$arrow>().value(row)
             };
         }
+        if row >= array.len() {
+            return Err(MALFORMED);
+        }
         if array.is_null(row) {
             return Ok(SqlValue::Null);
         }
@@ -144,12 +152,12 @@ impl ColumnKind {
             Self::UInt64 => unsigned(primitive!(UInt64Type)),
             Self::Float32 => SqlValue::Float(primitive!(Float32Type).into()),
             Self::Float64 => SqlValue::Float(primitive!(Float64Type)),
-            Self::Utf8 => SqlValue::String(array.as_string::<i32>().value(row).to_owned()),
-            Self::LargeUtf8 => SqlValue::String(array.as_string::<i64>().value(row).to_owned()),
-            Self::Utf8View => SqlValue::String(array.as_string_view().value(row).to_owned()),
-            Self::Binary => SqlValue::Bytes(array.as_binary::<i32>().value(row).to_vec()),
-            Self::LargeBinary => SqlValue::Bytes(array.as_binary::<i64>().value(row).to_vec()),
-            Self::BinaryView => SqlValue::Bytes(array.as_binary_view().value(row).to_vec()),
+            Self::Utf8 => text(bytes_at(array.as_string::<i32>(), row)?)?,
+            Self::LargeUtf8 => text(bytes_at(array.as_string::<i64>(), row)?)?,
+            Self::Utf8View => text(view_at(array.as_string_view(), row)?)?,
+            Self::Binary => SqlValue::Bytes(bytes_at(array.as_binary::<i32>(), row)?),
+            Self::LargeBinary => SqlValue::Bytes(bytes_at(array.as_binary::<i64>(), row)?),
+            Self::BinaryView => SqlValue::Bytes(view_at(array.as_binary_view(), row)?),
             Self::FixedSizeBinary => {
                 SqlValue::Bytes(array.as_fixed_size_binary().value(row).to_vec())
             }
@@ -187,6 +195,56 @@ impl ColumnKind {
             }
         })
     }
+}
+
+const MALFORMED: &str = "the Arrow array is malformed";
+
+/// A copy of one variable-length value, with its offsets checked again: they were validated
+/// per batch, but the memory belongs to the producer.
+fn bytes_at<T: ByteArrayType>(
+    array: &GenericByteArray<T>,
+    row: usize,
+) -> Result<Vec<u8>, &'static str> {
+    let offsets = array.value_offsets();
+    let offset = |index: usize| offsets.get(index).and_then(|offset| offset.to_usize());
+    offset(row)
+        .zip(offset(row + 1))
+        .and_then(|(start, end)| array.value_data().get(start..end))
+        .map(<[u8]>::to_vec)
+        .ok_or(MALFORMED)
+}
+
+/// [`bytes_at`] for the view layout: a length, then the value itself or where it is.
+fn view_at<T: ByteViewType>(
+    array: &GenericByteViewArray<T>,
+    row: usize,
+) -> Result<Vec<u8>, &'static str> {
+    const INLINE: usize = 12;
+    let view = array.views().get(row).ok_or(MALFORMED)?.to_le_bytes();
+    let word = |at: usize| {
+        view[at..]
+            .first_chunk()
+            .and_then(|bytes| usize::try_from(u32::from_le_bytes(*bytes)).ok())
+            .ok_or(MALFORMED)
+    };
+    let length = word(0)?;
+    let value = if length <= INLINE {
+        view[4..].get(..length)
+    } else {
+        let start = word(12)?;
+        array
+            .data_buffers()
+            .get(word(8)?)
+            .zip(start.checked_add(length))
+            .and_then(|(buffer, end)| buffer.get(start..end))
+    };
+    value.map(<[u8]>::to_vec).ok_or(MALFORMED)
+}
+
+fn text(bytes: Vec<u8>) -> Result<SqlValue, &'static str> {
+    String::from_utf8(bytes)
+        .map(SqlValue::String)
+        .map_err(|_| MALFORMED)
 }
 
 /// A column as it is stored: the values themselves, or keys into a dictionary of them.
@@ -362,7 +420,9 @@ pub struct ArrowParameterStream {
 pub struct BoundParameterStream {
     source: ArrowParameterStream,
     /// One per column.
-    targets: Vec<Target>,
+    bindings: Vec<Binding>,
+    /// Rows converted so far, over the whole input.
+    converted: usize,
     /// A row that did not fit the previous chunk.
     carried: Option<SizedRow>,
 }
@@ -416,9 +476,9 @@ impl ArrowParameterStream {
     /// Match the columns against the parameter types, one per column.
     pub(crate) fn bind(
         self,
-        parameters: impl Iterator<Item = TypeId>,
+        parameters: impl Iterator<Item = impl Into<ParameterType>>,
     ) -> Result<BoundParameterStream, PyHdbError> {
-        let parameters: Vec<_> = parameters.collect();
+        let parameters: Vec<ParameterType> = parameters.map(Into::into).collect();
         if parameters.len() != self.columns.len() {
             return Err(PyHdbError::programming(format!(
                 "statement has {} parameters but the data has {} columns",
@@ -426,23 +486,24 @@ impl ArrowParameterStream {
                 self.columns.len()
             )));
         }
-        let targets = self
+        let bindings = self
             .columns
             .iter()
             .zip(parameters)
             .map(|(column, parameter)| {
-                Target::of(column.layout.kind().class(), parameter).ok_or_else(|| {
+                Binding::of(column.layout.kind().class(), parameter).ok_or_else(|| {
                     PyHdbError::programming(format!(
-                        "column {:?}: integers cannot be bound to a {parameter:?} \
+                        "column {:?}: integers cannot be bound to a {:?} \
                          parameter; use an Arrow date, time or timestamp type",
-                        column.name
+                        column.name, parameter.id
                     ))
                 })
             })
             .collect::<Result<_, _>>()?;
         Ok(BoundParameterStream {
             source: self,
-            targets,
+            bindings,
+            converted: 0,
             carried: None,
         })
     }
@@ -474,6 +535,24 @@ impl ArrowParameterStream {
 }
 
 impl BoundParameterStream {
+    /// The name of the first column of `row` that the driver would not take for its parameter.
+    ///
+    /// The driver does not say which value of a refused row it was.
+    pub(crate) fn rejected_column<'a>(
+        &self,
+        row: &ParameterRow,
+        parameters: impl Iterator<Item = &'a ParameterDescriptor>,
+    ) -> Option<&str> {
+        row.values()
+            .iter()
+            .zip(parameters)
+            .zip(&self.source.columns)
+            .find(|((value, parameter), _)| {
+                to_params(*value, &mut std::iter::once(*parameter)).is_err()
+            })
+            .map(|(_, column)| column.name.as_str())
+    }
+
     /// The next rows to execute together, `None` at the end of the data.
     pub(crate) fn next_chunk(&mut self) -> Result<Option<ParameterBatch>, PyHdbError> {
         let mut rows = Vec::new();
@@ -498,9 +577,12 @@ impl BoundParameterStream {
         let Some((batch, row)) = self.source.take_pending()? else {
             return Ok(None);
         };
-        let converted = convert_row(&self.source.columns, &self.targets, &batch, row);
+        let converted = convert_row(&self.source.columns, &self.bindings, &batch, row);
         self.source.current = Some((batch, row + 1));
-        converted.map(Some)
+        self.converted += 1;
+        converted
+            .map(Some)
+            .map_err(|error| error.in_row(self.converted))
     }
 }
 
@@ -575,21 +657,20 @@ fn validate_keys(array: &ArrayRef) -> Result<(), ArrowError> {
 
 fn convert_row(
     columns: &[Column],
-    targets: &[Target],
+    bindings: &[Binding],
     batch: &RecordBatch,
     row: usize,
 ) -> Result<SizedRow, PyHdbError> {
     let mut size = size_of::<ParameterRow>();
     let values = columns
         .iter()
-        .zip(targets)
+        .zip(bindings)
         .zip(batch.columns())
-        .map(|((column, target), array)| {
-            let refused =
-                |problem| PyHdbError::data(format!("column {:?}: {problem}", column.name));
+        .map(|((column, binding), array)| {
+            let refused = |problem: &str| PyHdbError::data(problem).in_column(&column.name);
             let mut value = column.layout.value(array.as_ref(), row).map_err(refused)?;
             // Converted before it is measured: the text of a float can be long.
-            if let Some(converted) = target.apply(&value).map_err(refused)? {
+            if let Some(converted) = binding.apply(&value).map_err(refused)? {
                 value = converted;
             }
             size = size.saturating_add(held_size(&value));
@@ -606,17 +687,19 @@ mod tests {
 
     use arrow_array::ffi_stream::{FFI_ArrowArrayStream, RecordBatchStreamReader};
     use arrow_array::{
-        BinaryArray, BooleanArray, Date64Array, DictionaryArray, Float32Array, Float64Array,
-        Int8Array, Int32Array, Int64Array, RecordBatchIterator, StringArray,
-        TimestampNanosecondArray, UInt64Array,
+        BinaryArray, BinaryViewArray, BooleanArray, Date64Array, DictionaryArray, Float32Array,
+        Float64Array, Int8Array, Int32Array, Int64Array, RecordBatchIterator, StringArray,
+        StringViewArray, TimestampNanosecondArray, UInt64Array,
     };
     use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer, OffsetBuffer};
     use arrow_schema::Field;
+    use hdbconnect_async::TypeId;
     use pyo3::types::PyList;
     use pyo3_arrow::PyArray;
 
     use super::*;
     use crate::error::ProgrammingError;
+    use crate::types::target::Target;
 
     /// Bound to text parameters, which take every value as converted.
     fn stream(batches: Vec<RecordBatch>) -> BoundParameterStream {
@@ -681,15 +764,16 @@ mod tests {
 
     #[test]
     fn the_byte_budget_counts_the_decimal_text_of_floats() {
-        let columns = 10;
-        let huge: ArrayRef = Arc::new(Float64Array::from(vec![f64::MAX; INGEST_CHUNK_ROWS]));
+        let columns = 40;
+        // The longest kind of text that is bound as it is.
+        let huge: ArrayRef = Arc::new(Float64Array::from(vec![1e60; INGEST_CHUNK_ROWS]));
         let wide =
             RecordBatch::try_from_iter((0..columns).map(|i| (format!("c{i}"), huge.clone())))
                 .unwrap();
         let data = unbound(vec![wide])
             .bind(std::iter::repeat_n(TypeId::DECIMAL, columns))
             .unwrap();
-        let text = f64::MAX.to_string().len();
+        let text = 1e60_f64.to_string().len();
         let row = size_of::<ParameterRow>() + columns * (size_of::<SqlValue>() + text);
         assert_eq!(chunk_sizes(data)[0], INGEST_CHUNK_BYTES / row);
     }
@@ -966,7 +1050,7 @@ class Producer:
             assert!(error.to_string().contains("\"c\""), "{error}");
         }
         assert!(data().bind(std::iter::once(TypeId::BIGINT)).is_ok());
-        assert!(data().bind(std::iter::empty()).is_err());
+        assert!(data().bind(std::iter::empty::<TypeId>()).is_err());
         assert_eq!(
             Target::of(ColumnKind::Utf8.class(), TypeId::LONGDATE),
             Some(Target::AsConverted)
@@ -1056,6 +1140,74 @@ class Producer:
             .unwrap_err()
             .to_string();
         assert!(error.contains("malformed"), "{error}");
+    }
+
+    #[test]
+    #[expect(
+        unsafe_code,
+        reason = "builds the arrays a producer could alter after validation"
+    )]
+    fn values_altered_after_validation_are_refused() {
+        let offsets = |offsets: Vec<i32>| {
+            // SAFETY: deliberately invalid; the values are only read through checked accessors.
+            unsafe { OffsetBuffer::new_unchecked(offsets.into()) }
+        };
+        for bad in [vec![0, 9], vec![2, 1], vec![-1, 1]] {
+            // SAFETY: as above.
+            let array = unsafe {
+                StringArray::new_unchecked(offsets(bad), Buffer::from(b"ab".as_slice()), None)
+            };
+            assert_matches!(ColumnKind::Utf8.value(&array, 0), Err(MALFORMED));
+        }
+        assert_matches!(
+            ColumnKind::Utf8.value(non_utf8().as_ref(), 0),
+            Err(MALFORMED)
+        );
+        assert_matches!(
+            ColumnKind::Utf8.value(strings(&["a"]).as_ref(), 1),
+            Err(MALFORMED)
+        );
+
+        let long = u128::from(20_u32) | (u128::from(7_u32) << 64);
+        // SAFETY: as above; the view names a buffer that does not exist.
+        let view = unsafe {
+            BinaryViewArray::new_unchecked(vec![long].into(), Vec::<Buffer>::new().into(), None)
+        };
+        assert_matches!(ColumnKind::BinaryView.value(&view, 0), Err(MALFORMED));
+    }
+
+    #[test]
+    fn views_are_read_inline_and_from_their_buffers() {
+        let long = "x".repeat(40);
+        let array = StringViewArray::from(vec!["", "twelve bytes", long.as_str()]);
+        for (row, expected) in ["", "twelve bytes", long.as_str()].into_iter().enumerate() {
+            assert_matches!(
+                ColumnKind::Utf8View.value(&array, row),
+                Ok(SqlValue::String(text)) if text == expected
+            );
+        }
+    }
+
+    #[test]
+    fn refused_values_name_their_row_over_the_whole_input() {
+        let part = |value: f64| batch(Arc::new(Float64Array::from(vec![1.5, value])));
+        let mut data = unbound(vec![part(2.5), part(0.1)])
+            .bind(std::iter::once(TypeId::REAL))
+            .unwrap();
+        let error = data.next_chunk().unwrap_err().to_string();
+        assert!(error.contains("row 4: column \"c\""), "{error}");
+    }
+
+    #[test]
+    fn float32_columns_reach_a_character_parameter_with_their_own_digits() {
+        let mut chunk = stream(vec![batch(Arc::new(Float32Array::from(vec![0.1])))])
+            .next_chunk()
+            .unwrap()
+            .unwrap();
+        assert_matches!(
+            chunk.rows_mut()[0].values_mut(),
+            [SqlValue::String(text)] if text == "0.1"
+        );
     }
 
     #[test]

@@ -114,6 +114,16 @@ impl PyHdbError {
         Self::NotSupported(msg.into())
     }
 
+    /// Name the Arrow column of a refused value.
+    #[must_use]
+    pub(crate) fn in_column(self, column: &str) -> Self {
+        match self {
+            Self::Data(msg) => Self::Data(format!("column {column:?}: {msg}")),
+            Self::Programming(msg) => Self::Programming(format!("column {column:?}: {msg}")),
+            other => other,
+        }
+    }
+
     /// Name the 1-based `executemany` row of a refused value.
     #[must_use]
     pub(crate) fn in_row(self, row: usize) -> Self {
