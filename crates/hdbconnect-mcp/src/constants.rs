@@ -53,9 +53,17 @@ pub const OUTPUT_PARAMETERS_OMITTED: &str =
 pub const CALL_OUTCOME_UNKNOWN: &str =
     "the call ran with autocommit, so it may have been committed";
 
+/// Appended to the error of a call that failed inside an explicit transaction.
+pub const TRANSACTION_CALL_OUTCOME_UNKNOWN: &str = "the transaction was not committed, but a procedure that commits itself or runs DDL \
+     may have left changes";
+
 /// Appended to the error of a failed commit of an explicit transaction.
 pub const COMMIT_OUTCOME_UNKNOWN: &str =
     "the commit failed, so the call may or may not have been committed";
+
+/// Appended to the error of a failed commit of a DML statement.
+pub const DML_COMMIT_OUTCOME_UNKNOWN: &str =
+    "the commit failed, so the statement may or may not have been committed";
 
 /// Reply for a tool call that the end of the shutdown grace period cut off or refused.
 pub const SHUTTING_DOWN: &str =

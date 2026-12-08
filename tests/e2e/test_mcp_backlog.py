@@ -1,4 +1,4 @@
-"""MCP fetch size, schema cache, unknown call outcome and BOOLEAN procedure parameters."""
+"""MCP fetch size, schema cache, unknown call and commit outcome, BOOLEAN parameters."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 from hana_standin import MessageType
-from test_mcp import BINARY, mcp
+from test_mcp import BINARY, DML_FLAGS, mcp
 from test_mcp_tools import PROCEDURE_FLAGS, error_message
 
 if TYPE_CHECKING:
@@ -75,6 +75,7 @@ def test_call_procedure_documents_the_unknown_outcome(standin: Server, tmp_path:
         description, parameter = _call_description(client.request("tools/list", {}))
     for text in (description, parameter):
         assert "commit" in text.lower() and "fail" in text.lower(), text
+        assert "DDL" in text, text
 
 
 @pytest.mark.parametrize("explicit", [False, True])
@@ -87,6 +88,7 @@ def test_timed_out_call_reports_whether_it_may_have_committed(
     message = error_message(reply).lower()
     assert "timed out" in message or "timeout" in message, message
     assert ("autocommit" in message and "committed" in message) is not explicit, message
+    assert ("commits itself or runs ddl" in message) is explicit, message
 
 
 @pytest.mark.parametrize("explicit", [False, True])
@@ -99,6 +101,7 @@ def test_result_set_limit_reports_whether_the_call_may_have_committed(
     message = error_message(reply).lower()
     assert "result set" in message, message
     assert ("may have been committed" in message) is not explicit, message
+    assert ("commits itself or runs ddl" in message) is explicit, message
 
 
 def test_failed_commit_reports_an_unknown_outcome(standin: Server, tmp_path: Path) -> None:
@@ -106,6 +109,46 @@ def test_failed_commit_reports_an_unknown_outcome(standin: Server, tmp_path: Pat
         reply = client.call("call_procedure", procedure="FAILCOMMIT", explicit_transaction=True)
     message = error_message(reply)
     assert "the commit failed" in message, message
+
+
+def test_failed_dml_commit_reports_an_unknown_outcome(standin: Server, tmp_path: Path) -> None:
+    with mcp(tmp_path, *DML_FLAGS, HANA_URL=standin.url) as client:
+        reply = client.call("execute_dml", sql="INSERT INTO FAILCOMMIT VALUES (1)")
+        client.result("ping")
+    message = error_message(reply)
+    assert "the commit failed, so the statement may or may not" in message, message
+    requests = [e for e in standin.entries() if e["event"] == "request"]
+    failed = next(e["session"] for e in requests if (e["sql"] or "").upper() == "COMMIT")
+    assert requests[-1]["session"] != failed
+
+
+@pytest.mark.parametrize(
+    ("flags", "tool", "arguments"),
+    [
+        (DML_FLAGS, "execute_dml", {"sql": "INSERT INTO STALLCOMMIT VALUES (1)"}),
+        (
+            (*PROCEDURE_FLAGS, "--pool-size", "1"),
+            "call_procedure",
+            {"procedure": "STALLCOMMIT", "explicit_transaction": True},
+        ),
+    ],
+)
+def test_timed_out_commit_is_reported_and_its_session_discarded(
+    standin: Server,
+    tmp_path: Path,
+    flags: tuple[str, ...],
+    tool: str,
+    arguments: dict[str, object],
+) -> None:
+    with mcp(tmp_path, *flags, "--query-timeout", "1", HANA_URL=standin.url) as client:
+        message = error_message(client.call(tool, **arguments))
+        client.result("ping")
+    assert "timeout" in message and "may or may not have been committed" in message, message
+    requests = [e for e in standin.entries() if e["event"] == "request"]
+    stalled = next(e["session"] for e in requests if (e["sql"] or "").upper() == "COMMIT")
+    assert requests[-1]["session"] != stalled
+    after = [e["sql"] for e in requests if e["session"] == stalled]
+    assert "ROLLBACK" not in [(sql or "").upper() for sql in after], after
 
 
 @pytest.mark.skipif(not hasattr(signal, "SIGUSR1"), reason="needs POSIX signals")

@@ -51,6 +51,55 @@ impl Serialize for SqlValue {
     }
 }
 
+/// Why a Python value was not converted.
+#[derive(Debug)]
+pub enum ConversionError {
+    /// The value has no SQL representation.
+    Refused(PyHdbError),
+    /// Python raised while the value was read.
+    Raised(PyErr),
+}
+
+impl From<PyErr> for ConversionError {
+    fn from(error: PyErr) -> Self {
+        Self::Raised(error)
+    }
+}
+
+impl From<PyHdbError> for ConversionError {
+    fn from(error: PyHdbError) -> Self {
+        Self::Refused(error)
+    }
+}
+
+impl From<ConversionError> for PyErr {
+    fn from(error: ConversionError) -> Self {
+        match error {
+            ConversionError::Refused(refusal) => refusal.into(),
+            ConversionError::Raised(error) => error,
+        }
+    }
+}
+
+impl ConversionError {
+    /// Name the 1-based `executemany` row; an exception of Python keeps its type and gets
+    /// a note.
+    fn in_row(self, py: Python<'_>, row: usize) -> PyErr {
+        match self {
+            Self::Refused(refusal) => refusal.in_row(row).into(),
+            Self::Raised(error) => {
+                match error
+                    .value(py)
+                    .call_method1("add_note", (format!("row {row}"),))
+                {
+                    Ok(_) => error,
+                    Err(failed) => failed,
+                }
+            }
+        }
+    }
+}
+
 /// The values of one execution, in placeholder order.
 #[derive(Debug, Clone)]
 pub struct ParameterRow(Vec<SqlValue>);
@@ -69,11 +118,11 @@ impl From<Vec<SqlValue>> for ParameterRow {
 
 impl ParameterRow {
     /// Convert a Python sequence; nothing has been sent to the server if this fails.
-    pub(crate) fn from_python(params: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let sequence = params.cast::<PySequence>()?;
+    pub(crate) fn from_python(params: &Bound<'_, PyAny>) -> Result<Self, ConversionError> {
+        let sequence = params.cast::<PySequence>().map_err(PyErr::from)?;
         (0..sequence.len()?)
             .map(|i| python_to_sql(&sequence.get_item(i)?))
-            .collect::<PyResult<_>>()
+            .collect::<Result<_, _>>()
             .map(Self)
     }
 
@@ -91,17 +140,17 @@ impl ParameterRow {
                      parameter; bind a date, time or datetime value"
                 ))
             })?;
-            if target != Target::AsConverted {
-                target
-                    .apply(&mut bound.to_mut().0[index])
-                    .map_err(|problem| {
-                        PyHdbError::data(format!("parameter {position}: {problem}"))
-                    })?;
+            let converted = target
+                .apply(value)
+                .map_err(|problem| PyHdbError::data(format!("parameter {position}: {problem}")))?;
+            if let Some(converted) = converted {
+                bound.to_mut().0[index] = converted;
             }
         }
         Ok(bound)
     }
 
+    #[cfg(test)]
     pub(crate) fn values_mut(&mut self) -> &mut [SqlValue] {
         &mut self.0
     }
@@ -125,11 +174,15 @@ impl ParameterBatch {
     pub(crate) fn from_python(rows: &Bound<'_, PyAny>) -> PyResult<Self> {
         let sequence = rows.cast::<PySequence>()?;
         (0..sequence.len()?)
-            .map(|i| ParameterRow::from_python(&sequence.get_item(i)?))
+            .map(|i| {
+                ParameterRow::from_python(&sequence.get_item(i)?)
+                    .map_err(|error| error.in_row(rows.py(), i + 1))
+            })
             .collect::<PyResult<_>>()
             .map(Self)
     }
 
+    #[cfg(test)]
     pub(crate) fn rows_mut(&mut self) -> &mut [ParameterRow] {
         &mut self.0
     }
@@ -169,7 +222,7 @@ fn format_datetime(obj: &Bound<'_, PyAny>) -> PyResult<String> {
 }
 
 /// Format a `datetime.time`, rejecting what HANA `TIME` cannot hold.
-fn format_time(obj: &Bound<'_, PyAny>) -> PyResult<String> {
+fn format_time(obj: &Bound<'_, PyAny>) -> Result<String, ConversionError> {
     let hour: u32 = obj.getattr("hour")?.extract()?;
     let minute: u32 = obj.getattr("minute")?.extract()?;
     let second: u32 = obj.getattr("second")?.extract()?;
@@ -188,7 +241,7 @@ fn format_time(obj: &Bound<'_, PyAny>) -> PyResult<String> {
 }
 
 /// Convert a single Python value.
-fn python_to_sql(obj: &Bound<'_, PyAny>) -> PyResult<SqlValue> {
+fn python_to_sql(obj: &Bound<'_, PyAny>) -> Result<SqlValue, ConversionError> {
     if obj.is_none() {
         return Ok(SqlValue::Null);
     }
@@ -216,7 +269,7 @@ fn python_to_sql(obj: &Bound<'_, PyAny>) -> PyResult<SqlValue> {
     }
     if obj.is_instance_of::<PyInt>() {
         return obj
-            .extract()
+            .extract::<i64>()
             .map(SqlValue::Int)
             .map_err(|_| PyHdbError::data("integer is outside the 64-bit range").into());
     }
@@ -280,6 +333,44 @@ mod tests {
             Ok(SqlValue::Float(double)) if double.to_bits() == 3.0_f64.to_bits()
         );
         assert!(bind(SqlValue::Int((1 << 53) + 1), TypeId::DOUBLE).is_err());
+    }
+
+    #[test]
+    fn floats_reach_a_decimal_parameter_as_shortest_text() {
+        for (value, expected) in [
+            (1e-20, "0.00000000000000000001"),
+            (1.5e-16, "0.00000000000000015"),
+            (123.456, "123.456"),
+        ] {
+            assert_matches!(
+                bind(SqlValue::Float(value), TypeId::DECIMAL),
+                Ok(SqlValue::String(text)) if text == expected
+            );
+        }
+        for parameter in [TypeId::FIXED8, TypeId::FIXED12, TypeId::FIXED16] {
+            assert_matches!(
+                bind(SqlValue::Float(123.456), parameter),
+                Ok(SqlValue::String(text)) if text == "123.456"
+            );
+        }
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(bind(SqlValue::Float(value), TypeId::FIXED8).is_err());
+        }
+    }
+
+    #[test]
+    fn text_out_of_range_for_a_float_parameter_is_refused() {
+        let text = |value: &str| SqlValue::String(value.into());
+        assert!(bind(text("1e39"), TypeId::REAL).is_err());
+        assert!(bind(text("-1e39"), TypeId::REAL).is_err());
+        assert!(bind(text("1e309"), TypeId::DOUBLE).is_err());
+        assert!(bind(text("1e39"), TypeId::DOUBLE).is_ok());
+        for value in ["16777217", "inf", "-Infinity", "NaN", "abc"] {
+            assert_matches!(
+                bind(text(value), TypeId::REAL),
+                Ok(SqlValue::String(kept)) if kept == value
+            );
+        }
     }
 
     #[test]

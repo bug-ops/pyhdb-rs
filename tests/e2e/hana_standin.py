@@ -31,6 +31,7 @@ Statements are answered by the case-insensitive markers they contain:
 ``MIXPARAM``        placeholders are described, in turn, as NVARCHAR, DOUBLE, DECIMAL,
                     BOOLEAN, DAYDATE, LONGDATE, VARBINARY, NCLOB and BLOB
 ``FAILCOMMIT``      the next COMMIT of this session is a server error
+``STALLCOMMIT``     the next COMMIT of this session is never answered
 ``STALL_RESET``     every later ROLLBACK of this session is never answered
 ==================  ============================================================
 
@@ -500,6 +501,7 @@ PROCEDURES = {
     ("SYSTEM", "FAILPROC"),
     ("SYSTEM", "FLAG"),
     ("SYSTEM", "FAILCOMMIT"),
+    ("SYSTEM", "STALLCOMMIT"),
     ("SYSTEM", "TWOSETS"),
     ("SYSTEM", "SLEEP_3000"),
     ("APP", "P1"),
@@ -693,6 +695,7 @@ class Session:
     lobs: LobStore = field(default_factory=LobStore)
     stall_reset: bool = False
     fail_commit: bool = False
+    stall_commit: bool = False
 
     def _new_id(self) -> int:
         self.next_id += 1
@@ -818,6 +821,9 @@ class Session:
             await asyncio.Event().wait()
         self.stall_reset |= "STALL_RESET" in upper
         self.fail_commit |= "FAILCOMMIT" in upper
+        self.stall_commit |= "STALLCOMMIT" in upper
+        if self.stall_commit and upper == "COMMIT":
+            await asyncio.Event().wait()
         if match := re.search(r"SLEEP_(\d+)", upper):
             await asyncio.sleep(int(match.group(1)) / 1000)
         if "DROP_CONN" in upper:

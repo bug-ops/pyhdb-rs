@@ -48,6 +48,7 @@ tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
 url = { workspace = true }
 
 [dev-dependencies]
+arrow-buffer = { workspace = true }
 criterion = { workspace = true }
 proptest = { workspace = true }
 

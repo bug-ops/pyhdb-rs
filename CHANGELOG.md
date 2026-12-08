@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **BREAKING** **`pyhdb-rs`**: a `float` for a `DECIMAL` parameter is sent as its shortest round-trip text and NaN/infinity are refused; out-of-range `Decimal`/text for `REAL`/`DOUBLE` raises `DataError` (#389)
 - **BREAKING** **`pyhdb-rs`**: an `int` for a date/time parameter raises `ProgrammingError`; the `CursorHoldability` stub is no longer an `IntEnum` (#382)
 - **BREAKING** **`hdbconnect-arrow`**: `BatchConfig::floating_decimal` removed; `String::from_hana` rejects non-string values (#382)
 - **`pyhdb-rs`**: `executemany_arrow` chunk budget counts per-value overhead (#382)
@@ -55,6 +56,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`pyhdb-rs`**: `executemany_arrow` validates a shared dictionary once per ingestion (#389)
+- **`pyhdb-rs`**: `executemany` errors caused by one row name that row (#389)
+- **`hdbconnect-mcp`**: commits are bounded by the query timeout, and failed commits and failed `explicit_transaction` calls report that the outcome may be unknown (#389)
 - **`pyhdb-rs`**: `execute`, `executemany` and `callproc` bind `float` to `REAL` and `int` to `DOUBLE`/`REAL` when exact (#382)
 - **`hdbconnect-mcp`**: `call_procedure` errors after the call was sent say the outcome may be unknown (#382)
 - **`pyhdb-rs`**: pooled connections restore driver settings before reuse and are discarded after client info changes (#374)

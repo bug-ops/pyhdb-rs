@@ -199,7 +199,9 @@ impl PyCursor {
     /// of affected rows. Integer columns are refused for date and time parameters.
     /// Dictionary columns are bound as their values. An integer or float column value that
     /// a `DOUBLE` or `REAL` parameter cannot hold exactly raises `DataError`; decimal and
-    /// text values are rounded to the nearest float.
+    /// text values are rounded to the nearest float, and raise `DataError` when out of their
+    /// range. A float bound to a `DECIMAL` parameter is sent as its shortest round-trip
+    /// text; NaN and infinity raise `DataError`.
     ///
     /// Args:
     ///     sql: INSERT, UPSERT, REPLACE, UPDATE, DELETE or MERGE statement
