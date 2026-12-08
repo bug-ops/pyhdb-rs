@@ -13,6 +13,10 @@ use hdbconnect_async::TypeId;
 use proptest::prelude::*;
 
 /// Converts one floating DECIMAL column and returns the values as decimal strings.
+#[expect(
+    clippy::expect_used,
+    reason = "test helper: a missing batch or a wrong column type must fail the test"
+)]
 fn convert(
     floating: FloatingDecimalType,
     rounding: DecimalRounding,
@@ -45,6 +49,10 @@ fn convert(
         .collect())
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "test helper: callers pass only scales in range"
+)]
 fn decimal128(scale: i8) -> FloatingDecimalType {
     FloatingDecimalType::decimal128(scale).expect("scale in range")
 }
