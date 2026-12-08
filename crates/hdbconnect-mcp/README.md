@@ -321,7 +321,7 @@ Execute a stored procedure. Disabled by default — requires `--no-read-only --a
 - `explicit_transaction` (optional) — Disable auto-commit for this call
 - `force` (optional) — Skip the interactive confirmation prompt
 
-**Unknown outcome:** without `explicit_transaction`, the call runs with auto-commit, so a call reported as failed may still have committed. Check the data before you retry. A timeout reply says so, and a server shutdown reply states that a call that had already started has an unknown outcome.
+**Unknown outcome:** without `explicit_transaction`, the call runs with auto-commit, so a call reported as failed may still have committed. Every error raised after the `CALL` was sent says so, such as a timeout or an exceeded result set limit. With `explicit_transaction`, a failed commit reports an unknown outcome too. Even then, a procedure that commits itself or runs auto-committing DDL can leave writes behind, and the error does not say so. Check the data before you retry. In addition, a server shutdown reply states that a call that had already started has an unknown outcome.
 
 **Returns** the result sets and the values of `OUT` and `INOUT` parameters:
 ```json

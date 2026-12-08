@@ -23,11 +23,12 @@ use pyo3_arrow::input::AnyRecordBatch;
 use pyo3_arrow::{PyRecordBatch, PyRecordBatchReader};
 
 use super::params::{ParameterBatch, ParameterRow, SqlValue};
+use super::target::{Target, ValueClass};
 use crate::error::PyHdbError;
 
 /// Most rows of one batch execution.
 const INGEST_CHUNK_ROWS: usize = 10_000;
-/// Most converted payload of one batch execution; a larger row is sent alone.
+/// Most memory the converted rows of one batch execution hold; a larger row is sent alone.
 const INGEST_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 
 const SECONDS_PER_DAY: i64 = 86_400;
@@ -104,18 +105,19 @@ impl ColumnKind {
         })
     }
 
-    const fn is_integer(self) -> bool {
-        matches!(
-            self,
+    const fn class(self) -> ValueClass {
+        match self {
             Self::Int8
-                | Self::Int16
-                | Self::Int32
-                | Self::Int64
-                | Self::UInt8
-                | Self::UInt16
-                | Self::UInt32
-                | Self::UInt64
-        )
+            | Self::Int16
+            | Self::Int32
+            | Self::Int64
+            | Self::UInt8
+            | Self::UInt16
+            | Self::UInt32
+            | Self::UInt64 => ValueClass::Integer,
+            Self::Float32 | Self::Float64 => ValueClass::Float,
+            _ => ValueClass::Other,
+        }
     }
 
     /// The value at `row`; errors describe the problem without quoting the value.
@@ -186,6 +188,49 @@ impl ColumnKind {
     }
 }
 
+/// A column as it is stored: the values themselves, or keys into a dictionary of them.
+#[derive(Debug, Clone, Copy)]
+enum ColumnLayout {
+    Plain(ColumnKind),
+    Dictionary(ColumnKind),
+}
+
+impl ColumnLayout {
+    fn of(data_type: &DataType) -> Option<Self> {
+        match data_type {
+            DataType::Dictionary(_, values) => ColumnKind::of(values).map(Self::Dictionary),
+            _ => ColumnKind::of(data_type).map(Self::Plain),
+        }
+    }
+
+    const fn kind(self) -> ColumnKind {
+        match self {
+            Self::Plain(kind) | Self::Dictionary(kind) => kind,
+        }
+    }
+
+    /// Dictionary values are looked up per row, so a batch is never decoded as a whole.
+    fn value(self, array: &dyn Array, row: usize) -> Result<SqlValue, &'static str> {
+        const BAD_KEY: &str = "dictionary key is not a valid index";
+        let Self::Dictionary(kind) = self else {
+            return self.kind().value(array, row);
+        };
+        let dictionary = array.as_any_dictionary();
+        let keys = dictionary.keys();
+        match ColumnKind::of(keys.data_type())
+            .ok_or(BAD_KEY)?
+            .value(keys, row)?
+        {
+            SqlValue::Null => Ok(SqlValue::Null),
+            SqlValue::Int(key) => kind.value(
+                dictionary.values().as_ref(),
+                usize::try_from(key).map_err(|_| BAD_KEY)?,
+            ),
+            _ => Err(BAD_KEY),
+        }
+    }
+}
+
 /// Values above `BIGINT` are sent as text, which a `DECIMAL` column accepts.
 fn unsigned(value: u64) -> SqlValue {
     i64::try_from(value).map_or_else(|_| SqlValue::String(value.to_string()), SqlValue::Int)
@@ -248,88 +293,18 @@ fn timestamp(value: i64, unit: TimeUnit) -> Result<SqlValue, &'static str> {
     Ok(SqlValue::String(text))
 }
 
-const fn payload_size(value: &SqlValue) -> usize {
-    match value {
-        SqlValue::Null | SqlValue::Bool(_) => 1,
-        SqlValue::Int(_) | SqlValue::Float(_) | SqlValue::Real(_) => 8,
+/// Memory a converted value holds: the value itself and what it allocates.
+const fn held_size(value: &SqlValue) -> usize {
+    let allocated = match value {
+        SqlValue::Null
+        | SqlValue::Bool(_)
+        | SqlValue::Int(_)
+        | SqlValue::Float(_)
+        | SqlValue::Real(_) => 0,
         SqlValue::String(text) => text.len(),
         SqlValue::Bytes(bytes) => bytes.len(),
-    }
-}
-
-/// What the values of a column need before the driver can bind them to their parameter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Target {
-    AsConverted,
-    Double,
-    Real,
-}
-
-impl Target {
-    /// `None` if the column must not be bound to a parameter of this type.
-    const fn of(kind: ColumnKind, parameter: TypeId) -> Option<Self> {
-        let integer = kind.is_integer();
-        let float = matches!(kind, ColumnKind::Float32 | ColumnKind::Float64);
-        match parameter {
-            // The driver would take an integer as the internal tick count of the type.
-            TypeId::LONGDATE | TypeId::SECONDDATE | TypeId::DAYDATE | TypeId::SECONDTIME
-                if integer =>
-            {
-                None
-            }
-            TypeId::DOUBLE if integer => Some(Self::Double),
-            TypeId::REAL if integer || float => Some(Self::Real),
-            _ => Some(Self::AsConverted),
-        }
-    }
-
-    fn apply(self, value: &mut SqlValue) -> Result<(), &'static str> {
-        if self == Self::AsConverted {
-            return Ok(());
-        }
-        let integer = match value {
-            SqlValue::Int(v) => Some(i128::from(*v)),
-            // An unsigned value above BIGINT.
-            SqlValue::String(v) => v.parse::<i128>().ok(),
-            _ => None,
-        };
-        if let Some(integer) = integer {
-            *value = SqlValue::Float(exact_double(integer)?);
-        }
-        if self == Self::Real
-            && let SqlValue::Float(double) = *value
-        {
-            *value = SqlValue::Real(exact_real(double)?);
-        }
-        Ok(())
-    }
-}
-
-#[expect(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    reason = "the round trip detects any loss"
-)]
-const fn exact_double(value: i128) -> Result<f64, &'static str> {
-    let double = value as f64;
-    if double as i128 == value {
-        Ok(double)
-    } else {
-        Err("integer cannot be stored exactly in a floating-point parameter")
-    }
-}
-
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the round trip detects any loss"
-)]
-fn exact_real(value: f64) -> Result<f32, &'static str> {
-    let real = value as f32;
-    if value.is_nan() || f64::from(real).to_bits() == value.to_bits() {
-        Ok(real)
-    } else {
-        Err("number cannot be stored exactly in a REAL parameter")
-    }
+    };
+    size_of::<SqlValue>() + allocated
 }
 
 /// The columns of the data matched against the parameters of the prepared statement.
@@ -384,7 +359,7 @@ fn import_reader(data: &Bound<'_, PyAny>) -> PyResult<Box<dyn RecordBatchReader 
 /// Arrow data being turned into parameter batches.
 pub struct ArrowParameterStream {
     reader: Fuse<Box<dyn RecordBatchReader + Send>>,
-    columns: Vec<(String, ColumnKind)>,
+    columns: Vec<(String, ColumnLayout)>,
     /// The input batch being read and its next row.
     current: Option<(RecordBatch, usize)>,
     /// A row that did not fit the previous chunk.
@@ -415,8 +390,8 @@ impl ArrowParameterStream {
             .fields()
             .iter()
             .map(|field| {
-                ColumnKind::of(field.data_type())
-                    .map(|kind| (field.name().clone(), kind))
+                ColumnLayout::of(field.data_type())
+                    .map(|layout| (field.name().clone(), layout))
                     .ok_or_else(|| {
                         PyHdbError::not_supported(format!(
                             "column {:?} has unsupported Arrow type {}",
@@ -446,8 +421,8 @@ impl ArrowParameterStream {
         self.columns
             .iter()
             .zip(parameters)
-            .map(|((name, kind), parameter)| {
-                Target::of(*kind, parameter)
+            .map(|((name, layout), parameter)| {
+                Target::of(layout.kind().class(), parameter)
                     .map(|target| (name.clone(), target))
                     .ok_or_else(|| {
                         PyHdbError::programming(format!(
@@ -502,7 +477,7 @@ impl ArrowParameterStream {
 
 /// Check offsets, lengths and UTF-8 of an imported batch: the producer is not trusted, and
 /// the accessors used on the values assume valid arrays.
-fn validate(columns: &[(String, ColumnKind)], batch: &RecordBatch) -> Result<(), PyHdbError> {
+fn validate(columns: &[(String, ColumnLayout)], batch: &RecordBatch) -> Result<(), PyHdbError> {
     for ((name, _), array) in columns.iter().zip(batch.columns()) {
         // The Arrow error is left out, as it can describe the data.
         array.to_data().validate_full().map_err(|_| {
@@ -513,19 +488,19 @@ fn validate(columns: &[(String, ColumnKind)], batch: &RecordBatch) -> Result<(),
 }
 
 fn convert_row(
-    columns: &[(String, ColumnKind)],
+    columns: &[(String, ColumnLayout)],
     batch: &RecordBatch,
     row: usize,
 ) -> Result<SizedRow, PyHdbError> {
-    let mut size = 0_usize;
+    let mut size = size_of::<ParameterRow>();
     let values = columns
         .iter()
         .zip(batch.columns())
-        .map(|((name, kind), array)| {
-            let value = kind
+        .map(|((name, layout), array)| {
+            let value = layout
                 .value(array.as_ref(), row)
                 .map_err(|problem| PyHdbError::data(format!("column {name:?}: {problem}")))?;
-            size = size.saturating_add(payload_size(&value));
+            size = size.saturating_add(held_size(&value));
             Ok(value)
         })
         .collect::<Result<Vec<_>, PyHdbError>>()?;
@@ -538,7 +513,8 @@ mod tests {
     use std::sync::Arc;
 
     use arrow_array::{
-        ArrayRef, BinaryArray, Date64Array, Int64Array, NullArray, RecordBatchIterator,
+        ArrayRef, BinaryArray, BooleanArray, Date64Array, DictionaryArray, Float32Array,
+        Float64Array, Int8Array, Int32Array, Int64Array, NullArray, RecordBatchIterator,
         StringArray, TimestampNanosecondArray, UInt64Array,
     };
     use arrow_schema::Field;
@@ -583,10 +559,73 @@ mod tests {
 
     #[test]
     fn the_byte_budget_is_16_mib() {
-        let half = vec![0_u8; 8 * 1024 * 1024];
+        let overhead = size_of::<ParameterRow>() + size_of::<SqlValue>();
+        let half = vec![0_u8; INGEST_CHUNK_BYTES / 2 - overhead];
         let values: Vec<&[u8]> = vec![&half, &half, b"x"];
         let data = stream(vec![batch(Arc::new(BinaryArray::from(values)))]);
         assert_eq!(chunk_sizes(data), [2, 1]);
+    }
+
+    #[test]
+    fn the_byte_budget_counts_every_value() {
+        let columns = 1_000;
+        let flags: ArrayRef = Arc::new(BooleanArray::from(vec![true; INGEST_CHUNK_ROWS]));
+        let wide =
+            RecordBatch::try_from_iter((0..columns).map(|i| (format!("c{i}"), flags.clone())))
+                .unwrap();
+        let row = size_of::<ParameterRow>() + columns * size_of::<SqlValue>();
+        assert_eq!(chunk_sizes(stream(vec![wide]))[0], INGEST_CHUNK_BYTES / row);
+    }
+
+    #[test]
+    fn float_columns_reach_a_real_parameter_only_exactly() {
+        let bind = |array: ArrayRef| {
+            let mut data = stream(vec![batch(array)]);
+            let targets = data.targets(std::iter::once(TypeId::REAL)).unwrap();
+            let mut chunk = data.next_chunk().unwrap().unwrap();
+            targets
+                .apply(&mut chunk)
+                .map(|()| chunk.rows_mut()[0].values_mut()[0].clone())
+        };
+        let columns: [ArrayRef; 2] = [
+            Arc::new(Float32Array::from(vec![1.5])),
+            Arc::new(Float64Array::from(vec![1.5])),
+        ];
+        for exact in columns {
+            assert_matches!(bind(exact), Ok(SqlValue::Real(_)));
+        }
+        assert!(bind(Arc::new(Float64Array::from(vec![0.1]))).is_err());
+    }
+
+    #[test]
+    fn dictionary_columns_bind_their_values() {
+        let keys = Int8Array::from(vec![Some(1), None, Some(0), Some(2)]);
+        let values = StringArray::from(vec![Some("a"), Some("b"), None]);
+        let array = DictionaryArray::new(keys, Arc::new(values));
+        let mut chunk = stream(vec![batch(Arc::new(array))])
+            .next_chunk()
+            .unwrap()
+            .unwrap();
+        let bound: Vec<_> = chunk
+            .rows_mut()
+            .iter_mut()
+            .map(|row| row.values_mut()[0].clone())
+            .collect();
+        assert_matches!(
+            bound.as_slice(),
+            [SqlValue::String(b), SqlValue::Null, SqlValue::String(a), SqlValue::Null]
+                if b == "b" && a == "a"
+        );
+    }
+
+    #[test]
+    fn dictionary_values_follow_the_rules_of_their_type() {
+        let array = DictionaryArray::new(
+            Int32Array::from(vec![0]),
+            Arc::new(Int64Array::from(vec![20_240_101])),
+        );
+        let data = stream(vec![batch(Arc::new(array))]);
+        assert!(data.targets(std::iter::once(TypeId::LONGDATE)).is_err());
     }
 
     #[test]
@@ -662,7 +701,7 @@ class Producer:
         }
         assert!(data.targets(std::iter::once(TypeId::BIGINT)).is_ok());
         assert_eq!(
-            Target::of(ColumnKind::Utf8, TypeId::LONGDATE),
+            Target::of(ColumnKind::Utf8.class(), TypeId::LONGDATE),
             Some(Target::AsConverted)
         );
     }

@@ -534,7 +534,7 @@ impl PyConnection {
             .open_result(OpenResult::rows(result_set, executed.statement))?;
         Ok(PyRecordBatchReader::from_slot(
             Arc::new(slot),
-            PyArrowConfig::batch_config(config),
+            PyArrowConfig::reader_config(config),
         )?)
     }
 

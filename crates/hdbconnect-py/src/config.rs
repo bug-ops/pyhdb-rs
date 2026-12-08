@@ -61,6 +61,15 @@ impl From<PyDecimalRounding> for DecimalRounding {
     }
 }
 
+/// Settings of one Arrow result stream.
+#[derive(Debug, Clone)]
+pub(crate) struct ReaderConfig {
+    /// Arrow type of floating `DECIMAL` columns, applied to the schema.
+    pub(crate) floating_decimal: FloatingDecimalType,
+    /// Settings of the row to batch conversion.
+    pub(crate) batch: BatchConfig,
+}
+
 /// The `floating_decimal_scale` argument, validated while it is extracted.
 #[derive(Debug, Clone, Copy)]
 struct FloatingScale {
@@ -124,15 +133,16 @@ impl PyArrowConfig {
     }
 
     /// Conversion settings for `config`, or the defaults without one.
-    pub(crate) fn batch_config(config: Option<&Self>) -> BatchConfig {
+    pub(crate) fn reader_config(config: Option<&Self>) -> ReaderConfig {
         let config = config.cloned().unwrap_or_default();
-        let floating = config
-            .floating_scale
-            .map_or_else(FloatingDecimalType::default, |scale| scale.floating);
-        BatchConfig::with_batch_size(config.batch_size)
-            .max_lob_bytes(config.max_lob_bytes)
-            .floating_decimal(floating)
-            .decimal_rounding(config.decimal_rounding.into())
+        ReaderConfig {
+            floating_decimal: config
+                .floating_scale
+                .map_or_else(FloatingDecimalType::default, |scale| scale.floating),
+            batch: BatchConfig::with_batch_size(config.batch_size)
+                .max_lob_bytes(config.max_lob_bytes)
+                .decimal_rounding(config.decimal_rounding.into()),
+        }
     }
 }
 
@@ -472,19 +482,19 @@ mod tests {
 
     #[test]
     fn arrow_config_passes_the_decimal_options_on() {
-        let default = PyArrowConfig::batch_config(None);
+        let default = PyArrowConfig::reader_config(None);
         assert_eq!(default.floating_decimal, FloatingDecimalType::Decimal256);
-        assert_eq!(default.decimal_rounding, DecimalRounding::Exact);
+        assert_eq!(default.batch.decimal_rounding, DecimalRounding::Exact);
 
         let config =
             PyArrowConfig::new(10, None, FloatingScale::new(7), PyDecimalRounding::HalfEven)
                 .unwrap();
-        let batch = PyArrowConfig::batch_config(Some(&config));
+        let reader = PyArrowConfig::reader_config(Some(&config));
         assert_eq!(
-            batch.floating_decimal,
+            reader.floating_decimal,
             FloatingDecimalType::decimal128(7).unwrap()
         );
-        assert_eq!(batch.decimal_rounding, DecimalRounding::HalfEven);
+        assert_eq!(reader.batch.decimal_rounding, DecimalRounding::HalfEven);
         assert_eq!(config.floating_decimal_scale(), Some(7));
         assert!(FloatingScale::new(39).is_none());
         assert!(FloatingScale::new(-1).is_none());
@@ -512,10 +522,12 @@ mod tests {
     fn arrow_config_passes_the_lob_limit_on() {
         let config = arrow_config(10, Some(5)).unwrap();
         assert_eq!(
-            PyArrowConfig::batch_config(Some(&config)).max_lob_bytes,
+            PyArrowConfig::reader_config(Some(&config))
+                .batch
+                .max_lob_bytes,
             Some(5)
         );
-        assert_eq!(PyArrowConfig::batch_config(None).max_lob_bytes, None);
+        assert_eq!(PyArrowConfig::reader_config(None).batch.max_lob_bytes, None);
         assert!(arrow_config(10, Some(0)).is_err());
     }
 

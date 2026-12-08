@@ -48,7 +48,7 @@ TLS SHALL verify the server certificate unless the user explicitly disables veri
 
 ## NFR-SEC-003
 
-Dependency advisories SHALL fail CI unless an exception is recorded with a reason; third-party CI actions are pinned to commit SHAs. Gaps: #238, #251.
+Dependency advisories SHALL fail CI unless an exception is recorded with a reason; third-party CI actions are pinned to commit SHAs. Gaps: #238.
 
 ## NFR-COM-001
 

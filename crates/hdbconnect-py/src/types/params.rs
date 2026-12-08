@@ -1,10 +1,14 @@
 //! Conversion of Python parameter values into values the driver can bind.
 
+use std::borrow::Cow;
+
+use hdbconnect_async::TypeId;
 use pyo3::prelude::*;
 use pyo3::types::{PyByteArray, PyBytes, PyFloat, PyInt, PySequence, PyString};
 use serde::{Serialize, Serializer};
 
 use super::cache::{get_date_cls, get_datetime_cls, get_decimal_cls, get_time_cls};
+use super::target::{Target, ValueClass};
 use crate::error::PyHdbError;
 
 /// One bound SQL parameter.
@@ -21,6 +25,16 @@ pub enum SqlValue {
     Real(f32),
     String(String),
     Bytes(Vec<u8>),
+}
+
+impl SqlValue {
+    const fn class(&self) -> ValueClass {
+        match self {
+            Self::Int(_) => ValueClass::Integer,
+            Self::Float(_) | Self::Real(_) => ValueClass::Float,
+            Self::Null | Self::Bool(_) | Self::String(_) | Self::Bytes(_) => ValueClass::Other,
+        }
+    }
 }
 
 impl Serialize for SqlValue {
@@ -61,6 +75,31 @@ impl ParameterRow {
             .map(|i| python_to_sql(&sequence.get_item(i)?))
             .collect::<PyResult<_>>()
             .map(Self)
+    }
+
+    /// The row as the parameters of the prepared statement take it.
+    pub(crate) fn bound_to(
+        &self,
+        parameters: impl Iterator<Item = TypeId>,
+    ) -> Result<Cow<'_, Self>, PyHdbError> {
+        let mut bound = Cow::Borrowed(self);
+        for (index, (value, parameter)) in self.0.iter().zip(parameters).enumerate() {
+            let position = index + 1;
+            let target = Target::of(value.class(), parameter).ok_or_else(|| {
+                PyHdbError::programming(format!(
+                    "parameter {position}: an integer cannot be bound to a {parameter:?} \
+                     parameter; bind a date, time or datetime value"
+                ))
+            })?;
+            if target != Target::AsConverted {
+                target
+                    .apply(&mut bound.to_mut().0[index])
+                    .map_err(|problem| {
+                        PyHdbError::data(format!("parameter {position}: {problem}"))
+                    })?;
+            }
+        }
+        Ok(bound)
     }
 
     pub(crate) fn values_mut(&mut self) -> &mut [SqlValue] {
@@ -196,4 +235,58 @@ fn python_to_sql(obj: &Bound<'_, PyAny>) -> PyResult<SqlValue> {
         obj.get_type().name()?
     ))
     .into())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::assert_matches;
+
+    use super::*;
+
+    fn bind(value: SqlValue, parameter: TypeId) -> Result<SqlValue, PyHdbError> {
+        let row = ParameterRow::from(vec![value]);
+        let bound = row.bound_to(std::iter::once(parameter))?;
+        Ok(bound.0[0].clone())
+    }
+
+    #[test]
+    fn integers_are_refused_for_temporal_parameters() {
+        for parameter in [
+            TypeId::LONGDATE,
+            TypeId::SECONDDATE,
+            TypeId::DAYDATE,
+            TypeId::SECONDTIME,
+        ] {
+            let error = bind(SqlValue::Int(20_240_101), parameter).unwrap_err();
+            assert!(error.to_string().contains("parameter 1"), "{error}");
+            assert!(!error.to_string().contains("20240101"), "{error}");
+        }
+    }
+
+    #[test]
+    fn numbers_reach_a_real_parameter_only_exactly() {
+        assert_matches!(
+            bind(SqlValue::Float(1.5), TypeId::REAL),
+            Ok(SqlValue::Real(_))
+        );
+        assert_matches!(bind(SqlValue::Int(2), TypeId::REAL), Ok(SqlValue::Real(_)));
+        assert!(bind(SqlValue::Float(0.1), TypeId::REAL).is_err());
+    }
+
+    #[test]
+    fn integers_reach_a_double_parameter_only_exactly() {
+        assert_matches!(
+            bind(SqlValue::Int(3), TypeId::DOUBLE),
+            Ok(SqlValue::Float(double)) if double.to_bits() == 3.0_f64.to_bits()
+        );
+        assert!(bind(SqlValue::Int((1 << 53) + 1), TypeId::DOUBLE).is_err());
+    }
+
+    #[test]
+    fn text_is_left_for_the_driver_to_parse() {
+        assert_matches!(
+            bind(SqlValue::String("0.1".into()), TypeId::REAL),
+            Ok(SqlValue::String(text)) if text == "0.1"
+        );
+    }
 }

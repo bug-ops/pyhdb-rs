@@ -89,6 +89,25 @@ def test_timed_out_call_reports_whether_it_may_have_committed(
     assert ("autocommit" in message and "committed" in message) is not explicit, message
 
 
+@pytest.mark.parametrize("explicit", [False, True])
+def test_result_set_limit_reports_whether_the_call_may_have_committed(
+    standin: Server, tmp_path: Path, explicit: bool
+) -> None:
+    flags = (*PROCEDURE_FLAGS, "--procedure-max-result-sets", "1")
+    with mcp(tmp_path, *flags, HANA_URL=standin.url) as client:
+        reply = client.call("call_procedure", procedure="TWOSETS", explicit_transaction=explicit)
+    message = error_message(reply).lower()
+    assert "result set" in message, message
+    assert ("may have been committed" in message) is not explicit, message
+
+
+def test_failed_commit_reports_an_unknown_outcome(standin: Server, tmp_path: Path) -> None:
+    with mcp(tmp_path, *PROCEDURE_FLAGS, HANA_URL=standin.url) as client:
+        reply = client.call("call_procedure", procedure="FAILCOMMIT", explicit_transaction=True)
+    message = error_message(reply)
+    assert "the commit failed" in message, message
+
+
 @pytest.mark.skipif(not hasattr(signal, "SIGUSR1"), reason="needs POSIX signals")
 def test_shutdown_reply_states_the_outcome_is_unknown(standin: Server, tmp_path: Path) -> None:
     flags = (*PROCEDURE_FLAGS, "--query-timeout", "60")

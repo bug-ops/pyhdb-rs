@@ -175,6 +175,11 @@ async with pool.acquire() as conn:
 
 Parameterized statements are prepared once and cached per connection (16 by default). Change the size with `ConnectionConfig(max_cached_statements=...)`; `0` disables the cache. Integers must fit in 64 bits, otherwise `DataError` is raised.
 
+`execute`, `executemany`, `callproc` and `execute_arrow` check numbers against the parameter type:
+
+- An integer bound to a date or time parameter raises `ProgrammingError`. Pass a `date`, `time` or `datetime` value.
+- An integer bound to `DOUBLE`, or an integer or float bound to `REAL`, raises `DataError` if the parameter cannot hold it exactly.
+
 ## Bulk writes from Arrow data
 
 `executemany_arrow` runs a DML statement once per row of a Polars, PyArrow or pandas frame, without building Python tuples. Columns bind to the `?` placeholders in order.
@@ -196,11 +201,11 @@ On an async cursor, write `await cursor.executemany_arrow(sql, data)`.
 
 - **Statements:** `INSERT`, `UPSERT`, `REPLACE`, `UPDATE`, `DELETE` and `MERGE` only. Anything else, including `CALL`, raises `ProgrammingError`.
 - **Input:** any object with `__arrow_c_stream__` or `__arrow_c_array__`.
-- **Chunks:** rows are sent in chunks of at most 10,000 rows or 16 MiB (a larger single row goes alone).
+- **Chunks:** rows are sent in chunks of at most 10,000 rows or 16 MiB of converted values, including per-value overhead (a larger single row goes alone).
 - **Transactions:** under autocommit, each chunk commits on its own, so a failure leaves earlier chunks committed. Turn autocommit off to apply all rows or none.
 - **Empty data:** nothing is sent, and neither the statement nor the column count is checked against the database.
 - **pandas:** requires pandas 2.2 or later. A non-default index arrives as an extra column; pass `pyarrow.Table.from_pandas(df, preserve_index=False)` to drop it.
-- **Types:** dictionary columns (pandas `category`, Polars `Categorical` and `Enum`) and `Float16` are not supported and raise `NotSupportedError`; cast them first. A time with a fraction of a second, or a timestamp finer than 100 ns, raises `DataError`.
+- **Types:** dictionary columns (pandas `category`, Polars `Categorical` and `Enum`) bind as their values. `Float16` and nested types raise `NotSupportedError`; cast them first. A time with a fraction of a second, or a timestamp finer than 100 ns, raises `DataError`.
 - **Dates and times:** integer columns are refused for date and time parameters.
 - **`DOUBLE` and `REAL`:** an integer or float value that the parameter cannot hold exactly raises `DataError`. Decimal and text values are rounded to the nearest float.
 

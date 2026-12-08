@@ -28,12 +28,13 @@ use std::task::Poll;
 
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
-use hdbconnect_arrow::{BatchConfig, HanaBatchProcessor, SchemaMapper};
+use hdbconnect_arrow::{HanaBatchProcessor, SchemaMapper};
 use hdbconnect_async::ResultSet;
 use pyo3::prelude::*;
 
 #[cfg(feature = "async")]
 use crate::async_support::{Revocation, SessionRef};
+use crate::config::ReaderConfig;
 use crate::error::PyHdbError;
 #[cfg(feature = "async")]
 use crate::runtime::InRuntime;
@@ -64,10 +65,10 @@ struct BatchStream {
 }
 
 impl BatchStream {
-    fn new(result_set: &ResultSet, config: BatchConfig) -> Result<(Self, SchemaRef), PyHdbError> {
+    fn new(result_set: &ResultSet, config: ReaderConfig) -> Result<(Self, SchemaRef), PyHdbError> {
         let schema = SchemaMapper::schema_ref_from_result_set(result_set, config.floating_decimal);
         let stream = Self {
-            processor: HanaBatchProcessor::new(Arc::clone(&schema), config)?,
+            processor: HanaBatchProcessor::new(Arc::clone(&schema), config.batch)?,
             done: false,
         };
         Ok((stream, schema))
@@ -168,7 +169,7 @@ impl PyRecordBatchReader {
     /// Creates a lazy reader for the sync API.
     pub(crate) fn from_slot(
         slot: Arc<SlotHandle>,
-        config: BatchConfig,
+        config: ReaderConfig,
     ) -> Result<Self, PyHdbError> {
         let (stream, schema) = slot.with(|open| {
             open.current()
@@ -189,7 +190,7 @@ impl PyRecordBatchReader {
     pub(crate) fn from_execution(
         lease: SessionRef,
         executed: Executed,
-        config: BatchConfig,
+        config: ReaderConfig,
     ) -> Result<Self, PyHdbError> {
         let Executed { outcome, statement } = executed;
         let Some(result_set) = outcome.into_result_set()? else {
@@ -228,7 +229,7 @@ impl AsyncStreamingReader {
         lease: SessionRef,
         result_set: InRuntime<ResultSet>,
         statement: Option<CheckedOut>,
-        config: BatchConfig,
+        config: ReaderConfig,
     ) -> Result<Self, PyHdbError> {
         let (mut stream, schema) = BatchStream::new(&result_set, config)?;
         let (sender, receiver) = tokio::sync::mpsc::channel(Self::CHANNEL_BUFFER_SIZE);

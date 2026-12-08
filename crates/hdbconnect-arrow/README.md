@@ -104,15 +104,12 @@ let schema = SchemaMapper::schema_ref_from_result_set(&result_set, floating);
 let config = BatchConfig::default().decimal_rounding(DecimalRounding::HalfEven);
 ```
 
-The column types come from the schema: setting `BatchConfig::floating_decimal` alone does not change them.
-
 ### Custom batch size
 
 ```rust,ignore
 use hdbconnect_arrow::BatchConfig;
-use std::num::NonZeroUsize;
 
-let config = BatchConfig::new(NonZeroUsize::new(10_000).unwrap());
+let config = BatchConfig::with_batch_size(10_000); // panics on 0; see try_with_batch_size
 ```
 
 ## Performance

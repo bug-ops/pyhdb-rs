@@ -236,8 +236,8 @@ impl FromHanaValue for String {
         use hdbconnect_async::HdbValue;
         match value {
             HdbValue::STRING(s) => Ok(s.clone()),
-            // Note: LOB handles are now handled differently in hdbconnect 0.32+
-            other => Ok(format!("{other:?}")),
+            HdbValue::STR(s) => Ok((*s).to_owned()),
+            other => Err(unexpected_type("String", other)),
         }
     }
 }
@@ -577,10 +577,17 @@ mod tests {
     }
 
     #[test]
-    fn test_string_from_other_type() {
-        let value = HdbValue::INT(42);
-        let result = String::from_hana(&value).unwrap();
-        assert!(result.contains("INT"));
+    fn test_string_from_str() {
+        let value = HdbValue::STR("borrowed");
+        assert_eq!(String::from_hana(&value).unwrap(), "borrowed");
+    }
+
+    #[test]
+    fn string_from_non_string_is_a_type_mismatch() {
+        for value in [HdbValue::INT(42), HdbValue::BINARY(vec![1]), HdbValue::NULL] {
+            let error = String::from_hana(&value).unwrap_err().to_string();
+            assert!(error.contains("unexpected type"), "{error}");
+        }
     }
 
     // ═══════════════════════════════════════════════════════════════════════════

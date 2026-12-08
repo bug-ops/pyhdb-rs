@@ -361,7 +361,7 @@ impl SessionSource {
         parameters: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let row = parameters.map(ParameterRow::from_python).transpose()?;
-        let config = PyArrowConfig::batch_config(config);
+        let config = PyArrowConfig::reader_config(config);
         self.run(py, |lease| async move {
             let executed = lease.session.execute(&sql, row.as_ref()).await?;
             Ok(PyRecordBatchReader::from_execution(

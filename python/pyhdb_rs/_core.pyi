@@ -6,7 +6,6 @@ This file provides type hints for IDE support and static analysis.
 from __future__ import annotations
 
 from collections.abc import Awaitable, Iterator, Sequence
-from enum import IntEnum
 from os import PathLike
 from types import TracebackType
 from typing import Any, ClassVar, Literal, NoReturn, Protocol, Self, final, type_check_only
@@ -42,7 +41,7 @@ __version__: str
 # =====================================================================
 
 @final
-class CursorHoldability(IntEnum):
+class CursorHoldability:
     """Controls result set behavior across transaction boundaries.
 
     Determines whether cursors remain open after COMMIT or ROLLBACK operations.
@@ -57,16 +56,23 @@ class CursorHoldability(IntEnum):
             .credentials("SYSTEM", "password")
             .cursor_holdability(CursorHoldability.CommitAndRollback)
             .build())
+
+    Not an ``enum.Enum``: the class cannot be called, iterated or subscripted.
+    Members compare equal to their integer value and are not hashable.
     """
 
     # Cursor closed on commit and rollback (default).
-    None_ = 0
+    None_: ClassVar[CursorHoldability]
     # Cursor held across commits.
-    Commit = 1
+    Commit: ClassVar[CursorHoldability]
     # Cursor held across rollbacks.
-    Rollback = 2
+    Rollback: ClassVar[CursorHoldability]
     # Cursor held across both commit and rollback.
-    CommitAndRollback = 3
+    CommitAndRollback: ClassVar[CursorHoldability]
+    __hash__: ClassVar[None]  # type: ignore[assignment]  # unhashable at runtime
+    def __eq__(self, value: object, /) -> bool: ...
+    def __ne__(self, value: object, /) -> bool: ...
+    def __int__(self) -> int: ...
 
 # =====================================================================
 # TlsConfig
@@ -649,6 +655,9 @@ class DecimalRounding:
     HalfEven: ClassVar[DecimalRounding]
     """Round half to even at the column scale."""
 
+    __hash__: ClassVar[None]  # type: ignore[assignment]  # unhashable at runtime
+    def __eq__(self, value: object, /) -> bool: ...
+    def __ne__(self, value: object, /) -> bool: ...
     def __int__(self) -> int: ...
 
 @final
@@ -1416,14 +1425,15 @@ class Cursor:
     def executemany_arrow(self, sql: str, data: _ArrowData) -> None:
         """Execute a DML statement once per row of Arrow data.
 
-        Columns bind to the ? placeholders in order. Rows are sent in chunks of at
-        most 10,000 rows or 16 MiB; under autocommit each chunk commits on its own,
-        so turn autocommit off to apply all rows or none. Integer columns are refused
-        for date and time parameters. An integer or float column value that a DOUBLE
-        or REAL parameter cannot hold exactly raises DataError; decimal and text
-        values are rounded to the nearest float. A pandas index other than
-        the default arrives as an extra column; pass
-        pyarrow.Table.from_pandas(df, preserve_index=False) to drop it.
+        Columns bind to the ? placeholders in order. Rows are sent in chunks of at most
+        10,000 rows or 16 MiB of converted values; under autocommit each chunk commits on
+        its own, so turn autocommit off to apply all rows or none. Integer columns are
+        refused for date and time parameters. Dictionary columns (pandas category, Polars
+        Categorical and Enum) are bound as their values. An integer or float column value
+        that a DOUBLE or REAL parameter cannot hold exactly raises DataError; decimal and
+        text values are rounded to the nearest float. A pandas index other than the default
+        arrives as an extra column; pass pyarrow.Table.from_pandas(df, preserve_index=False)
+        to drop it.
 
         Args:
             sql: INSERT, UPSERT, REPLACE, UPDATE, DELETE or MERGE statement

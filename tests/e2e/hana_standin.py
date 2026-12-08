@@ -27,15 +27,18 @@ Statements are answered by the case-insensitive markers they contain:
 ``AFFECT_<n>``      DML reports ``n`` affected rows
 ``BINPARAM``        placeholders are described as VARBINARY instead of INTEGER
 ``TSPARAM``         placeholders are described as TIMESTAMP instead of INTEGER
+``REALPARAM``       placeholders are described as REAL instead of INTEGER
 ``MIXPARAM``        placeholders are described, in turn, as NVARCHAR, DOUBLE, DECIMAL,
                     BOOLEAN, DAYDATE, LONGDATE, VARBINARY, NCLOB and BLOB
+``FAILCOMMIT``      the next COMMIT of this session is a server error
 ``STALL_RESET``     every later ROLLBACK of this session is never answered
 ==================  ============================================================
 
 Statements naming ``SYS.`` views are answered from a small catalog, with their placeholders
 described as NVARCHAR. Procedure ``MOVE`` has IN parameters and the OUT parameter ``TOTAL``,
 which a named-argument ``CALL`` returns as the sum of the IN values. Procedure ``FLAG``
-has one BOOLEAN IN parameter ``ENABLED``; procedure ``SLEEP_3000`` has none.
+has one BOOLEAN IN parameter ``ENABLED``; procedure ``SLEEP_3000`` has none. Procedure
+``TWOSETS`` returns two result sets.
 
 A command holding two statements is rejected like on a real server. Every request is
 appended to the log as one JSON object per line, with its fetch size and client info if sent.
@@ -72,6 +75,7 @@ class TypeId(IntEnum):
     INT = 3
     BIGINT = 4
     DECIMAL = 5
+    REAL = 6
     DOUBLE = 7
     NVARCHAR = 11
     VARBINARY = 13
@@ -410,6 +414,9 @@ def _decode_parameters(data: bytes) -> Parameters:
         elif type_code == TypeId.DECIMAL:
             values.append(_read_decimal(data, offset))
             offset += 16
+        elif type_code == TypeId.REAL:
+            values.append(struct.unpack_from("<f", data, offset)[0])
+            offset += 4
         elif type_code == TypeId.DOUBLE:
             values.append(struct.unpack_from("<d", data, offset)[0])
             offset += 8
@@ -492,6 +499,8 @@ PROCEDURES = {
     ("SYSTEM", "MOVE"),
     ("SYSTEM", "FAILPROC"),
     ("SYSTEM", "FLAG"),
+    ("SYSTEM", "FAILCOMMIT"),
+    ("SYSTEM", "TWOSETS"),
     ("SYSTEM", "SLEEP_3000"),
     ("APP", "P1"),
 }
@@ -590,6 +599,8 @@ def _parameter_metadata(sql: str) -> bytes:
         type_id = TypeId.VARBINARY
     elif "TSPARAM" in upper:
         type_id = TypeId.LONGDATE
+    elif "REALPARAM" in upper:
+        type_id = TypeId.REAL
     elif "SYS." in upper:
         type_id = TypeId.NVARCHAR
     mixed = (
@@ -681,6 +692,7 @@ class Session:
     next_id: int = 100
     lobs: LobStore = field(default_factory=LobStore)
     stall_reset: bool = False
+    fail_commit: bool = False
 
     def _new_id(self) -> int:
         self.next_id += 1
@@ -805,11 +817,16 @@ class Session:
         if self.stall_reset and upper == "ROLLBACK":
             await asyncio.Event().wait()
         self.stall_reset |= "STALL_RESET" in upper
+        self.fail_commit |= "FAILCOMMIT" in upper
         if match := re.search(r"SLEEP_(\d+)", upper):
             await asyncio.sleep(int(match.group(1)) / 1000)
         if "DROP_CONN" in upper:
             raise CloseSession
         self._check_statement(sql)
+        # The driver sends a commit as a statement.
+        if self.fail_commit and upper == "COMMIT":
+            self.fail_commit = False
+            raise ServerError(129, "stand-in: transaction rolled back at commit")
         words = upper.split(None, 1)
         verb = words[0] if words else ""
         match verb:
@@ -824,6 +841,9 @@ class Session:
             case "SET" | "CREATE" | "DROP" | "ALTER" | "TRUNCATE":
                 return FunctionCode.DDL, [_part(PartKind.ROWS_AFFECTED, struct.pack("<i", 0))]
             case "CALL":
+                if "TWOSETS" in upper:
+                    parts = [*self._select(sql, [])[1], *self._select(sql, [])[1]]
+                    return FunctionCode.PROCEDURE_CALL, parts
                 if '"TOTAL" => ?' not in upper:
                     return FunctionCode.PROCEDURE_CALL, []
                 total = sum(v for v in parameters or [] if isinstance(v, int))

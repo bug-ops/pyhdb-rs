@@ -476,7 +476,21 @@ impl Session {
             });
         };
         let mut checked_out = self.check_out(&connection, sql).await?;
-        let response = checked_out.statement.execute(parameters).await?;
+        let bound = parameters.bound_to(
+            checked_out
+                .statement
+                .parameter_descriptors()
+                .iter_in()
+                .map(ParameterDescriptor::type_id),
+        );
+        let bound = match bound {
+            Ok(bound) => bound,
+            Err(error) => {
+                self.check_in(checked_out);
+                return Err(error);
+            }
+        };
+        let response = checked_out.statement.execute(&*bound).await?;
         Ok(self.settle(response.into(), checked_out))
     }
 
@@ -488,8 +502,18 @@ impl Session {
     ) -> Result<Executed, PyHdbError> {
         let connection = self.statement_connection().await?;
         let mut checked_out = self.check_out(&connection, sql).await?;
-        for row in batch.rows() {
-            checked_out.statement.add_batch(row)?;
+        let types: Vec<_> = checked_out
+            .statement
+            .parameter_descriptors()
+            .iter_in()
+            .map(ParameterDescriptor::type_id)
+            .collect();
+        // A failed row drops the statement together with the rows already added to it.
+        for (index, row) in batch.rows().iter().enumerate() {
+            let bound = row
+                .bound_to(types.iter().copied())
+                .map_err(|error| error.in_row(index + 1))?;
+            checked_out.statement.add_batch(&*bound)?;
         }
         let response = checked_out.statement.execute_batch().await?;
         Ok(self.settle(response.into(), checked_out))
