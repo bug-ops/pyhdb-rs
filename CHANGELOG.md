@@ -9,8 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **`hdbconnect-mcp`**: the `auth` library API (`JwtValidator`) verifies ML-DSA-44/65/87 tokens (JWK `kty: AKP`)
-- **Tests/CI**: end-to-end TLS case with an ML-DSA-65 certificate chain
+- **`hdbconnect-mcp`**: the `auth` library API (`JwtValidator`) verifies ML-DSA-44/65/87 tokens (JWK `kty: AKP`) (#405)
+- **Tests/CI**: end-to-end TLS case with an ML-DSA-65 certificate chain (#405)
 - **`hdbconnect-arrow`**: `DecimalParameter` range check and `float_text_overflows` for bound values; `bigdecimal` is now a mandatory dependency (#396)
 - **`pyhdb-rs`**: `executemany_arrow` accepts dictionary-encoded columns (#382)
 - **`pyhdb-rs`**: `executemany_arrow` on sync and async cursors for bulk DML from Arrow, Polars and pandas data; integer columns are refused for date/time parameters, and integer or float values reach `DOUBLE`/`REAL` only when exact (#374)
@@ -24,9 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **BREAKING** **`hdbconnect-mcp`**: a request with a JSON number that cannot be parsed without changing its value is refused; send such values as strings
-- **BREAKING** **`hdbconnect-mcp`**: `JwtValidator` with an audience configured rejects tokens without `aud`; `nbf` is enforced; `JwksCache::get_key` is no longer public
-- **BREAKING** **`hdbconnect-mcp`**: JWKS keys whose `use` is not `sig` are ignored, including classical keys
+- **BREAKING** **`hdbconnect-mcp`**: a request with a JSON number that cannot be parsed without changing its value is refused; send such values as strings (#405)
+- **BREAKING** **`hdbconnect-mcp`**: `JwtValidator` with an audience configured rejects tokens without `aud`; `nbf` is enforced; `JwksCache::get_key` is no longer public (#405)
+- **BREAKING** **`hdbconnect-mcp`**: JWKS keys whose `use` is not `sig` are ignored, including classical keys (#405)
 - **BREAKING** **`pyhdb-rs`**: a `float` for a `DECIMAL` parameter is sent as its shortest round-trip text and NaN/infinity are refused; out-of-range `Decimal`/text for `REAL`/`DOUBLE` raises `DataError` (#389)
 - **BREAKING** **`pyhdb-rs`**: an `int` for a date/time parameter raises `ProgrammingError`; the `CursorHoldability` stub is no longer an `IntEnum` (#382)
 - **BREAKING** **`hdbconnect-arrow`**: `BatchConfig::floating_decimal` removed; `String::from_hana` rejects non-string values (#382)
@@ -62,7 +62,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **`hdbconnect-mcp`**: a request with a number beyond the `f64` range is answered instead of dropped
+- **`hdbconnect-mcp`**: a request with a number beyond the `f64` range is answered instead of dropped (#405)
 - **BREAKING** **`pyhdb-rs`**, **`hdbconnect-mcp`**: floating `DECIMAL` values the driver would silently corrupt are refused (exact 34-35 digit inputs) or truncated by one more digit (longer inputs), and MCP `call_procedure` refuses out-of-range `DECIMAL`/`FIXED` values (#396)
 - **`pyhdb-rs`**, **`hdbconnect-mcp`**: very long numbers bound to `DECIMAL` parameters are processed in linear time (#396)
 - **`pyhdb-rs`**: values out of range for `DECIMAL`/`FIXED` parameters raise `DataError` instead of breaking the connection (#396)
