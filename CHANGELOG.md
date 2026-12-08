@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **`hdbconnect-arrow`**: `DecimalParameter` range check and `float_text_overflows` for bound values; `bigdecimal` is now a mandatory dependency
+- **`hdbconnect-arrow`**: `DecimalParameter` range check and `float_text_overflows` for bound values; `bigdecimal` is now a mandatory dependency (#396)
 - **`pyhdb-rs`**: `executemany_arrow` accepts dictionary-encoded columns (#382)
 - **`pyhdb-rs`**: `executemany_arrow` on sync and async cursors for bulk DML from Arrow, Polars and pandas data; integer columns are refused for date/time parameters, and integer or float values reach `DOUBLE`/`REAL` only when exact (#374)
 - **`hdbconnect-arrow`**, **`pyhdb-rs`**: opt-in floating `DECIMAL` to `Decimal128` mapping and half-even `DECIMAL` rounding (#374)
@@ -57,11 +57,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **BREAKING** **`pyhdb-rs`**, **`hdbconnect-mcp`**: floating `DECIMAL` values the driver would silently corrupt are refused (exact 34-35 digit inputs) or truncated by one more digit (longer inputs), and MCP `call_procedure` refuses out-of-range `DECIMAL`/`FIXED` values
-- **`pyhdb-rs`**, **`hdbconnect-mcp`**: very long numbers bound to `DECIMAL` parameters are processed in linear time
-- **`pyhdb-rs`**: values out of range for `DECIMAL`/`FIXED` parameters raise `DataError` instead of breaking the connection
-- **`pyhdb-rs`**: `executemany_arrow` errors name row and column, `Float32` reaches `VARCHAR`/`NVARCHAR`/`TEXT`/`SHORTTEXT` parameters as its shortest text, and variable-length values are bounds-checked
-- **`hdbconnect-mcp`**: `call_procedure` refuses `REAL`/`DOUBLE` overflow, and `execute_dml` rollbacks are bounded by the query timeout
+- **BREAKING** **`pyhdb-rs`**, **`hdbconnect-mcp`**: floating `DECIMAL` values the driver would silently corrupt are refused (exact 34-35 digit inputs) or truncated by one more digit (longer inputs), and MCP `call_procedure` refuses out-of-range `DECIMAL`/`FIXED` values (#396)
+- **`pyhdb-rs`**, **`hdbconnect-mcp`**: very long numbers bound to `DECIMAL` parameters are processed in linear time (#396)
+- **`pyhdb-rs`**: values out of range for `DECIMAL`/`FIXED` parameters raise `DataError` instead of breaking the connection (#396)
+- **`pyhdb-rs`**: `executemany_arrow` errors name row and column, `Float32` reaches `VARCHAR`/`NVARCHAR`/`TEXT`/`SHORTTEXT` parameters as its shortest text, and variable-length values are bounds-checked (#396)
+- **`hdbconnect-mcp`**: `call_procedure` refuses `REAL`/`DOUBLE` overflow, and `execute_dml` rollbacks are bounded by the query timeout (#396)
 - **`pyhdb-rs`**: `executemany_arrow` validates a shared dictionary once per ingestion (#389)
 - **`pyhdb-rs`**: `executemany` errors caused by one row name that row (#389)
 - **`hdbconnect-mcp`**: commits are bounded by the query timeout, and failed commits and failed `explicit_transaction` calls report that the outcome may be unknown (#389)
