@@ -43,7 +43,8 @@ The issue tracker is authoritative for scope, priority and acceptance. Tick an i
 - [x] MCP runtime: #249, #250, #283, #287, #305, #312, #322, #327, #330
 - [x] Features: #267 ([[001-async-cursor-parameter-binding/tasks|001]]), #269 ([[003-mcp-view-and-schema-discovery/tasks|003]])
 - [x] Project: #239
-- [ ] Project, awaiting a CI run: #324, #334, #339
+- [x] Project, verified by CI on pull requests: #334, #339
+- [ ] Project, awaiting a Dependabot run: #324 (startup failure gone; auto-merge path not exercised)
 - [ ] Open: #248, #251, #268 ([[002-hana-vector-types-support/tasks|002]]), #343, #345
 
 ## Phase 4: P3 and P4
@@ -52,10 +53,10 @@ The issue tracker is authoritative for scope, priority and acceptance. Tick an i
 - [x] Python: #297, #298, #307, #321, #331, #332, #337, #338
 - [x] MCP: #255, #270, #271, #272, #286, #288, #289, #291, #292, #333
 - [x] Project: #231, #240, #276, #308, #309, #310, #311
-- [ ] Arrow: #183, #347, #348, #349, #351
+- [ ] Arrow: #183, #347, #348, #349, #351, #362, #363
 - [ ] Python: #273, #335, #344, #352, #353
 - [ ] MCP: #346, #350, #356
-- [ ] Project: #184, #238, #275, #354, #355
+- [ ] Project: #184, #238, #275, #354, #355, #361
 
 ## See Also
 

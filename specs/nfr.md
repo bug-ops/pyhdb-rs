@@ -60,7 +60,7 @@ Every public item is documented; clippy runs with warnings denied.
 
 ## NFR-MNT-002
 
-Database-dependent paths SHALL be exercised in CI against a HANA stand-in or a real instance. Gap: #334 (pending a CI run).
+Database-dependent paths SHALL be exercised in CI against a HANA stand-in or a real instance.
 
 ## NFR-OBS-001
 
