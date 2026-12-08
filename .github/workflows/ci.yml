@@ -414,8 +414,12 @@ jobs:
   e2e:
     name: E2E (MCP ${{ matrix.mcp-features.name }} features)
     needs: [build-test-wheel-ubuntu]
-    runs-on: ubuntu-latest
+    # The ML-DSA TLS case needs OpenSSL 3.5+: this image's CLI and a uv-managed Python have it.
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
+    env:
+      UV_MANAGED_PYTHON: "1"
+      UV_PYTHON: "3.12"
     strategy:
       fail-fast: false
       matrix:
@@ -439,9 +443,6 @@ jobs:
         env:
           RUSTC_WRAPPER: sccache
           SCCACHE_GHA_ENABLED: "true"
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
@@ -463,6 +464,7 @@ jobs:
         working-directory: python
         env:
           PYTHONSAFEPATH: "1"
+          REQUIRE_MLDSA_TLS: "1"
           HDB_MCP_BIN: ${{ github.workspace }}/target/debug/hdbconnect-mcp
 
   # Release-profile wheel, as published; interpreter-exit races only show up when repeated.

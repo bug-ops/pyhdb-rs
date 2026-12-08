@@ -207,7 +207,7 @@ See [[nfr]]; in particular NFR-REL-001, NFR-PERF-002 and NFR-SEC-001.
 
 | Gap | Requirement | Evidence | Reference |
 |-----|-------------|----------|-----------|
-| Server authentication uses classical signatures | NFR-SEC-002 | dependency and server support | #335 |
+| SAP HANA server certificates are verified only with classical signatures | NFR-SEC-002 | server support unverified; ML-DSA chain tested against a test server only | #397 |
 | Post-quantum key exchange with HANA is unverified | NFR-SEC-002 | no live HANA | #353 |
 | PEM anchors rely on a temporary DER directory | FR-002 (workaround) | driver code | #352 |
 | Statement reuse unconfirmed against a real server | FR-013 | stand-in only | #355 |

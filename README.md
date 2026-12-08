@@ -164,8 +164,8 @@ Production-ready server that exposes SAP HANA to Claude, Cline, Cursor, and any 
 **Security by design:**
 - Read-only mode blocks DML/DDL by default; writes and stored procedures are opt-in, with confirmation prompts and row limits
 - Row limits prevent data exfiltration
-- OIDC/JWT authentication for enterprise deployments
-- Per-user cache isolation in multi-tenant setups
+- HTTP transport can require a static bearer token (`MCP_HTTP_BEARER_TOKEN`)
+- OIDC/JWT validation and per-user cache keys are available as a [library API](crates/hdbconnect-mcp/README.md#auth), not in the server binary
 
 **Available tools:**
 
