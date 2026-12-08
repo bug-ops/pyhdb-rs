@@ -100,6 +100,7 @@ impl From<jsonwebtoken::errors::Error> for AuthError {
             ErrorKind::ExpiredSignature => Self::TokenExpired,
             ErrorKind::InvalidIssuer => Self::InvalidIssuer,
             ErrorKind::InvalidAudience => Self::InvalidAudience,
+            ErrorKind::MissingRequiredClaim(claim) if claim == "aud" => Self::InvalidAudience,
             ErrorKind::InvalidSignature => Self::InvalidSignature,
             _ => Self::InvalidToken,
         }

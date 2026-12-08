@@ -1,13 +1,16 @@
 //! Authentication and authorization module
 //!
-//! Provides JWT/OIDC authentication, multi-tenancy support, and RBAC.
+//! Provides JWT/OIDC authentication, tenant resolution, and RBAC as a library API. The
+//! `hdbconnect-mcp` binary does not validate JWT or OIDC tokens; an embedding application adds
+//! `jwt_auth_middleware` (feature `http`) or calls [`JwtValidator`] itself.
 //!
 //! # Features
 //!
-//! - JWT validation with RS256/ES256/HS256 support via `jsonwebtoken`
+//! - JWT validation with HS*, RS*, PS*, ES* and `EdDSA` support via `jsonwebtoken`
+//! - Post-quantum ML-DSA-44/65/87 tokens (JWK type `AKP`) verified via `aws-lc-rs`
 //! - OIDC discovery support via `openidconnect` crate
 //! - JWKS fetching with automatic key rotation
-//! - Multi-tenant schema isolation via JWT claims
+//! - Tenant schema resolution from JWT claims; the MCP tools do not restrict queries to it
 //! - Optional role-based access control
 //!
 //! # OIDC Support
@@ -20,8 +23,8 @@
 //!
 //! # Multi-User Cache Safety
 //!
-//! When authentication is enabled, user context is automatically included in
-//! cache keys via `extract_user_id()` to prevent cross-user data leakage.
+//! With `jwt_auth_middleware` in place, cache keys include the user returned by
+//! `extract_user_id()`, which keeps cached results of different users apart.
 //! The `CacheKey::query_result()` method requires `user_id` parameter for
 //! multi-tenant deployments.
 //!
@@ -38,6 +41,7 @@ mod jwks;
 mod jwt;
 #[cfg(feature = "http")]
 mod middleware;
+mod mldsa;
 mod oidc;
 mod rbac;
 mod tenant;

@@ -4,8 +4,11 @@ use std::future::IntoFuture;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, FromRequest, Request};
 use axum::http::{HeaderValue, Method, StatusCode, header};
-use axum::response::{IntoResponse, Json};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Json, Response};
 use axum::routing::get;
 use axum::{Router, middleware};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
@@ -17,6 +20,7 @@ use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
 
 use super::auth::{AuthConfig, bearer_auth_middleware};
+use super::numbers;
 use crate::server::ServerHandler;
 use crate::{Result, TransportError};
 
@@ -93,8 +97,13 @@ pub async fn run_http(
         config = config.with_allowed_hosts(hosts);
     }
 
+    let max_body_bytes = config.max_request_body_bytes;
     let mcp_service =
         StreamableHttpService::new(move || Ok(handler.clone()), session_manager, config);
+    let mcp = screened(
+        Router::new().nest_service("/mcp", mcp_service),
+        max_body_bytes,
+    );
 
     // Build CORS layer with configurable origin
     let cors = build_cors_layer(&http_config);
@@ -111,7 +120,7 @@ pub async fn run_http(
     }
 
     let app = app
-        .nest_service("/mcp", mcp_service)
+        .merge(mcp)
         .layer(middleware::from_fn_with_state(
             axum::extract::Extension(auth_config.clone()),
             bearer_auth_middleware,
@@ -137,6 +146,31 @@ pub async fn run_http(
         .await
         .unwrap_or(Ok(()))
         .map_err(|e| TransportError::Http(e).into())
+}
+
+/// Put [`screen_numbers`] in front of `routes`, reading bodies of at most `max_body_bytes`.
+fn screened(routes: Router, max_body_bytes: usize) -> Router {
+    routes
+        .layer(middleware::from_fn(screen_numbers))
+        .layer(DefaultBodyLimit::max(max_body_bytes))
+}
+
+/// Answer a POST that [`numbers::inspect`] refuses before the protocol layer parses it.
+async fn screen_numbers(request: Request, next: Next) -> Response {
+    if request.method() != Method::POST {
+        return next.run(request).await;
+    }
+    let (parts, body) = request.into_parts();
+    // The extractor answers 413 for a body over the limit and 400 for one it cannot read.
+    let bytes = match Bytes::from_request(Request::from_parts(parts.clone(), body), &()).await {
+        Ok(bytes) => bytes,
+        Err(rejection) => return rejection.into_response(),
+    };
+    if let Some(refusal) = numbers::inspect(&bytes) {
+        return (StatusCode::BAD_REQUEST, Json(refusal)).into_response();
+    }
+    next.run(Request::from_parts(parts, Body::from(bytes)))
+        .await
 }
 
 fn build_cors_layer(config: &HttpConfig) -> CorsLayer {
@@ -213,7 +247,35 @@ async fn metrics_handler() -> impl IntoResponse {
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
     use super::*;
+
+    /// The status line answering a POST of `headers` and `body` behind a 16 byte limit.
+    async fn post_status(headers: &str, body: &str) -> String {
+        let routes = Router::new().route("/", axum::routing::post(|| async {}));
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(axum::serve(listener, screened(routes, 16)).into_future());
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let request = format!("POST / HTTP/1.1\r\nHost: x\r\n{headers}\r\n\r\n{body}");
+        client.write_all(request.as_bytes()).await.unwrap();
+        let mut status = String::new();
+        BufReader::new(client).read_line(&mut status).await.unwrap();
+        status
+    }
+
+    #[tokio::test]
+    async fn only_a_body_over_the_limit_is_too_large() {
+        let long = post_status("Content-Length: 17", "12345678901234567").await;
+        assert!(long.contains(" 413 "), "{long}");
+        let broken = post_status("Transfer-Encoding: chunked", "zz\r\n").await;
+        assert!(broken.contains(" 400 "), "{broken}");
+        let short = post_status("Content-Length: 2", "{}").await;
+        assert!(short.contains(" 200 "), "{short}");
+    }
 
     #[test]
     fn test_health_response_serialization() {

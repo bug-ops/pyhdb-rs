@@ -48,6 +48,8 @@ graph TD
 | Shutdown | A signal token stops accepting; in-flight calls drain before the protocol sessions are cancelled | FR-005 |
 | Cache | Always present behind the provider trait, no-op when disabled | additive features |
 | Instrumentation | One wrapper around tool dispatch | FR-008 |
+| Inexact numbers | Both transports inspect the raw message before the protocol layer parses it | FR-014 |
+| ML-DSA tokens | Verified with `aws-lc-rs` beside `jsonwebtoken`, which has no ML-DSA; each key is bound to one algorithm | FR-015 |
 | TLS | Install the `aws-lc-rs` provider at start and on pool creation | FR-013 |
 
 ## 3. Testing Strategy
@@ -61,7 +63,8 @@ Configuration matrix tests, HTTP integration tests, per-feature CI builds, conta
 | Startup | none | Validated configuration and serving transport, or non-zero exit with cause | none |
 | `GET /health` | `http` | Status and version | none |
 | `GET /metrics` | `http`, `metrics` | Prometheus text | none |
-| `/mcp` | `http`; request satisfies policy | MCP streamable HTTP | none |
+| `/mcp` | `http`; request satisfies policy | MCP streamable HTTP; a request refused by FR-014 gets 400 and runs nothing | none |
+| `JwtValidator::validate` | `auth` | Claims of a token satisfying FR-015, otherwise an error | none |
 
 ## See Also
 

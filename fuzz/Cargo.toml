@@ -32,3 +32,10 @@ path = "fuzz_targets/tool_arguments.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "json_numbers"
+path = "fuzz_targets/json_numbers.rs"
+test = false
+doc = false
+bench = false

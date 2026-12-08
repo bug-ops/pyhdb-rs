@@ -44,7 +44,7 @@ Credentials and tokens SHALL be redacted in every textual representation.
 
 ## NFR-SEC-002
 
-TLS SHALL verify the server certificate unless the user explicitly disables verification, and SHALL prefer hybrid post-quantum key exchange (`X25519MLKEM768`). Gaps: #335, #353.
+TLS SHALL verify the server certificate unless the user explicitly disables verification, and SHALL prefer hybrid post-quantum key exchange (`X25519MLKEM768`). Gaps: #397, #353.
 
 ## NFR-SEC-003
 

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
+import ssl
 import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn
 
 import pytest
 
@@ -77,9 +79,7 @@ def _openssl(*args: str) -> None:
     subprocess.run(["openssl", *args], check=True, capture_output=True)
 
 
-@pytest.fixture(scope="session")
-def standin_certificates(tmp_path_factory: pytest.TempPathFactory) -> Certificates:
-    root = tmp_path_factory.mktemp("pki")
+def _issue_certificates(root: Path, *key_options: str) -> Certificates:
     trust = root / "trust"
     trust.mkdir()
     ca, ca_key = root / "ca.pem", root / "ca.key"
@@ -90,7 +90,7 @@ def standin_certificates(tmp_path_factory: pytest.TempPathFactory) -> Certificat
         "extendedKeyUsage=serverAuth\n"
         "subjectAltName=DNS:localhost,IP:127.0.0.1\n"
     )
-    new_key = ("-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes")
+    new_key = ("-newkey", *key_options, "-nodes")
     _openssl(
         "req",
         "-x509",
@@ -129,12 +129,46 @@ def standin_certificates(tmp_path_factory: pytest.TempPathFactory) -> Certificat
     return Certificates(trust, server, key)
 
 
+@pytest.fixture(scope="session")
+def standin_certificates(tmp_path_factory: pytest.TempPathFactory) -> Certificates:
+    return _issue_certificates(
+        tmp_path_factory.mktemp("pki"), "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1"
+    )
+
+
+def _unavailable(reason: str) -> NoReturn:
+    # CI sets the variable so that a runner without ML-DSA fails instead of skipping.
+    if os.environ.get("REQUIRE_MLDSA_TLS") == "1":
+        pytest.fail(reason)
+    pytest.skip(reason)
+
+
+@pytest.fixture(scope="session")
+def standin_mldsa_certificates(tmp_path_factory: pytest.TempPathFactory) -> Certificates:
+    """Issue an ML-DSA-65 CA and server certificate, which needs OpenSSL 3.5 or later."""
+    if ssl.OPENSSL_VERSION_INFO < (3, 5):
+        _unavailable(f"ML-DSA TLS needs a stand-in on OpenSSL 3.5+, got {ssl.OPENSSL_VERSION}")
+    root = tmp_path_factory.mktemp("pki-mldsa")
+    try:
+        _openssl("genpkey", "-algorithm", "ML-DSA-65", "-out", str(root / "probe.key"))
+    except subprocess.CalledProcessError as error:
+        _unavailable(f"openssl CLI cannot create ML-DSA keys: {error.stderr.decode()}")
+    certificates = _issue_certificates(root, "ML-DSA-65")
+    ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(certificates.server, certificates.key)
+    return certificates
+
+
+def _start_tls(log_path: Path, certificates: Certificates) -> Iterator[Server]:
+    yield from _start(
+        log_path, "--tls-cert", str(certificates.server), "--tls-key", str(certificates.key)
+    )
+
+
 @pytest.fixture
 def standin_tls(tmp_path: Path, standin_certificates: Certificates) -> Iterator[Server]:
-    yield from _start(
-        tmp_path / "tls-requests.jsonl",
-        "--tls-cert",
-        str(standin_certificates.server),
-        "--tls-key",
-        str(standin_certificates.key),
-    )
+    yield from _start_tls(tmp_path / "tls-requests.jsonl", standin_certificates)
+
+
+@pytest.fixture
+def standin_mldsa_tls(tmp_path: Path, standin_mldsa_certificates: Certificates) -> Iterator[Server]:
+    yield from _start_tls(tmp_path / "mldsa-requests.jsonl", standin_mldsa_certificates)

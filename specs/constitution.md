@@ -49,7 +49,7 @@ pyhdb-rs is a SAP HANA toolkit that needs no SAP client libraries: Arrow convers
 - Safe defaults; write capabilities are opt-in.
 - Credentials never appear in logs, errors, `repr` or `Debug` output.
 - Values are bound as parameters; caller-supplied identifiers are validated before use.
-- Post-quantum capable cryptography is required for new and changed code; known exceptions are tracked as issues (#247, #248).
+- Post-quantum capable cryptography is required for new and changed code; known exceptions are tracked as issues (#397, #398).
 
 ## VI. Testing
 

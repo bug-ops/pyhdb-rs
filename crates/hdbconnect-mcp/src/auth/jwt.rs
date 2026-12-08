@@ -8,6 +8,7 @@ use super::claims::JwtClaims;
 use super::config::JwtConfig;
 use super::error::{AuthError, Result};
 use super::jwks::JwksCache;
+use super::mldsa::{self, MlDsaToken};
 use crate::Cause;
 
 /// JWT validator
@@ -52,7 +53,39 @@ impl JwtValidator {
     }
 
     /// Verify signature, issuer, audience and lifetime of `token` and return its claims.
+    ///
+    /// When audiences are configured, a token without a matching `aud` claim is rejected. A token
+    /// whose `nbf` claim lies further ahead than the clock skew is rejected.
+    ///
+    /// An ML-DSA token longer than 16 KiB is rejected as [`AuthError::InvalidToken`].
     pub async fn validate(&self, token: &str) -> Result<JwtClaims> {
+        match MlDsaToken::detect(token) {
+            Some(token) => self.validate_ml_dsa(&token).await,
+            None => self.validate_classical(token).await,
+        }
+    }
+
+    /// The configured issuer without the trailing slash `Url` adds.
+    fn issuer(&self) -> &str {
+        self.config.issuer.as_str().trim_end_matches('/')
+    }
+
+    async fn validate_ml_dsa(&self, token: &MlDsaToken<'_>) -> Result<JwtClaims> {
+        let key = self
+            .jwks()?
+            .ml_dsa_key(token.kid(), token.variant())
+            .await?;
+        let claims = token.verify(&key)?;
+        mldsa::check_claims(
+            &claims.standard,
+            self.issuer(),
+            &self.config.audience,
+            self.config.clock_skew.as_secs(),
+        )?;
+        Ok(claims)
+    }
+
+    async fn validate_classical(&self, token: &str) -> Result<JwtClaims> {
         let header = decode_header(token).map_err(|_| AuthError::InvalidToken)?;
 
         let key = self
@@ -60,22 +93,27 @@ impl JwtValidator {
             .await?;
 
         let mut validation = Validation::new(header.alg);
-
-        // Normalize issuer by removing trailing slash for comparison
-        let issuer = self.config.issuer.as_str().trim_end_matches('/');
-        validation.set_issuer(&[issuer]);
+        validation.set_issuer(&[self.issuer()]);
 
         if self.config.audience.is_empty() {
             validation.validate_aud = false;
         } else {
             validation.set_audience(&self.config.audience);
+            validation.required_spec_claims.insert("aud".to_string());
         }
 
+        validation.validate_nbf = true;
         validation.leeway = self.config.clock_skew.as_secs();
 
         let token_data = jsonwebtoken::decode::<JwtClaims>(token, &key, &validation)?;
 
         Ok(token_data.claims)
+    }
+
+    fn jwks(&self) -> Result<&JwksCache> {
+        self.jwks_cache
+            .as_deref()
+            .ok_or(AuthError::MissingSetting("JWKS for asymmetric algorithms"))
     }
 
     async fn get_decoding_key(
@@ -96,13 +134,8 @@ impl JwtValidator {
                 .ok_or(AuthError::MissingSetting("HS secret"));
         }
 
-        // For RS*/ES* algorithms, use JWKS
-        let jwks_cache = self
-            .jwks_cache
-            .as_ref()
-            .ok_or(AuthError::MissingSetting("JWKS for asymmetric algorithms"))?;
-
-        jwks_cache.get_key(kid, alg).await
+        // Every other algorithm takes its key from the JWKS
+        self.jwks()?.decoding_key(kid, alg).await
     }
 }
 

@@ -18,7 +18,7 @@ related:
 > [!info] Metadata
 > **Baseline**: version 0.5.0, commit bc9eea8
 > **Nature**: requirements state intended behavior. Implementation status is not asserted except where section 7 lists a gap.
-> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA. The backlog sweep delta (`changes/archive/2026-12-07-p0-p3-backlog-sweep.md`) is applied with the same level of evidence.
+> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA. The backlog sweep delta (`changes/archive/2026-12-07-p0-p3-backlog-sweep.md`) is applied with the same level of evidence. The number and ML-DSA delta (`changes/archive/2026-12-08-issue-392-numbers-and-pqc.md`) is verified by unit tests and, for FR-014, the stand-in; ML-DSA tokens are tested through `JwtValidator` only.
 
 ## 1. Overview
 
@@ -118,6 +118,18 @@ THE SYSTEM SHALL establish TLS to HANA, identity providers and telemetry collect
 
 **Priority**: must
 
+### FR-014
+
+WHEN a request holds a JSON number that cannot be parsed without changing its value THE SYSTEM SHALL refuse it before any tool runs, over stdio and HTTP, with JSON-RPC error `-32602` naming the member that holds the number (HTTP status 400). A message that the number check cannot read but the protocol layer could parse is refused as an invalid request.
+
+**Priority**: must
+
+### FR-015
+
+WHERE feature `auth` is enabled THE SYSTEM SHALL verify JWT signatures with ML-DSA-44, ML-DSA-65 and ML-DSA-87 (JWK `kty: AKP`) in addition to the classical algorithms, applying the same claim rules to both: matching issuer, unexpired `exp`, `nbf` not further ahead than the clock skew, and, when an audience is configured, a matching `aud` that must be present. A JWKS key whose `use` is present and is not `sig` is ignored, as is an unusable `AKP` key, including one carrying private key material. An ML-DSA token longer than 16 KiB is rejected.
+
+**Priority**: must
+
 ## 4. Non-Functional Requirements
 
 [[nfr]]: NFR-SEC-001, NFR-SEC-002, NFR-REL-003.
@@ -149,10 +161,12 @@ Features: `auth`, `cache`, `http`, `metrics`, `telemetry`; all off by default.
 
 | Gap | Requirement | Evidence | Reference |
 |-----|-------------|----------|-----------|
-| Server authentication uses classical signatures | NFR-SEC-002 | dependency and server support | #335 |
+| SAP HANA server certificates are verified only with classical signatures | NFR-SEC-002 | server support unverified; ML-DSA chain tested against a test server only | #397 |
 | Post-quantum key exchange with HANA is unverified | FR-013 | no live HANA | #353 |
-| No ML-DSA JWT algorithms | FR-006 | code reading | #248 |
-| A request with a number beyond the `f64` range gets no reply | none | reproduced on the stand-in | #393 |
+| Token validation cannot be restricted to post-quantum signatures | FR-015, [[constitution]] V | code reading | #398 |
+| Tokens of an issuer whose identifier ends in a slash are rejected | FR-015 | code reading | #399 |
+| One malformed RSA or EC key fails the whole JWKS refresh | FR-015 | code reading | #400 |
+| A rotated key is rejected until the JWKS cache lifetime passes | FR-015 | code reading | #403 |
 
 ## 8. Success Criteria
 

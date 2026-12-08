@@ -18,7 +18,7 @@ related:
 > [!info] Metadata
 > **Baseline**: version 0.5.0, commit bc9eea8
 > **Nature**: requirements state intended behavior. Implementation status is not asserted except where section 7 lists a gap.
-> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA. The backlog sweep delta (`changes/archive/2026-12-07-p0-p3-backlog-sweep.md`) is applied with the same level of evidence, as is the second sweep (`changes/archive/2026-12-08-p1-p4-backlog-sweep.md`) and the third (`changes/archive/2026-12-08-issue-365-backlog-sweep.md`). The parameter range fixes (`changes/archive/2026-12-08-issue-387-binding-and-mcp-fixes.md`) are applied with the same level of evidence.
+> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA. The backlog sweep delta (`changes/archive/2026-12-07-p0-p3-backlog-sweep.md`) is applied with the same level of evidence, as is the second sweep (`changes/archive/2026-12-08-p1-p4-backlog-sweep.md`) and the third (`changes/archive/2026-12-08-issue-365-backlog-sweep.md`). The parameter range fixes (`changes/archive/2026-12-08-issue-387-binding-and-mcp-fixes.md`) are applied with the same level of evidence, as is the number refusal (`changes/archive/2026-12-08-issue-392-numbers-and-pqc.md`).
 
 ## 1. Overview
 
@@ -108,7 +108,7 @@ WHEN a result value is returned THE SYSTEM SHALL encode it as JSON that preserve
 
 ### FR-010
 
-WHEN a procedure is called THE SYSTEM SHALL bind parameters by declared name, require a value (possibly null) for every INOUT parameter, resolve procedure synonyms, return result sets and OUT values, and end with the connection in its original transaction state on success, failure and cancellation. Without `explicit_transaction`, every error raised after the `CALL` was sent states that it may have been committed (a failure before sending carries no such note). With `explicit_transaction`, every error raised after the `CALL` was sent and before the commit states that the transaction was not committed but that a procedure that commits itself or runs DDL may have left changes; a failed or timed out commit states that the call may or may not have been committed. The shutting-down reply states that a call already started has an unknown outcome. The tool description says that a call reported as failed, or whose commit failed or timed out, may have been committed, and that `explicit_transaction` does not undo a `COMMIT` or DDL run by the procedure. A value out of range for a `REAL`, `DOUBLE`, `DECIMAL` or `FIXED` parameter is refused before the call is sent, with the floating `DECIMAL` digit limit of [[005-python-dbapi/spec|005]] FR-005.
+WHEN a procedure is called THE SYSTEM SHALL bind parameters by declared name, require a value (possibly null) for every INOUT parameter, resolve procedure synonyms, return result sets and OUT values, and end with the connection in its original transaction state on success, failure and cancellation. Without `explicit_transaction`, every error raised after the `CALL` was sent states that it may have been committed (a failure before sending carries no such note). With `explicit_transaction`, every error raised after the `CALL` was sent and before the commit states that the transaction was not committed but that a procedure that commits itself or runs DDL may have left changes; a failed or timed out commit states that the call may or may not have been committed. The shutting-down reply states that a call already started has an unknown outcome. The tool description says that a call reported as failed, or whose commit failed or timed out, may have been committed, and that `explicit_transaction` does not undo a `COMMIT` or DDL run by the procedure. A value out of range for a `REAL`, `DOUBLE`, `DECIMAL` or `FIXED` parameter is refused before the call is sent, with the floating `DECIMAL` digit limit of [[005-python-dbapi/spec|005]] FR-005. A request holding a number that parsing would change never reaches the tool ([[008-mcp-server-runtime/spec|008]] FR-014).
 
 **Priority**: must
 
@@ -171,7 +171,6 @@ WHEN a request is cancelled or times out during a database exchange THE SYSTEM S
 | Gap | Requirement | Evidence | Reference |
 |-----|-------------|----------|-----------|
 | Named-argument `CALL` unconfirmed against a real server | FR-010 | stand-in only | #355 |
-| A JSON number with a fraction or exponent, or an integer beyond 64 bits, is rounded before the range check and can be bound with a different value | FR-010 | reproduced on the stand-in | #392 |
 
 ## 8. Success Criteria
 

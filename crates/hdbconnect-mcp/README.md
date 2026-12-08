@@ -145,6 +145,10 @@ Every tool publishes an output schema and annotations that tell clients whether 
 
 List results are objects with a `truncated` field, which is `true` when the row limit cut the list.
 
+### Numbers in requests
+
+The server refuses a request that holds a JSON number it cannot parse without changing its value, over both stdio and HTTP. `42` and `0.1` pass; `12345678901234567890.12` does not. The reply is the JSON-RPC error `-32602` (HTTP status 400 over HTTP) and names the member that holds the number. Send such a value as a string: `"12345678901234567890.12"`.
+
 ### `ping`
 
 Check database connection health and measure latency.
@@ -323,7 +327,7 @@ Execute a stored procedure. Disabled by default — requires `--no-read-only --a
 - `explicit_transaction` (optional) — Disable auto-commit for this call
 - `force` (optional) — Skip the interactive confirmation prompt
 
-**Number limits:** pass `DECIMAL` values and large integers as JSON strings, e.g. `{ "AMOUNT": "12345678901234567890.12" }`. A JSON number with a fraction or exponent, or an integer beyond 64 bits, is rounded before any check and can be accepted with a different value (see [#392](https://github.com/bug-ops/pyhdb-rs/issues/392)). A number out of range for a `REAL`, `DOUBLE` or `DECIMAL` parameter is refused. A `DECIMAL` declared without precision and scale cannot receive every 34 or 35 digit number intact: such a number is refused if it would otherwise be sent exactly, and a longer one, which is cut off anyway, may lose one more digit.
+**Number limits:** pass `DECIMAL` values and large integers as JSON strings, e.g. `{ "AMOUNT": "12345678901234567890.12" }` (see [Numbers in requests](#numbers-in-requests)). A number out of range for a `REAL`, `DOUBLE` or `DECIMAL` parameter is refused. A `DECIMAL` declared without precision and scale cannot receive every 34 or 35 digit number intact: such a number is refused if it would otherwise be sent exactly, and a longer one, which is cut off anyway, may lose one more digit.
 
 **Unknown outcome:** without `explicit_transaction`, the call runs with auto-commit, so a call reported as failed may still have committed. Every error raised after the `CALL` was sent says so, such as a timeout or an exceeded result set limit. With `explicit_transaction`, the commit must finish within `--query-timeout`, and a commit that fails or times out reports an unknown outcome too. If the call fails after it was sent but before the commit, the error says that the transaction was not committed, but that a procedure that commits itself or runs DDL may have left changes. Check the data before you retry. In addition, a server shutdown reply states that a call that had already started has an unknown outcome.
 
@@ -361,7 +365,7 @@ Enable HTTP transport for remote MCP access.
 hdbconnect-mcp = { version = "0.5", features = ["http"] }
 ```
 
-Run with `--transport http --http-host 0.0.0.0 --http-port 8080`. Combine with the `auth` feature for OIDC/JWT-protected remote access; see [`deploy/`](deploy/) for a sample systemd unit and Kubernetes manifests.
+Run with `--transport http --http-host 0.0.0.0 --http-port 8080`. To require authentication, set `MCP_HTTP_BEARER_TOKEN`: every HTTP request must then send `Authorization: Bearer <token>` with that exact value. The server binary compares this static token and does not validate JWT or OIDC tokens, even when built with the [`auth`](#auth) feature. See [`deploy/`](deploy/) for a sample systemd unit and Kubernetes manifests.
 
 ### `cache`
 
@@ -394,32 +398,40 @@ The matching variables are `MCP_CACHE_BACKEND`, `MCP_CACHE_DEFAULT_TTL_SECS`, `M
 - Cache hit latency: 3-6 microseconds vs database round-trip
 
 **Multi-tenant safety:**
-When combined with `auth` feature, cache implements per-user isolation:
+With the `auth` feature, cache keys include the authenticated user when your application embeds the library and adds `jwt_auth_middleware` (see [`auth`](#auth)):
 - Different users get different cache keys (includes `user_id` hash)
 - User A cannot read User B's cached query results
 - Cache poisoning attacks affect only attacker's own cache entries
 
 **Single-user deployments:**
-For stdio transport or when auth is disabled, all queries use `_system` user. This is safe and recommended for personal AI assistants or service accounts.
+The `hdbconnect-mcp` binary does not identify users, on either transport, so all its queries use the `_system` user. This is safe and recommended for personal AI assistants or service accounts.
 
 **Schema staleness:**
 DDL changes (ALTER TABLE, DROP COLUMN) may not be reflected until TTL expires. For environments with frequent schema changes, reduce TTL or disable caching.
 
 ### `auth`
 
-Enable OIDC/JWT authentication and multi-tenant support.
+Add a library API for OIDC/JWT authentication and tenant resolution.
+
+The `hdbconnect-mcp` binary does not use this API: its HTTP transport only compares the static `MCP_HTTP_BEARER_TOKEN` (see [`http`](#http)). To validate JWTs, embed the library in your own HTTP application and add `jwt_auth_middleware` (also requires `http`) or call `JwtValidator` yourself.
 
 ```toml
 [dependencies]
 hdbconnect-mcp = { version = "0.5", features = ["auth", "http", "cache"] }
 ```
 
-**Security features:**
-- JWT validation with RSA (RS and PS), ECDSA, EdDSA and HMAC algorithms
+**Library features:**
+- JWT validation with post-quantum ML-DSA-44, ML-DSA-65 and ML-DSA-87 signatures, and with RSA (RS and PS), ECDSA, EdDSA and HMAC algorithms
 - OIDC discovery support
-- Multi-tenant schema isolation via JWT claims
-- Per-user cache isolation when combined with `cache` feature
+- Tenant schema resolution from JWT claims; the MCP tools do not restrict queries to that schema
+- Per-user cache keys when combined with the `cache` feature and `jwt_auth_middleware`
 - Role-based access control (RBAC) foundations
+
+**Token requirements** (`JwtValidator`):
+- When an audience is configured, a token must carry an `aud` claim that matches it
+- A token whose `nbf` (not before) time is further ahead than the allowed clock skew (60 seconds by default) is rejected
+
+**ML-DSA keys:** publish them in the JWKS with `"kty": "AKP"`, `alg` set to `ML-DSA-44`, `ML-DSA-65` or `ML-DSA-87`, and the public key in `pub`. `JwksCache` skips an `AKP` key that is unusable, for example one that includes private key material (`priv`). It also ignores any key, of any type, whose `use` is present and is not `sig`. ML-DSA tokens longer than 16 KiB are rejected. Your identity provider chooses the signing algorithm; choose ML-DSA there if it offers it.
 
 ### `metrics`
 
@@ -458,7 +470,7 @@ Set `OTEL_EXPORTER_OTLP_ENDPOINT` to an `http://` or `https://` collector addres
 │  ├─ types.rs       │  JSON Schema types for tool I/O
 │  ├─ sql.rs         │  SQL safety checks (read-only, DML, WHERE clause)
 │  ├─ catalog.rs     │  Catalog queries for discovery tools
-│  ├─ auth/          │  OIDC/JWT (feature "auth")
+│  ├─ auth/          │  OIDC/JWT library API (feature "auth")
 │  ├─ cache/         │  Per-user result caching (feature "cache")
 │  └─ observability/ │  Tracing, metrics, OTLP export
 └─────────┬──────────┘

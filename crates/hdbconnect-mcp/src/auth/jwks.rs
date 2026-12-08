@@ -6,9 +6,11 @@ use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 use url::Url;
 
 use super::error::{AuthError, Result};
+use super::mldsa::{MlDsaPublicKey, MlDsaVariant};
 use crate::Cause;
 
 /// JSON Web Key
@@ -17,7 +19,7 @@ pub struct Jwk {
     /// Key ID
     #[serde(default)]
     pub kid: Option<String>,
-    /// Key type (RSA, EC)
+    /// Key type (RSA, EC, OKP, AKP)
     pub kty: String,
     /// Algorithm
     #[serde(default)]
@@ -37,6 +39,12 @@ pub struct Jwk {
     pub x: Option<String>,
     #[serde(default)]
     pub y: Option<String>,
+    /// Base64url public key of an `AKP` (ML-DSA) key.
+    #[serde(default)]
+    pub r#pub: Option<String>,
+    /// Private key member; a published key carrying it is not used.
+    #[serde(default)]
+    pub r#priv: Option<IgnoredAny>,
 }
 
 /// JSON Web Key Set
@@ -46,25 +54,21 @@ pub struct JwkSet {
     pub keys: Vec<Jwk>,
 }
 
-/// JWKS entry with metadata
+/// A usable public key, bound to the only algorithm it may verify.
 #[derive(Clone)]
-struct JwkEntry {
-    key: jsonwebtoken::DecodingKey,
-    algorithm: jsonwebtoken::Algorithm,
-}
-
-impl std::fmt::Debug for JwkEntry {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("JwkEntry")
-            .field("algorithm", &self.algorithm)
-            .finish_non_exhaustive()
-    }
+enum VerifyingKey {
+    Classical {
+        key: jsonwebtoken::DecodingKey,
+        algorithm: jsonwebtoken::Algorithm,
+    },
+    MlDsa(MlDsaPublicKey),
 }
 
 /// Thread-safe JWKS cache
 pub struct JwksCache {
-    keys: RwLock<HashMap<String, JwkEntry>>,
-    unnamed_keys: RwLock<Vec<JwkEntry>>,
+    /// Issuers may reuse a `kid` across algorithms; per algorithm the last key wins.
+    keys: RwLock<HashMap<String, Vec<VerifyingKey>>>,
+    unnamed_keys: RwLock<Vec<VerifyingKey>>,
     jwks_uri: Url,
     client: reqwest::Client,
     ttl: Duration,
@@ -76,7 +80,7 @@ impl std::fmt::Debug for JwksCache {
         f.debug_struct("JwksCache")
             .field("jwks_uri", &self.jwks_uri)
             .field("ttl", &self.ttl)
-            .field("keys_count", &self.keys.read().len())
+            .field("keys_count", &self.keys_count())
             .finish_non_exhaustive()
     }
 }
@@ -101,50 +105,60 @@ impl JwksCache {
         }
     }
 
-    /// Get key for validation
-    pub async fn get_key(
+    /// The classical key for `alg`, selected by `kid` when the token names one.
+    pub(super) async fn decoding_key(
         &self,
         kid: Option<&str>,
         alg: jsonwebtoken::Algorithm,
     ) -> Result<jsonwebtoken::DecodingKey> {
+        self.find_key(kid, |key| match key {
+            VerifyingKey::Classical { key, algorithm } if *algorithm == alg => Some(key.clone()),
+            _ => None,
+        })
+        .await
+    }
+
+    /// The ML-DSA key for `variant`, selected by `kid` when the token names one.
+    pub(super) async fn ml_dsa_key(
+        &self,
+        kid: Option<&str>,
+        variant: MlDsaVariant,
+    ) -> Result<MlDsaPublicKey> {
+        self.find_key(kid, |key| match key {
+            VerifyingKey::MlDsa(key) if key.variant() == variant => Some(key.clone()),
+            _ => None,
+        })
+        .await
+    }
+
+    async fn find_key<T>(
+        &self,
+        kid: Option<&str>,
+        select: impl Fn(&VerifyingKey) -> Option<T> + Send,
+    ) -> Result<T> {
         if self.needs_refresh() {
             self.refresh().await?;
         }
 
         if let Some(kid) = kid {
-            let result = {
-                let keys = self.keys.read();
-                keys.get(kid)
-                    .filter(|entry| entry.algorithm == alg)
-                    .map(|entry| entry.key.clone())
-            };
-            if let Some(key) = result {
-                return Ok(key);
-            }
-            return Err(AuthError::KeyNotFound(kid.to_string()));
+            return self
+                .keys
+                .read()
+                .get(kid)
+                .and_then(|keys| keys.iter().rev().find_map(&select))
+                .ok_or_else(|| AuthError::KeyNotFound(kid.to_string()));
         }
 
-        // Try unnamed keys first
-        {
-            let unnamed = self.unnamed_keys.read();
-            for entry in unnamed.iter() {
-                if entry.algorithm == alg {
-                    return Ok(entry.key.clone());
-                }
-            }
-        }
-
-        // Try all named keys by algorithm
-        {
-            let keys = self.keys.read();
-            for entry in keys.values() {
-                if entry.algorithm == alg {
-                    return Ok(entry.key.clone());
-                }
-            }
-        }
-
-        Err(AuthError::NoMatchingKey)
+        // Unnamed keys take precedence over named ones.
+        let unnamed = self.unnamed_keys.read().iter().find_map(&select);
+        unnamed
+            .or_else(|| {
+                self.keys
+                    .read()
+                    .values()
+                    .find_map(|keys| keys.iter().rev().find_map(&select))
+            })
+            .ok_or(AuthError::NoMatchingKey)
     }
 
     /// Refresh JWKS from remote
@@ -163,20 +177,20 @@ impl JwksCache {
             .await
             .map_err(|e| AuthError::JwksParse(Cause::new(e)))?;
 
-        let mut keys = HashMap::new();
+        self.load(jwks)
+    }
+
+    /// Replaces the cached keys with the usable keys of `jwks`.
+    pub(super) fn load(&self, jwks: JwkSet) -> Result<()> {
+        let mut keys: HashMap<String, Vec<VerifyingKey>> = HashMap::new();
         let mut unnamed = Vec::new();
 
         for jwk in jwks.keys {
-            if let Some((key, alg)) = decode_jwk(&jwk)? {
-                let entry = JwkEntry {
-                    key,
-                    algorithm: alg,
-                };
-
-                if let Some(kid) = &jwk.kid {
-                    keys.insert(kid.clone(), entry);
+            if let Some(key) = decode_jwk(&jwk)? {
+                if let Some(kid) = jwk.kid {
+                    keys.entry(kid).or_default().push(key);
                 } else {
-                    unnamed.push(entry);
+                    unnamed.push(key);
                 }
             }
         }
@@ -186,7 +200,7 @@ impl JwksCache {
         *self.last_refresh.write() = Some(Instant::now());
 
         tracing::info!(
-            keys_count = self.keys.read().len(),
+            keys_count = self.keys_count(),
             "JWKS refreshed successfully"
         );
 
@@ -200,13 +214,33 @@ impl JwksCache {
     }
 
     /// Number of cached keys.
-    #[cfg(test)]
-    pub fn keys_count(&self) -> usize {
-        self.keys.read().len() + self.unnamed_keys.read().len()
+    pub(super) fn keys_count(&self) -> usize {
+        self.keys.read().values().map(Vec::len).sum::<usize>() + self.unnamed_keys.read().len()
     }
 }
 
-fn decode_jwk(jwk: &Jwk) -> Result<Option<(jsonwebtoken::DecodingKey, jsonwebtoken::Algorithm)>> {
+/// An unusable `AKP` key is skipped rather than failing the refresh.
+fn decode_akp(jwk: &Jwk) -> Option<VerifyingKey> {
+    if jwk.r#priv.is_some() {
+        return skipped(jwk);
+    }
+    jwk.alg
+        .as_deref()
+        .and_then(MlDsaVariant::from_alg)
+        .zip(jwk.r#pub.as_deref())
+        .and_then(|(variant, public)| MlDsaPublicKey::from_base64url(variant, public))
+        .map(VerifyingKey::MlDsa)
+        .or_else(|| skipped(jwk))
+}
+
+fn decode_jwk(jwk: &Jwk) -> Result<Option<VerifyingKey>> {
+    if jwk.r#use.as_deref().is_some_and(|usage| usage != "sig") {
+        return Ok(skipped(jwk));
+    }
+    if jwk.kty == "AKP" {
+        return Ok(decode_akp(jwk));
+    }
+
     let alg = match jwk.alg.as_deref() {
         Some("RS256") => jsonwebtoken::Algorithm::RS256,
         Some("RS384") => jsonwebtoken::Algorithm::RS384,
@@ -279,7 +313,10 @@ fn decode_jwk(jwk: &Jwk) -> Result<Option<(jsonwebtoken::DecodingKey, jsonwebtok
         _ => return Ok(skipped(jwk)),
     };
 
-    Ok(Some((key, alg)))
+    Ok(Some(VerifyingKey::Classical {
+        key,
+        algorithm: alg,
+    }))
 }
 
 /// Report a key that cannot be used, so that failing logins can be explained.
@@ -371,7 +408,10 @@ mod tests {
 
         let decode = |json: serde_json::Value| {
             let jwk: Jwk = serde_json::from_value(json).unwrap();
-            decode_jwk(&jwk).unwrap().map(|(_, alg)| alg)
+            decode_jwk(&jwk).unwrap().map(|key| match key {
+                VerifyingKey::Classical { algorithm, .. } => algorithm,
+                VerifyingKey::MlDsa(_) => panic!("not a classical key"),
+            })
         };
         for (name, alg) in [
             ("PS256", Algorithm::PS256),

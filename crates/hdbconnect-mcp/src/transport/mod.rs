@@ -6,6 +6,8 @@
 mod auth;
 #[cfg(feature = "http")]
 mod http;
+pub(crate) mod numbers;
+mod stdio;
 
 use std::future::Future;
 use std::time::Duration;
@@ -16,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::{Config, TransportMode};
 use crate::server::ServerHandler;
+use crate::transport::stdio::ScreenedTransport;
 use crate::{Cause, Result, TransportError};
 
 /// How long requests in flight may take to finish after `shutdown`.
@@ -84,7 +87,12 @@ async fn within_grace<T>(
 
 async fn run_stdio(handler: ServerHandler, shutdown: CancellationToken) -> Result<()> {
     let serving = async {
-        let server = match handler.serve_with_ct(stdio(), shutdown.child_token()).await {
+        let (input, output) = stdio();
+        let transport = ScreenedTransport::new(input, output);
+        let server = match handler
+            .serve_with_ct(transport, shutdown.child_token())
+            .await
+        {
             Ok(server) => server,
             Err(_) if shutdown.is_cancelled() => return Ok(()),
             Err(e) => {

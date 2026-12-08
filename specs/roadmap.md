@@ -30,13 +30,13 @@ The issue tracker is authoritative for scope, priority and acceptance. Tick an i
 - [x] #314 HANA stand-in in CI
 - [x] #265, #294 ([[005-python-dbapi/spec|005]])
 - [x] #316, #317 ([[004-arrow-conversion/spec|004]])
-- [x] #247 post-quantum TLS ([[nfr]]; remainder: #335, #353)
+- [x] #247 post-quantum TLS ([[nfr]]; remainder: #397, #353)
 - [x] #319, #325, #340 ([[004-arrow-conversion/spec|004]], [[005-python-dbapi/spec|005]], [[006-python-async-and-pool/spec|006]])
 - [x] #256, #290 ([[008-mcp-server-runtime/spec|008]])
 - [x] #278, then #279; #280, #281 ([[007-mcp-tools-and-guardrails/spec|007]])
 - [x] #365 ([[005-python-dbapi/spec|005]])
 - [x] Python: #387 ([[005-python-dbapi/spec|005]])
-- [ ] MCP: #392 ([[007-mcp-tools-and-guardrails/spec|007]])
+- [x] MCP: #392 ([[007-mcp-tools-and-guardrails/spec|007]])
 
 ## Phase 3: P2
 
@@ -52,7 +52,8 @@ The issue tracker is authoritative for scope, priority and acceptance. Tick an i
 - [x] Pool: #343, #345 ([[006-python-async-and-pool/spec|006]])
 - [x] Python: #373 ([[005-python-dbapi/spec|005]])
 - [x] Python: #379 ([[005-python-dbapi/spec|005]])
-- [ ] Open: #248, #268 ([[002-hana-vector-types-support/tasks|002]])
+- [x] MCP: #248 ([[008-mcp-server-runtime/spec|008]]; remainder: #398)
+- [ ] Open: #268 ([[002-hana-vector-types-support/tasks|002]])
 
 ## Phase 4: P3 and P4
 
@@ -73,8 +74,11 @@ The issue tracker is authoritative for scope, priority and acceptance. Tick an i
 - [ ] Arrow: #183
 - [x] Python: #384, #385, #388 ([[005-python-dbapi/spec|005]])
 - [x] MCP: #383, #386 ([[007-mcp-tools-and-guardrails/spec|007]])
-- [ ] Python: #335, #352, #353
-- [ ] MCP: #393 ([[008-mcp-server-runtime/spec|008]])
+- [x] Python: #335 ([[005-python-dbapi/spec|005]]; remainder: #397)
+- [ ] Python: #352, #353
+- [x] MCP: #393 ([[008-mcp-server-runtime/spec|008]])
+- [ ] MCP: #398, #399, #400, #401, #402, #403, #404 ([[008-mcp-server-runtime/spec|008]])
+- [ ] TLS: #397 ([[nfr]])
 - [ ] Arrow: #394, #395 ([[004-arrow-conversion/spec|004]])
 - [ ] Project: #238, #354, #355
 
