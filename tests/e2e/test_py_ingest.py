@@ -135,7 +135,8 @@ def test_chunks_are_bounded_in_rows(standin: Server) -> None:
         f"""
         part = pa.table({{"a": range(7000), "b": range(7000)}})
         data = pa.concat_tables([part, part, part])
-        cur = pyhdb_rs.connect(URL).cursor()
+        # The stand-in does not decompress requests.
+        cur = pyhdb_rs.connect(URL + "?no_compression").cursor()
         cur.executemany_arrow({INSERT!r}, data)
         assert cur.rowcount == 21000
         """,
