@@ -1550,7 +1550,7 @@ dependencies = [
 
 [[package]]
 name = "hdbconnect-arrow"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -1567,7 +1567,7 @@ dependencies = [
 
 [[package]]
 name = "hdbconnect-mcp"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1610,7 +1610,7 @@ dependencies = [
 
 [[package]]
 name = "hdbconnect-py"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "arrow-array",
  "arrow-buffer",

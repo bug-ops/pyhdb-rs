@@ -6,7 +6,7 @@ tags:
   - tasks
   - mcp
 created: 2026-12-07
-status: draft
+status: permanent
 related:
   - "[[003-mcp-view-and-schema-discovery/spec|spec]]"
   - "[[003-mcp-view-and-schema-discovery/plan|plan]]"

@@ -16,7 +16,7 @@ related:
 # Capability: MCP server configuration, transports and operations
 
 > [!info] Metadata
-> **Baseline**: version 0.5.0, commit bc9eea8
+> **Baseline**: version 0.6.0, commit e4f1339
 > **Nature**: requirements state intended behavior. Implementation status is not asserted except where section 7 lists a gap.
 > **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA. The backlog sweep delta (`changes/archive/2026-12-07-p0-p3-backlog-sweep.md`) is applied with the same level of evidence. The number and ML-DSA delta (`changes/archive/2026-12-08-issue-392-numbers-and-pqc.md`) is verified by unit tests and, for FR-014, the stand-in; ML-DSA tokens are tested through `JwtValidator` only.
 
@@ -167,6 +167,9 @@ Features: `auth`, `cache`, `http`, `metrics`, `telemetry`; all off by default.
 | Tokens of an issuer whose identifier ends in a slash are rejected | FR-015 | code reading | #399 |
 | One malformed RSA or EC key fails the whole JWKS refresh | FR-015 | code reading | #400 |
 | A rotated key is rejected until the JWKS cache lifetime passes | FR-015 | code reading | #403 |
+| The classical JWK algorithm mapping is largely untested | FR-015 | test coverage | #401 |
+| Test targets fail clippy with `auth` enabled and `http` disabled | [[nfr]] NFR-MNT-001 | per issue | #402 |
+| The raw message number check is a local workaround for the protocol library | FR-014 (workaround) | library behavior | #404 |
 
 ## 8. Success Criteria
 

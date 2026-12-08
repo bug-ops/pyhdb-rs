@@ -11,13 +11,13 @@ status: moc
 # Specifications
 
 > [!abstract]
-> Index of all pyhdb-rs specifications (baseline 0.5.0). Requirements state intended behavior. "Current Gaps" sections record known differences with their evidence; a requirement without a listed gap is not thereby verified.
+> Index of all pyhdb-rs specifications (baseline 0.6.0, commit e4f1339). Requirements state intended behavior. "Current Gaps" sections record known differences with their evidence; a requirement without a listed gap is not thereby verified.
 
 ## Foundation
 
 - [[constitution]]: non-negotiable principles
 - [[nfr]]: project-wide quality requirements
-- [[roadmap]]: open issues in delivery order
+- [[roadmap]]: public issues in delivery order
 
 ## Capabilities (existing functionality)
 
@@ -33,6 +33,6 @@ status: moc
 
 | ID | Feature | Issue | Extends | Documents |
 |----|---------|-------|---------|-----------|
-| 001 | Async parameter binding (implemented) | #267 | 006 | [[001-async-cursor-parameter-binding/spec\|spec]], [[001-async-cursor-parameter-binding/plan\|plan]], [[001-async-cursor-parameter-binding/tasks\|tasks]] |
+| 001 | Async parameter binding (implemented; live verification pending, #354) | #267 | 006 | [[001-async-cursor-parameter-binding/spec\|spec]], [[001-async-cursor-parameter-binding/plan\|plan]], [[001-async-cursor-parameter-binding/tasks\|tasks]] |
 | 002 | HANA vector types (planned) | #268 | 004, 005, 007 | [[002-hana-vector-types-support/spec\|spec]], [[002-hana-vector-types-support/plan\|plan]], [[002-hana-vector-types-support/tasks\|tasks]] |
-| 003 | MCP view and schema discovery (implemented; live verification pending) | #269 | 007 | [[003-mcp-view-and-schema-discovery/spec\|spec]], [[003-mcp-view-and-schema-discovery/plan\|plan]], [[003-mcp-view-and-schema-discovery/tasks\|tasks]] |
+| 003 | MCP view and schema discovery (implemented; live verification pending, #354) | #269 | 007 | [[003-mcp-view-and-schema-discovery/spec\|spec]], [[003-mcp-view-and-schema-discovery/plan\|plan]], [[003-mcp-view-and-schema-discovery/tasks\|tasks]] |

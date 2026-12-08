@@ -47,9 +47,8 @@ async def pool_with_tls():
     )
 
     async with pool.acquire() as conn:
-        cursor = conn.cursor()
-        await cursor.execute("SELECT CURRENT_USER FROM DUMMY")
-        user = await cursor.fetchone()
+        reader = await conn.execute_arrow("SELECT CURRENT_USER FROM DUMMY")
+        user = pl.DataFrame(reader).row(0)
         print(f"Connected as: {user[0]}")
 
     status = pool.status
@@ -131,17 +130,14 @@ async def pool_lifecycle():
 
     print(f"Initial pool status: {pool.status}")
 
-    # Acquire multiple connections
-    conns = []
-    for i in range(3):
-        conn = await pool.acquire()
-        conns.append(conn)
-        print(f"Acquired connection {i + 1}, available: {pool.status.available}")
+    # Each task holds a connection until its `async with` block ends
+    async def use_connection(number: int):
+        async with pool.acquire():
+            print(f"Acquired connection {number}, available: {pool.status.available}")
+            await asyncio.sleep(0.1)
 
-    # Release connections
-    for i, conn in enumerate(conns):
-        await pool.release(conn)
-        print(f"Released connection {i + 1}, available: {pool.status.available}")
+    await asyncio.gather(*(use_connection(i) for i in range(1, 4)))
+    print(f"All released, available: {pool.status.available}")
 
 
 async def pool_error_handling():
@@ -166,9 +162,8 @@ async def pool_error_handling():
 
     # Pool should still be usable
     async with pool.acquire() as conn:
-        cursor = conn.cursor()
-        await cursor.execute("SELECT * FROM DUMMY")
-        result = await cursor.fetchone()
+        reader = await conn.execute_arrow("SELECT * FROM DUMMY")
+        result = pl.DataFrame(reader).row(0)
         print(f"Pool still works after error: {result}")
 
 

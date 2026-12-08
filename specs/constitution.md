@@ -20,9 +20,9 @@ pyhdb-rs is a SAP HANA toolkit that needs no SAP client libraries: Arrow convers
 
 | Crate | Responsibility | Depends on |
 |-------|----------------|------------|
-| `hdbconnect-arrow` | HANA result sets to Arrow | `hdbconnect_async` |
-| `hdbconnect-py` | Python extension `pyhdb_rs._core` | `hdbconnect-arrow` |
-| `hdbconnect-mcp` | MCP server binary and library | `hdbconnect` |
+| `hdbconnect-arrow` | HANA result sets to Arrow, shared parameter range checks | `hdbconnect_async` |
+| `hdbconnect-py` | Python extension `pyhdb_rs._core` | `hdbconnect-arrow`, `hdbconnect_async` |
+| `hdbconnect-mcp` | MCP server binary and library | `hdbconnect-arrow`, `hdbconnect_async` |
 
 - Domain rules (type mapping, identifier validation, connection setup) have one implementation each.
 - The wire protocol belongs to the upstream driver; this project does not reimplement it.

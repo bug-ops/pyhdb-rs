@@ -6,7 +6,7 @@ tags:
   - plan
   - python/async
 created: 2026-12-07
-status: draft
+status: permanent
 related:
   - "[[spec]]"
 ---
@@ -125,7 +125,7 @@ Dropping a statement or result set spawns a server-side close on the Tokio runti
 |-------|-----------|--------------|
 | Unit | pytest without HANA | Signatures, stub consistency |
 | Unit | Rust test of `Serialize` (serde test serializer written in the crate) | `bytes` calls `serialize_bytes` |
-| Integration | pytest with `HANA_HOST` | US-001 to US-003, every FR-005 type, direct and pooled, error rows of spec section 6, sync/async equality |
+| Integration | pytest with `HANA_TEST_URI` | US-001 to US-003, every FR-005 type, direct and pooled, error rows of spec section 6, sync/async equality |
 
 `hdbconnect-py` is excluded from `cargo nextest` in this project, so confirm where the Rust test can run; otherwise cover `bytes` by integration test only.
 

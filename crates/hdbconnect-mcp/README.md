@@ -77,6 +77,14 @@ Precedence (highest to lowest): **CLI flags** > **environment variables** > **co
 
 The config file is the one passed with `--config`, otherwise the first of `./hdbconnect-mcp.toml`, `~/.config/hdbconnect-mcp/config.toml` and `/etc/hdbconnect-mcp/config.toml`. An invalid option value in a flag, variable or file stops the server at startup.
 
+Layers also combine for the schema filter: the mode and the schema list can come from different sources. A `whitelist` or `blacklist` filter without schemas stops the server at startup.
+
+```toml
+[security.schema_filter]
+mode = "whitelist"
+schemas = ["SALES", "HR"]
+```
+
 ### Credentials
 
 `HANA_USER` and `HANA_PASSWORD` replace the user and password of the connection URL, whether the URL comes from `HANA_URL`, the config file or `--url`. Credentials written into `--url` itself take precedence.
@@ -138,6 +146,23 @@ docker stop --time 15 <container>
 ```
 
 With the HTTP transport, set `MCP_HTTP_ALLOWED_HOSTS` to a comma-separated list of the `Host` header values the server accepts, for example when clients reach it through a public DNS name.
+
+### Docker
+
+The [Dockerfile](Dockerfile) builds the server with the `http` and `telemetry` features. Build it from the repository root:
+
+```bash
+docker build -f crates/hdbconnect-mcp/Dockerfile -t hdbconnect-mcp .
+
+export MCP_HTTP_BEARER_TOKEN="$(openssl rand -hex 32)"
+docker run -p 127.0.0.1:8080:8080 \
+  -e HANA_URL="hdbsql://user:password@host:39017" \
+  -e MCP_HTTP_HOST=0.0.0.0 \
+  -e MCP_HTTP_BEARER_TOKEN \
+  hdbconnect-mcp
+```
+
+The image uses the HTTP transport and binds to `127.0.0.1` inside the container, so set `MCP_HTTP_HOST=0.0.0.0` to reach a published port. `GET /health` reports that the server is up.
 
 ## MCP Tools
 
@@ -362,7 +387,7 @@ Enable HTTP transport for remote MCP access.
 
 ```toml
 [dependencies]
-hdbconnect-mcp = { version = "0.5", features = ["http"] }
+hdbconnect-mcp = { version = "0.6", features = ["http"] }
 ```
 
 Run with `--transport http --http-host 0.0.0.0 --http-port 8080`. To require authentication, set `MCP_HTTP_BEARER_TOKEN`: every HTTP request must then send `Authorization: Bearer <token>` with that exact value. The server binary compares this static token and does not validate JWT or OIDC tokens, even when built with the [`auth`](#auth) feature. See [`deploy/`](deploy/) for a sample systemd unit and Kubernetes manifests.
@@ -373,7 +398,7 @@ Enable in-memory caching for schema metadata and query results.
 
 ```toml
 [dependencies]
-hdbconnect-mcp = { version = "0.5", features = ["cache"] }
+hdbconnect-mcp = { version = "0.6", features = ["cache"] }
 ```
 
 Caching is off by default. Enable it with `MCP_CACHE_ENABLED=true` or in the config file:
@@ -417,7 +442,7 @@ The `hdbconnect-mcp` binary does not use this API: its HTTP transport only compa
 
 ```toml
 [dependencies]
-hdbconnect-mcp = { version = "0.5", features = ["auth", "http", "cache"] }
+hdbconnect-mcp = { version = "0.6", features = ["auth", "http", "cache"] }
 ```
 
 **Library features:**
@@ -426,6 +451,8 @@ hdbconnect-mcp = { version = "0.5", features = ["auth", "http", "cache"] }
 - Tenant schema resolution from JWT claims; the MCP tools do not restrict queries to that schema
 - Per-user cache keys when combined with the `cache` feature and `jwt_auth_middleware`
 - Role-based access control (RBAC) foundations
+
+`JwtValidator::new` returns a `Result` and rejects an empty HMAC secret.
 
 **Token requirements** (`JwtValidator`):
 - When an audience is configured, a token must carry an `aud` claim that matches it
@@ -439,7 +466,7 @@ Expose Prometheus metrics via the `metrics`/`metrics-exporter-prometheus` crates
 
 ```toml
 [dependencies]
-hdbconnect-mcp = { version = "0.5", features = ["metrics", "http"] }
+hdbconnect-mcp = { version = "0.6", features = ["metrics", "http"] }
 ```
 
 The HTTP server serves Prometheus metrics at `/metrics`. All names start with `hdbconnect_mcp_`; they cover requests (`requests_total`), queries (`queries_total`, `query_duration_seconds`, `query_errors_total`, `query_rows_total`), the cache (`cache_hits_total`, `cache_misses_total`) and the pool (`pool_connections`, `pool_wait_seconds`, `pool_errors_total`).
@@ -450,7 +477,7 @@ Export distributed traces over OTLP using `opentelemetry`/`tracing-opentelemetry
 
 ```toml
 [dependencies]
-hdbconnect-mcp = { version = "0.5", features = ["telemetry"] }
+hdbconnect-mcp = { version = "0.6", features = ["telemetry"] }
 ```
 
 Set `OTEL_EXPORTER_OTLP_ENDPOINT` to an `http://` or `https://` collector address, and `OTEL_SERVICE_NAME` to name the service.

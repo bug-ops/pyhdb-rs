@@ -56,7 +56,7 @@ Supported: Python 3.12, 3.13, 3.14; the workspace MSRV; Linux, macOS and Windows
 
 ## NFR-MNT-001
 
-Every public item is documented; clippy runs with warnings denied.
+Every public item is documented; clippy runs with warnings denied. Gaps: #402.
 
 ## NFR-MNT-002
 

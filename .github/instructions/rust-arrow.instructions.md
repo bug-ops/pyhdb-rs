@@ -12,7 +12,8 @@ Ensure HANA types map correctly to Arrow types:
 |-----------|------------|
 | `INT` | `Int32` |
 | `BIGINT` | `Int64` |
-| `DECIMAL` | `Decimal128(precision, scale)` |
+| `DECIMAL(p,s)`, `FIXED8/12/16` | `Decimal128(p,s)` |
+| Floating `DECIMAL`, `SMALLDECIMAL` | `Decimal256(76,38)` by default |
 | `VARCHAR` / `NVARCHAR` | `Utf8` |
 | `CLOB` / `NCLOB` | `LargeUtf8` |
 | `BLOB` | `LargeBinary` |

@@ -15,7 +15,7 @@ related:
 # Capability: HANA to Arrow conversion (`hdbconnect-arrow`)
 
 > [!info] Metadata
-> **Baseline**: version 0.5.0, commit bc9eea8
+> **Baseline**: version 0.6.0, commit e4f1339
 > **Evidence**: current behavior below comes from code reading unless an issue states otherwise; no live HANA was available.
 > **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA. The backlog sweep delta (`changes/archive/2026-12-07-p0-p3-backlog-sweep.md`) is applied with the same level of evidence, as is the second sweep (`changes/archive/2026-12-08-p1-p4-backlog-sweep.md`) and the third (`changes/archive/2026-12-08-issue-365-backlog-sweep.md`). The parameter range fixes (`changes/archive/2026-12-08-issue-387-binding-and-mcp-fixes.md`) are applied with the same level of evidence.
 
@@ -141,7 +141,10 @@ Conversion is testable offline through `RowLike` and `MockRow` (feature `test-ut
 
 ## 7. Current Gaps
 
-None recorded.
+| Gap | Requirement | Evidence | Reference |
+|-----|-------------|----------|-----------|
+| The floating `DECIMAL` digit limit in `DecimalParameter` is a workaround for the driver encoder | FR-008 (workaround) | driver code | #394 |
+| `BLOCATOR` columns map to `Utf8` in the schema and fail only on their first value | FR-007 | code reading | not filed |
 
 ## 8. Success Criteria
 

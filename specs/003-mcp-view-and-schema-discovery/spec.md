@@ -6,7 +6,7 @@ tags:
   - spec
   - mcp
 created: 2026-12-07
-status: draft
+status: permanent
 ---
 
 # Feature: MCP View and Schema Discovery
@@ -14,14 +14,14 @@ status: draft
 > [!info] Metadata
 > **Priority**: P2 (research / parity gap)
 > **Component**: `hdbconnect-mcp`
-> **Baseline**: version 0.5.0, commit 650d338
+> **Baseline**: version 0.6.0, commit e4f1339 (implemented; the problem statement describes the behavior before this feature)
 > **Branch**: tracking issue #269
 
 ## 1. Overview
 
 ### Problem Statement
 
-An AI assistant using the MCP server cannot find out what it can query:
+Before this feature, an AI assistant using the MCP server could not find out what it can query:
 
 - `list_tables` reads only the table catalog (`SYS.TABLES`), so views, including activated calculation views in `_SYS_BIC`, are never listed.
 - `describe_table` reads only table columns (`SYS.TABLE_COLUMNS`), so a view yields an empty column list instead of its columns or an error.

@@ -16,7 +16,7 @@ related:
 # Capability: Python async API and connection pool
 
 > [!info] Metadata
-> **Baseline**: version 0.5.0, commit bc9eea8
+> **Baseline**: version 0.6.0, commit e4f1339
 > **Evidence**: code reading unless an issue states otherwise.
 > **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA. The backlog sweep delta (`changes/archive/2026-12-07-p0-p3-backlog-sweep.md`) is applied with the same level of evidence, as is the second sweep (`changes/archive/2026-12-08-p1-p4-backlog-sweep.md`).
 

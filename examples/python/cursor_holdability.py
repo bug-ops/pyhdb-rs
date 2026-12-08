@@ -20,7 +20,7 @@ def example_none():
         .build()
     )
 
-    conn.set_autocommit(False)
+    conn.autocommit = False
 
     try:
         with conn.cursor() as cur:
@@ -54,7 +54,7 @@ def example_commit():
         .build()
     )
 
-    conn.set_autocommit(False)
+    conn.autocommit = False
 
     try:
         with conn.cursor() as cur:
@@ -93,7 +93,7 @@ def example_rollback():
         .build()
     )
 
-    conn.set_autocommit(False)
+    conn.autocommit = False
 
     try:
         with conn.cursor() as cur:
@@ -124,7 +124,7 @@ def example_commit_and_rollback():
         .build()
     )
 
-    conn.set_autocommit(False)
+    conn.autocommit = False
 
     try:
         with conn.cursor() as cur:
@@ -165,7 +165,7 @@ def example_large_result_set():
         .build()
     )
 
-    conn.set_autocommit(False)
+    conn.autocommit = False
     batch_size = 1000
     commit_interval = 5000
 

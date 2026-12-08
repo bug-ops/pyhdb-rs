@@ -6,7 +6,7 @@ We release patches for security vulnerabilities in the following versions:
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 0.5.x   | :white_check_mark: |
+| 0.6.x   | :white_check_mark: |
 
 ## Reporting a Vulnerability
 
@@ -53,7 +53,7 @@ When using pyhdb-rs, follow these security best practices:
 
 ```python
 # Always use TLS for production connections
-conn = pyhdb_rs.connect("hdbsql://user:pass@host:39017?encrypt=true")
+conn = pyhdb_rs.connect("hdbsqls://user:pass@host:39017")
 ```
 
 ### Credential Management

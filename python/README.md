@@ -25,15 +25,12 @@ pip install pyhdb_rs
 With optional dependencies:
 
 ```bash
-pip install pyhdb_rs[async]     # Async support
+pip install pyhdb_rs[polars]    # Polars
+pip install pyhdb_rs[pandas]    # pandas and PyArrow
+pip install pyhdb_rs[all]       # Both
 ```
 
-For DataFrame libraries, install separately:
-
-```bash
-pip install polars              # Polars DataFrame library
-pip install pandas pyarrow      # pandas with Arrow support
-```
+Async support is built into the package. The `pandas` and `all` extras require PyArrow 22 or later.
 
 > **Tip:** Use `uv pip install pyhdb_rs` for faster installation.
 
@@ -163,7 +160,7 @@ asyncio.run(main())
 
 ## Query parameters
 
-The async API takes parameters for `execute_arrow`, and its cursor supports `execute` and `executemany`:
+The async API takes parameters for `execute_arrow`, and its cursor supports `execute` and `executemany`. The async cursor cannot fetch rows, so read query results with `execute_arrow`:
 
 ```python
 async with pool.acquire() as conn:
@@ -183,6 +180,11 @@ Parameterized statements are prepared once and cached per connection (16 by defa
 - A `Decimal` or text number too large for `REAL` or `DOUBLE` raises `DataError`. Text that spells infinity or NaN is passed on unchanged.
 - A number out of range for a `DECIMAL` parameter raises `DataError`.
 - A `DECIMAL` declared without precision and scale cannot receive every 34 or 35 digit number intact. Such a number raises `DataError` if it would otherwise be sent exactly. A longer number, which is cut off anyway, may lose one more digit: `Decimal(0.1)` arrives as `0.1000000000000000055511151231257827`.
+
+Date and time values follow these rules:
+
+- A timezone-aware `datetime` is converted to UTC, because HANA timestamps carry no zone.
+- A `time` with microseconds or `tzinfo` raises `DataError`.
 
 In `executemany`, a `DataError` or `ProgrammingError` raised while a row is added to the batch names that row (`row N: ...`).
 
@@ -217,6 +219,10 @@ On an async cursor, write `await cursor.executemany_arrow(sql, data)`.
 - **`DECIMAL`:** float columns follow the rule in [Query parameters](#query-parameters). A `Float32` value keeps its single precision (`0.1`, not `0.10000000149011612`). The range and digit limits in [Query parameters](#query-parameters) apply to every column bound to `DECIMAL`.
 - **Errors:** a value refused while rows are converted or added names its row, counted from 1 over the whole input, and its column (`row 4: column "PRICE": ...`).
 
+## Reading results
+
+`execute_arrow` streams: rows are fetched while you consume the reader, so fetch errors are raised then. Calling `fetchone`, `fetchmany` or `fetchall` when the last statement returned no result set raises `ProgrammingError`.
+
 ## Connection URL options
 
 ```text
@@ -249,6 +255,8 @@ conn = ConnectionBuilder().host("hana.example.com").credentials("USER", "PASSWOR
 
 You can also use `TlsConfig.from_directory(path)` (`.pem`, `.crt` and `.cer` files, PEM or DER) or `TlsConfig.from_environment(name)` (PEM text). `from_certificate` validates the text immediately. Directories and variables are read when the connection or pool is built, so later changes do not affect it.
 
+TLS uses `rustls` with the `aws-lc-rs` provider and prefers post-quantum key exchange (`X25519MLKEM768`) when the server supports it.
+
 ## Closing and pool reuse
 
 - `close()` disconnects and invalidates the connection's cursors and readers. Consume readers first.
@@ -266,6 +274,18 @@ For `read_timeout`, `None` or `0` means no timeout (`ConnectionConfig(read_timeo
 ## Threads
 
 Synchronous calls release the GIL while they wait for HANA, so other Python threads keep running.
+
+## Connection statistics
+
+`statistics()` reports round trips, wait time and compression, and `cache_stats()` reports the prepared statement cache. On async and pooled connections, await both.
+
+```python
+stats = conn.statistics()
+print(stats.call_count, stats.accumulated_wait_time)
+
+cache = conn.cache_stats()
+print(cache.hits, cache.misses, cache.hit_rate)
+```
 
 ## Large values and decimals
 

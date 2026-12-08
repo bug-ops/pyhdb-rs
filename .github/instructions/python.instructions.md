@@ -41,6 +41,6 @@ applyTo: "python/**/*.py,tests/python/**/*.py"
 ## Linting Commands
 
 ```bash
-ruff check --config python/ruff.toml python/ tests/python/
-ruff format --config python/ruff.toml --check python/ tests/python/
+ruff check --config python/ruff.toml python/ tests/
+ruff format --config python/ruff.toml --check python/ tests/
 ```

@@ -24,7 +24,7 @@
 
 - [ ] My code follows the project's code style guidelines
 - [ ] I have run `cargo +nightly fmt --check` and fixed any issues
-- [ ] I have run `cargo clippy --workspace --all-features -- -D warnings` and addressed all warnings
+- [ ] I have run `cargo clippy --workspace --all-features --all-targets -- -D warnings` and addressed all warnings
 - [ ] I have added tests that prove my fix is effective or that my feature works
 - [ ] I have updated the documentation if necessary
 - [ ] My changes generate no new warnings
