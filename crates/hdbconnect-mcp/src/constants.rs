@@ -49,6 +49,14 @@ pub const PROCEDURE_STATUS_SUCCESS: &str = "success";
 pub const OUTPUT_PARAMETERS_OMITTED: &str =
     "output parameters exceeding the response size limit were left out";
 
+/// Appended to the timeout reply of a call that ran without an explicit transaction.
+pub const CALL_OUTCOME_UNKNOWN: &str =
+    "the call ran with autocommit, so it may have been committed";
+
+/// Reply for a tool call that the end of the shutdown grace period cut off or refused.
+pub const SHUTTING_DOWN: &str =
+    "server is shutting down; a call that had already started has an unknown outcome";
+
 // Cache-related constants
 
 /// Default user identifier for single-tenant/anonymous cache keys.

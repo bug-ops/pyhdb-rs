@@ -30,6 +30,8 @@ fn schema_component(schema: &str) -> String {
 /// Cache key namespace for tool categorization
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CacheNamespace {
+    /// Schema list cache
+    SchemaList,
     /// Table metadata
     TableSchema,
     /// Table list cache
@@ -49,6 +51,7 @@ impl CacheNamespace {
     #[must_use]
     pub const fn as_str(&self) -> &'static str {
         match self {
+            Self::SchemaList => "schema_list",
             Self::TableSchema => "tbl_schema",
             Self::TableList => "tbl_list",
             Self::ProcedureSchema => "proc_schema",
@@ -83,6 +86,18 @@ impl fmt::Debug for CacheKey {
 }
 
 impl CacheKey {
+    /// Create key for the schema list cache
+    #[must_use]
+    pub fn schema_list() -> Self {
+        Self {
+            namespace: CacheNamespace::SchemaList,
+            schema: None,
+            identifier: ALL.to_string(),
+            variant: None,
+            user_id: None,
+        }
+    }
+
     /// Create key for table schema cache
     #[must_use]
     pub fn table_schema(schema: Option<&str>, table: &str) -> Self {
@@ -257,6 +272,13 @@ mod tests {
     }
 
     #[test]
+    fn test_schema_list_key() {
+        let key = CacheKey::schema_list();
+        assert_eq!(key.namespace(), CacheNamespace::SchemaList);
+        assert_eq!(key.to_key_string(), "schema_list:_all");
+    }
+
+    #[test]
     fn test_table_schema_key() {
         let key = CacheKey::table_schema(Some("myschema"), "users");
         assert_eq!(key.namespace(), CacheNamespace::TableSchema);
@@ -427,6 +449,7 @@ mod tests {
 
     #[test]
     fn test_namespace_as_str() {
+        assert_eq!(CacheNamespace::SchemaList.as_str(), "schema_list");
         assert_eq!(CacheNamespace::TableSchema.as_str(), "tbl_schema");
         assert_eq!(CacheNamespace::TableList.as_str(), "tbl_list");
         assert_eq!(CacheNamespace::ProcedureSchema.as_str(), "proc_schema");

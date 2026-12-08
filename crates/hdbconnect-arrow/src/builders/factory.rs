@@ -23,6 +23,7 @@ use super::temporal::{
     Date32BuilderWrapper, Time64NanosecondBuilderWrapper, TimestampNanosecondBuilderWrapper,
 };
 use crate::traits::streaming::BatchConfig;
+use crate::types::hana::DecimalRounding;
 use crate::{ArrowConversionError, Result};
 
 /// Factory for creating type-safe Arrow builders.
@@ -39,6 +40,8 @@ pub struct BuilderFactory {
     binary_capacity: usize,
     /// Maximum LOB size in bytes before rejecting.
     max_lob_bytes: Option<usize>,
+    /// Treatment of decimals finer than their column scale.
+    decimal_rounding: DecimalRounding,
 }
 
 impl BuilderFactory {
@@ -50,6 +53,7 @@ impl BuilderFactory {
             string_capacity: capacity * 32, // Estimate 32 bytes per string
             binary_capacity: capacity * 64, // Estimate 64 bytes per binary
             max_lob_bytes: None,
+            decimal_rounding: DecimalRounding::Exact,
         }
     }
 
@@ -61,6 +65,7 @@ impl BuilderFactory {
             string_capacity: config.string_capacity,
             binary_capacity: config.binary_capacity,
             max_lob_bytes: config.max_lob_bytes,
+            decimal_rounding: config.decimal_rounding,
         }
     }
 
@@ -82,6 +87,13 @@ impl BuilderFactory {
     #[must_use]
     pub const fn with_max_lob_bytes(mut self, max: Option<usize>) -> Self {
         self.max_lob_bytes = max;
+        self
+    }
+
+    /// Set the rounding of every decimal builder this factory creates.
+    #[must_use]
+    pub const fn with_decimal_rounding(mut self, rounding: DecimalRounding) -> Self {
+        self.decimal_rounding = rounding;
         self
     }
 
@@ -127,10 +139,13 @@ impl BuilderFactory {
                 BuilderEnum::TimestampNanosecond(TimestampNanosecondBuilderWrapper::new(rows))
             }
             DataType::Decimal128(precision, scale) => BuilderEnum::Decimal128(Box::new(
-                Decimal128BuilderWrapper::new(rows, DecimalConfig::new(*precision, *scale)?),
+                Decimal128BuilderWrapper::new(rows, DecimalConfig::new(*precision, *scale)?)
+                    .with_rounding(self.decimal_rounding),
             )),
             DataType::Decimal256(FLOATING_DECIMAL_PRECISION, FLOATING_DECIMAL_SCALE) => {
-                BuilderEnum::Decimal256(Box::new(Decimal256BuilderWrapper::new(rows)))
+                BuilderEnum::Decimal256(Box::new(
+                    Decimal256BuilderWrapper::new(rows).with_rounding(self.decimal_rounding),
+                ))
             }
             DataType::Utf8 => {
                 BuilderEnum::Utf8(Box::new(StringBuilderWrapper::new(rows, string_capacity)))

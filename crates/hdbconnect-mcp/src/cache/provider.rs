@@ -91,7 +91,7 @@ mod tests {
     fn test_cache_entry_meta_debug() {
         let meta = CacheEntryMeta {
             size_bytes: Some(100),
-            ttl_remaining: Some(Duration::from_secs(60)),
+            ttl_remaining: Some(Duration::from_mins(1)),
             compressed: false,
         };
         let debug_str = format!("{meta:?}");

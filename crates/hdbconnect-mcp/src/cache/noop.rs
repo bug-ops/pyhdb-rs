@@ -86,7 +86,7 @@ mod tests {
         let cache = NoopCache::new();
         let key = CacheKey::table_schema(Some("test"), "users");
         let result = cache
-            .set(&key, b"test data", Some(Duration::from_secs(60)))
+            .set(&key, b"test data", Some(Duration::from_mins(1)))
             .await;
         assert!(result.is_ok());
     }

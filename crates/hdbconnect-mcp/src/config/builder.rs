@@ -926,9 +926,9 @@ mod tests {
             .connection_url(url)
             .cache_enabled(true)
             .cache_backend(CacheBackend::Memory)
-            .cache_default_ttl(Duration::from_secs(600))
-            .cache_schema_ttl(Duration::from_secs(7200))
-            .cache_query_ttl(Duration::from_secs(120))
+            .cache_default_ttl(Duration::from_mins(10))
+            .cache_schema_ttl(Duration::from_hours(2))
+            .cache_query_ttl(Duration::from_mins(2))
             .cache_max_entries(Some(5000))
             .cache_max_value_size(2_000_000)
             .build()
@@ -936,9 +936,9 @@ mod tests {
 
         assert!(config.cache.enabled);
         assert_eq!(config.cache.backend, CacheBackend::Memory);
-        assert_eq!(config.cache.ttl.default, Duration::from_secs(600));
-        assert_eq!(config.cache.ttl.schema, Duration::from_secs(7200));
-        assert_eq!(config.cache.ttl.query, Duration::from_secs(120));
+        assert_eq!(config.cache.ttl.default, Duration::from_mins(10));
+        assert_eq!(config.cache.ttl.schema, Duration::from_hours(2));
+        assert_eq!(config.cache.ttl.query, Duration::from_mins(2));
         assert_eq!(config.cache.max_entries, Some(5000));
         assert_eq!(config.cache.max_value_size, 2_000_000);
     }
@@ -950,9 +950,9 @@ mod tests {
 
         assert!(!config.cache.enabled);
         assert_eq!(config.cache.backend, CacheBackend::Memory);
-        assert_eq!(config.cache.ttl.default, Duration::from_secs(300));
-        assert_eq!(config.cache.ttl.schema, Duration::from_secs(3600));
-        assert_eq!(config.cache.ttl.query, Duration::from_secs(60));
+        assert_eq!(config.cache.ttl.default, Duration::from_mins(5));
+        assert_eq!(config.cache.ttl.schema, Duration::from_hours(1));
+        assert_eq!(config.cache.ttl.query, Duration::from_mins(1));
         assert_eq!(config.cache.max_entries, Some(10000));
         assert_eq!(config.cache.max_value_size, DEFAULT_MAX_VALUE_SIZE);
     }
@@ -998,11 +998,11 @@ mod tests {
         let url = Url::parse("hdbsql://user:pass@localhost:30015").unwrap();
         let config = ConfigBuilder::new()
             .connection_url(url)
-            .query_timeout(Duration::from_secs(60))
+            .query_timeout(Duration::from_mins(1))
             .build()
             .unwrap();
 
-        assert_eq!(config.query_timeout(), Duration::from_secs(60));
+        assert_eq!(config.query_timeout(), Duration::from_mins(1));
     }
 
     #[test]
@@ -1188,7 +1188,7 @@ mod tests {
         let ttl = CacheTtlConfig {
             default: Duration::from_secs(100),
             schema: Duration::from_secs(200),
-            query: Duration::from_secs(300),
+            query: Duration::from_mins(5),
         };
         let config = ConfigBuilder::new()
             .connection_url(url)
@@ -1198,7 +1198,7 @@ mod tests {
 
         assert_eq!(config.cache.ttl.default, Duration::from_secs(100));
         assert_eq!(config.cache.ttl.schema, Duration::from_secs(200));
-        assert_eq!(config.cache.ttl.query, Duration::from_secs(300));
+        assert_eq!(config.cache.ttl.query, Duration::from_mins(5));
     }
 
     #[test]

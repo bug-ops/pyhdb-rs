@@ -55,6 +55,7 @@ from pyhdb_rs._core import (
     CursorHoldability,
     DatabaseError,
     DataError,
+    DecimalRounding,
     # Exceptions
     Error,
     IntegrityError,
@@ -109,6 +110,7 @@ __all__ = [
     "ConnectionStatistics",
     "Cursor",
     "CursorHoldability",
+    "DecimalRounding",
     "RecordBatchReader",
     "TlsConfig",
     # Module attributes

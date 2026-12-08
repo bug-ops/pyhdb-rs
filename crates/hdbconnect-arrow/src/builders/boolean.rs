@@ -8,6 +8,7 @@ use arrow_array::builder::BooleanBuilder;
 use crate::Result;
 use crate::traits::builder::HanaCompatibleBuilder;
 use crate::traits::sealed::private::Sealed;
+use crate::types::conversion::value_kind;
 
 /// Builder for Arrow Boolean arrays (HANA BOOLEAN).
 #[derive(Debug)]
@@ -46,7 +47,7 @@ impl HanaCompatibleBuilder for BooleanBuilderWrapper {
             other => {
                 return Err(crate::ArrowConversionError::value_conversion(
                     "boolean",
-                    format!("expected BOOLEAN, got {other:?}"),
+                    format!("expected BOOLEAN, got {}", value_kind(other)),
                 ));
             }
         }

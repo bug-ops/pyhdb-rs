@@ -396,7 +396,7 @@ mod tests {
             || {
                 let builder = load_from_env(ConfigBuilder::new()).unwrap();
                 let config = builder.build().unwrap();
-                assert_eq!(config.query_timeout, Duration::from_secs(120));
+                assert_eq!(config.query_timeout, Duration::from_mins(2));
             },
         );
     }
@@ -689,7 +689,7 @@ mod tests {
             || {
                 let builder = load_from_env(ConfigBuilder::new()).unwrap();
                 let config = builder.build().unwrap();
-                assert_eq!(config.cache.ttl.default, Duration::from_secs(600));
+                assert_eq!(config.cache.ttl.default, Duration::from_mins(10));
             },
         );
     }
@@ -734,7 +734,7 @@ mod tests {
             || {
                 let builder = load_from_env(ConfigBuilder::new()).unwrap();
                 let config = builder.build().unwrap();
-                assert_eq!(config.cache.ttl.schema, Duration::from_secs(7200));
+                assert_eq!(config.cache.ttl.schema, Duration::from_hours(2));
             },
         );
     }
@@ -749,7 +749,7 @@ mod tests {
             || {
                 let builder = load_from_env(ConfigBuilder::new()).unwrap();
                 let config = builder.build().unwrap();
-                assert_eq!(config.cache.ttl.query, Duration::from_secs(120));
+                assert_eq!(config.cache.ttl.query, Duration::from_mins(2));
             },
         );
     }

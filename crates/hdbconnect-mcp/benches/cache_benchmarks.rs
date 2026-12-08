@@ -178,7 +178,7 @@ fn bench_ttl_overhead(c: &mut Criterion) {
     let mut group = c.benchmark_group("ttl_overhead");
 
     let cache_no_ttl = InMemoryCache::new();
-    let cache_with_ttl = InMemoryCache::new().with_default_ttl(Duration::from_secs(300));
+    let cache_with_ttl = InMemoryCache::new().with_default_ttl(Duration::from_mins(5));
 
     let key = create_test_key(0);
     let value = create_test_value(100);
@@ -196,7 +196,7 @@ fn bench_ttl_overhead(c: &mut Criterion) {
     });
 
     group.bench_function("set_explicit_ttl", |b| {
-        let ttl = Some(Duration::from_secs(60));
+        let ttl = Some(Duration::from_mins(1));
         b.to_async(&rt).iter(|| async {
             cache_no_ttl.set(&key, &value, ttl).await.unwrap();
         });

@@ -9,7 +9,17 @@ from collections.abc import Awaitable, Iterator, Sequence
 from enum import IntEnum
 from os import PathLike
 from types import TracebackType
-from typing import Any, Literal, NoReturn, Self, final
+from typing import Any, ClassVar, Literal, NoReturn, Protocol, Self, final, type_check_only
+
+@type_check_only
+class _ArrowStreamExportable(Protocol):
+    def __arrow_c_stream__(self, requested_schema: object | None = None) -> object: ...
+
+@type_check_only
+class _ArrowArrayExportable(Protocol):
+    def __arrow_c_array__(self, requested_schema: object | None = None) -> object: ...
+
+type _ArrowData = _ArrowStreamExportable | _ArrowArrayExportable
 
 # =====================================================================
 # DB-API 2.0 Module Attributes
@@ -630,6 +640,18 @@ class AsyncConnectionBuilder:
 # =====================================================================
 
 @final
+class DecimalRounding:
+    """What to do with a DECIMAL value finer than its column scale."""
+
+    Exact: ClassVar[DecimalRounding]
+    """Fail the conversion, so that no value is changed (default)."""
+
+    HalfEven: ClassVar[DecimalRounding]
+    """Round half to even at the column scale."""
+
+    def __int__(self) -> int: ...
+
+@final
 class ArrowConfig:
     """Configuration for Arrow-based query execution.
 
@@ -647,22 +669,44 @@ class ArrowConfig:
     DEFAULT_BATCH_SIZE: int
     """Default batch size for Arrow conversions (65536 rows)."""
 
-    def __new__(cls, batch_size: int = ..., max_lob_bytes: int | None = None) -> Self:
+    def __new__(
+        cls,
+        batch_size: int = ...,
+        max_lob_bytes: int | None = None,
+        *,
+        floating_decimal_scale: int | None = None,
+        decimal_rounding: DecimalRounding = ...,
+    ) -> Self:
         """Create Arrow configuration.
 
         Args:
             batch_size: Number of rows per Arrow batch (default: 65536).
                 Higher values reduce overhead but increase memory usage per batch.
                 Recommended range: 1,000 - 100,000.
+            max_lob_bytes: Largest LOB value accepted (default: unlimited).
+            floating_decimal_scale: Export floating DECIMAL columns as
+                Decimal128(38, scale) with a scale from 0 to 38
+                (default: Decimal256(76, 38)).
+            decimal_rounding: Treatment of values finer than their column scale
+                (default: DecimalRounding.Exact, which fails the batch).
 
         Raises:
-            ProgrammingError: If batch_size is 0.
+            ProgrammingError: If batch_size or max_lob_bytes is 0, or the scale is
+                out of range.
         """
         ...
 
     @property
     def max_lob_bytes(self) -> int | None:
         """Largest LOB value accepted, None for unlimited."""
+        ...
+    @property
+    def floating_decimal_scale(self) -> int | None:
+        """Scale of floating DECIMAL columns as Decimal128, None for Decimal256."""
+        ...
+    @property
+    def decimal_rounding(self) -> DecimalRounding:
+        """Treatment of DECIMAL values finer than their column scale."""
         ...
     @property
     def batch_size(self) -> int:
@@ -739,7 +783,7 @@ class ConnectionConfig:
             min_compression_size: Threshold for request compression (default: 400 bytes).
                 Requests larger than this may be compressed.
             read_timeout: Network read timeout in seconds (default: None = no timeout).
-                Connection dropped if response takes longer.
+                Connection dropped if response takes longer. 0 also means no timeout.
             max_cached_statements: Maximum prepared statements to cache per connection
                 (default: 16). Set to 0 to disable caching.
 
@@ -970,10 +1014,11 @@ class Connection:
         """Set read timeout at runtime.
 
         Args:
-            value: Timeout in seconds, or None to disable
+            value: Timeout in seconds; None or 0 disables it
 
         Raises:
-            ProgrammingError: If value is negative
+            ProgrammingError: If value is negative, not finite, too large, or shorter
+                than a nanosecond
             OperationalError: If connection is closed
         """
         ...
@@ -1365,6 +1410,35 @@ class Cursor:
                     ("Charlie", 35),
                 ]
             )
+        """
+        ...
+
+    def executemany_arrow(self, sql: str, data: _ArrowData) -> None:
+        """Execute a DML statement once per row of Arrow data.
+
+        Columns bind to the ? placeholders in order. Rows are sent in chunks of at
+        most 10,000 rows or 16 MiB; under autocommit each chunk commits on its own,
+        so turn autocommit off to apply all rows or none. Integer columns are refused
+        for date and time parameters. An integer or float column value that a DOUBLE
+        or REAL parameter cannot hold exactly raises DataError; decimal and text
+        values are rounded to the nearest float. A pandas index other than
+        the default arrives as an extra column; pass
+        pyarrow.Table.from_pandas(df, preserve_index=False) to drop it.
+
+        Args:
+            sql: INSERT, UPSERT, REPLACE, UPDATE, DELETE or MERGE statement
+            data: PyArrow, Polars or pandas (2.2+) data, or any object with
+                __arrow_c_stream__ or __arrow_c_array__
+
+        Raises:
+            NotSupportedError: If a column has an unsupported Arrow type
+            DataError: If a value cannot be represented in HANA
+            ProgrammingError: If data is not Arrow data, the statement is not DML or the
+                column count differs
+
+        Example::
+
+            cursor.executemany_arrow("INSERT INTO users VALUES (?, ?)", frame)
         """
         ...
 
@@ -1913,6 +1987,13 @@ class AsyncCursor:
         """Execute once per row as one batch; without rows, execute once."""
         ...
 
+    async def executemany_arrow(self, sql: str, data: _ArrowData) -> None:
+        """Execute a DML statement once per row of Arrow data.
+
+        Behaves like Cursor.executemany_arrow.
+        """
+        ...
+
     async def callproc(
         self,
         procname: str,
@@ -2024,13 +2105,16 @@ class ConnectionPoolBuilder:
         ...
 
     def connection_timeout(self, seconds: int) -> Self:
-        """Set connection acquisition timeout.
+        """Set the deadline of one acquisition: waiting, connecting and resetting.
 
         Args:
-            seconds: Timeout in seconds.
+            seconds: Timeout in whole seconds, at least 1.
 
         Returns:
             Self for method chaining.
+
+        Raises:
+            ProgrammingError: If seconds is 0.
         """
         ...
 

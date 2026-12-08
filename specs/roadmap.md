@@ -33,6 +33,7 @@ The issue tracker is authoritative for scope, priority and acceptance. Tick an i
 - [x] #319, #325, #340 ([[004-arrow-conversion/spec|004]], [[005-python-dbapi/spec|005]], [[006-python-async-and-pool/spec|006]])
 - [x] #256, #290 ([[008-mcp-server-runtime/spec|008]])
 - [x] #278, then #279; #280, #281 ([[007-mcp-tools-and-guardrails/spec|007]])
+- [ ] #365 ([[005-python-dbapi/spec|005]])
 
 ## Phase 3: P2
 
@@ -45,7 +46,8 @@ The issue tracker is authoritative for scope, priority and acceptance. Tick an i
 - [x] Project: #239
 - [x] Project, verified by CI on pull requests: #334, #339
 - [ ] Project, awaiting a Dependabot run: #324 (startup failure gone; auto-merge path not exercised)
-- [ ] Open: #248, #251, #268 ([[002-hana-vector-types-support/tasks|002]]), #343, #345
+- [x] Pool: #343, #345 ([[006-python-async-and-pool/spec|006]])
+- [ ] Open: #248, #251, #268 ([[002-hana-vector-types-support/tasks|002]]), #373
 
 ## Phase 4: P3 and P4
 
@@ -53,10 +55,14 @@ The issue tracker is authoritative for scope, priority and acceptance. Tick an i
 - [x] Python: #297, #298, #307, #321, #331, #332, #337, #338
 - [x] MCP: #255, #270, #271, #272, #286, #288, #289, #291, #292, #333
 - [x] Project: #231, #240, #276, #308, #309, #310, #311
-- [ ] Arrow: #183, #347, #348, #349, #351, #362, #363
-- [ ] Python: #273, #335, #344, #352, #353
-- [ ] MCP: #346, #350, #356
-- [ ] Project: #184, #238, #275, #354, #355, #361
+- [x] Arrow: #347, #348, #349, #351, #362, #363
+- [x] Python: #273, #344
+- [x] MCP: #346, #350, #356, #357
+- [x] Project: #184, #275, #361
+- [ ] Arrow: #183, #368, #370
+- [ ] Python: #335, #352, #353, #367, #371, #372
+- [ ] MCP: #366
+- [ ] Project: #238, #354, #355, #369
 
 ## See Also
 

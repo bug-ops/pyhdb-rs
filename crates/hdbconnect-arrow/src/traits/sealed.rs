@@ -20,6 +20,8 @@
 
 use arrow_schema::DataType;
 
+use crate::types::conversion::value_kind;
+
 /// Private module that external crates cannot access.
 ///
 /// This module is `pub(crate)` so that implementations can be provided
@@ -79,6 +81,16 @@ pub trait StreamingProcessor: private::Sealed {
     fn finish(self) -> crate::Result<Self::Output>;
 }
 
+fn unexpected_type(
+    target: &str,
+    value: &hdbconnect_async::HdbValue,
+) -> crate::ArrowConversionError {
+    crate::ArrowConversionError::value_conversion(
+        target,
+        format!("unexpected type: {}", value_kind(value)),
+    )
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Sealed Implementations for Primitive Types
 // ═══════════════════════════════════════════════════════════════════════════
@@ -101,10 +113,7 @@ impl FromHanaValue for i8 {
             HdbValue::INT(v) => Self::try_from(*v).map_err(|_| {
                 crate::ArrowConversionError::value_conversion("i8", "value out of range")
             }),
-            other => Err(crate::ArrowConversionError::value_conversion(
-                "i8",
-                format!("unexpected type: {other:?}"),
-            )),
+            other => Err(unexpected_type("i8", other)),
         }
     }
 }
@@ -123,10 +132,7 @@ impl FromHanaValue for i16 {
             HdbValue::INT(v) => Self::try_from(*v).map_err(|_| {
                 crate::ArrowConversionError::value_conversion("i16", "value out of range")
             }),
-            other => Err(crate::ArrowConversionError::value_conversion(
-                "i16",
-                format!("unexpected type: {other:?}"),
-            )),
+            other => Err(unexpected_type("i16", other)),
         }
     }
 }
@@ -146,10 +152,7 @@ impl FromHanaValue for i32 {
             HdbValue::BIGINT(v) => Self::try_from(*v).map_err(|_| {
                 crate::ArrowConversionError::value_conversion("i32", "value out of range")
             }),
-            other => Err(crate::ArrowConversionError::value_conversion(
-                "i32",
-                format!("unexpected type: {other:?}"),
-            )),
+            other => Err(unexpected_type("i32", other)),
         }
     }
 }
@@ -167,10 +170,7 @@ impl FromHanaValue for i64 {
             HdbValue::SMALLINT(v) => Ok(Self::from(*v)),
             HdbValue::INT(v) => Ok(Self::from(*v)),
             HdbValue::BIGINT(v) => Ok(*v),
-            other => Err(crate::ArrowConversionError::value_conversion(
-                "i64",
-                format!("unexpected type: {other:?}"),
-            )),
+            other => Err(unexpected_type("i64", other)),
         }
     }
 }
@@ -190,10 +190,7 @@ impl FromHanaValue for f32 {
                 reason = "asking for f32 accepts rounding of DOUBLE values"
             )]
             HdbValue::DOUBLE(v) => Ok(*v as Self),
-            other => Err(crate::ArrowConversionError::value_conversion(
-                "f32",
-                format!("unexpected type: {other:?}"),
-            )),
+            other => Err(unexpected_type("f32", other)),
         }
     }
 }
@@ -209,10 +206,7 @@ impl FromHanaValue for f64 {
         match value {
             HdbValue::REAL(v) => Ok(Self::from(*v)),
             HdbValue::DOUBLE(v) => Ok(*v),
-            other => Err(crate::ArrowConversionError::value_conversion(
-                "f64",
-                format!("unexpected type: {other:?}"),
-            )),
+            other => Err(unexpected_type("f64", other)),
         }
     }
 }
@@ -227,10 +221,7 @@ impl FromHanaValue for bool {
         use hdbconnect_async::HdbValue;
         match value {
             HdbValue::BOOLEAN(v) => Ok(*v),
-            other => Err(crate::ArrowConversionError::value_conversion(
-                "bool",
-                format!("unexpected type: {other:?}"),
-            )),
+            other => Err(unexpected_type("bool", other)),
         }
     }
 }
@@ -261,10 +252,7 @@ impl FromHanaValue for Vec<u8> {
         use hdbconnect_async::HdbValue;
         match value {
             HdbValue::BINARY(b) => Ok(b.clone()),
-            other => Err(crate::ArrowConversionError::value_conversion(
-                "Vec<u8>",
-                format!("unexpected type: {other:?}"),
-            )),
+            other => Err(unexpected_type("Vec<u8>", other)),
         }
     }
 }

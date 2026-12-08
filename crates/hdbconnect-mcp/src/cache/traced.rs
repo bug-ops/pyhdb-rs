@@ -228,7 +228,7 @@ mod tests {
         let key = CacheKey::table_schema(Some("test"), "users");
 
         let result = traced
-            .set(&key, b"test data", Some(Duration::from_secs(60)))
+            .set(&key, b"test data", Some(Duration::from_mins(1)))
             .await;
         assert!(result.is_ok());
     }

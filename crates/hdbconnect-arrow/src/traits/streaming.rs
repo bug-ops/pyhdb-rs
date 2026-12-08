@@ -28,6 +28,8 @@ use std::num::NonZeroUsize;
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 
+use crate::types::hana::{DecimalRounding, FloatingDecimalType};
+
 /// A lending iterator that yields borrowed record batches.
 ///
 /// This trait uses GATs to allow the yielded items to borrow from `self`,
@@ -120,12 +122,6 @@ pub struct BatchConfig {
     /// Default: 1MB.
     pub binary_capacity: usize,
 
-    /// Whether to coerce types when possible.
-    ///
-    /// When true, numeric types may be widened (e.g., INT to BIGINT)
-    /// to avoid precision loss. Default: false.
-    pub coerce_types: bool,
-
     /// Maximum LOB size in bytes before rejecting.
     ///
     /// When set, LOB values exceeding this size will trigger an error
@@ -134,6 +130,15 @@ pub struct BatchConfig {
     ///
     /// Default: None (no limit).
     pub max_lob_bytes: Option<usize>,
+
+    /// Arrow type of floating `DECIMAL` columns.
+    ///
+    /// The schema must be built with the same value, see
+    /// [`SchemaMapper`](crate::schema::SchemaMapper). Default: `Decimal256(76,38)`.
+    pub floating_decimal: FloatingDecimalType,
+
+    /// Treatment of `DECIMAL` values finer than their column scale. Default: exact.
+    pub decimal_rounding: DecimalRounding,
 }
 
 impl Default for BatchConfig {
@@ -143,8 +148,9 @@ impl Default for BatchConfig {
             batch_size: DEFAULT_BATCH_SIZE,
             string_capacity: 1024 * 1024, // 1MB
             binary_capacity: 1024 * 1024, // 1MB
-            coerce_types: false,
             max_lob_bytes: None,
+            floating_decimal: FloatingDecimalType::Decimal256,
+            decimal_rounding: DecimalRounding::Exact,
         }
     }
 }
@@ -198,10 +204,17 @@ impl BatchConfig {
         self
     }
 
-    /// Enable or disable type coercion.
+    /// Set the Arrow type of floating `DECIMAL` columns.
     #[must_use]
-    pub const fn coerce_types(mut self, coerce: bool) -> Self {
-        self.coerce_types = coerce;
+    pub const fn floating_decimal(mut self, floating: FloatingDecimalType) -> Self {
+        self.floating_decimal = floating;
+        self
+    }
+
+    /// Set the rounding of `DECIMAL` values finer than their column scale.
+    #[must_use]
+    pub const fn decimal_rounding(mut self, rounding: DecimalRounding) -> Self {
+        self.decimal_rounding = rounding;
         self
     }
 
@@ -232,8 +245,9 @@ impl BatchConfig {
             },
             string_capacity: 64 * 1024, // 64KB
             binary_capacity: 64 * 1024, // 64KB
-            coerce_types: false,
             max_lob_bytes: None,
+            floating_decimal: FloatingDecimalType::Decimal256,
+            decimal_rounding: DecimalRounding::Exact,
         }
     }
 
@@ -255,8 +269,9 @@ impl BatchConfig {
             },
             string_capacity: 8 * 1024 * 1024, // 8MB
             binary_capacity: 8 * 1024 * 1024, // 8MB
-            coerce_types: false,
             max_lob_bytes: None,
+            floating_decimal: FloatingDecimalType::Decimal256,
+            decimal_rounding: DecimalRounding::Exact,
         }
     }
 }
@@ -274,7 +289,6 @@ mod tests {
         let config = BatchConfig::default();
         assert_eq!(config.batch_size.get(), 65536);
         assert_eq!(config.string_capacity, 1024 * 1024);
-        assert!(!config.coerce_types);
         assert!(config.max_lob_bytes.is_none());
     }
 
@@ -290,13 +304,10 @@ mod tests {
 
     #[test]
     fn test_batch_config_builder() {
-        let config = BatchConfig::with_batch_size(1000)
-            .string_capacity(500)
-            .coerce_types(true);
+        let config = BatchConfig::with_batch_size(1000).string_capacity(500);
 
         assert_eq!(config.batch_size.get(), 1000);
         assert_eq!(config.string_capacity, 500);
-        assert!(config.coerce_types);
     }
 
     #[test]
@@ -305,7 +316,6 @@ mod tests {
         assert_eq!(config.batch_size.get(), 100);
         assert_eq!(config.string_capacity, 1024 * 1024);
         assert_eq!(config.binary_capacity, 1024 * 1024);
-        assert!(!config.coerce_types);
     }
 
     #[test]
@@ -321,28 +331,14 @@ mod tests {
     }
 
     #[test]
-    fn test_batch_config_coerce_types_true() {
-        let config = BatchConfig::default().coerce_types(true);
-        assert!(config.coerce_types);
-    }
-
-    #[test]
-    fn test_batch_config_coerce_types_false() {
-        let config = BatchConfig::default().coerce_types(false);
-        assert!(!config.coerce_types);
-    }
-
-    #[test]
     fn test_batch_config_builder_chaining() {
         let config = BatchConfig::with_batch_size(5000)
             .string_capacity(10000)
-            .binary_capacity(20000)
-            .coerce_types(true);
+            .binary_capacity(20000);
 
         assert_eq!(config.batch_size.get(), 5000);
         assert_eq!(config.string_capacity, 10000);
         assert_eq!(config.binary_capacity, 20000);
-        assert!(config.coerce_types);
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
@@ -401,7 +397,6 @@ mod tests {
         assert_eq!(config.batch_size.get(), 1024);
         assert_eq!(config.string_capacity, 64 * 1024);
         assert_eq!(config.binary_capacity, 64 * 1024);
-        assert!(!config.coerce_types);
     }
 
     #[test]
@@ -410,7 +405,6 @@ mod tests {
         assert_eq!(config.batch_size.get(), 131_072);
         assert_eq!(config.string_capacity, 8 * 1024 * 1024);
         assert_eq!(config.binary_capacity, 8 * 1024 * 1024);
-        assert!(!config.coerce_types);
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
@@ -478,7 +472,6 @@ mod tests {
         assert_eq!(config1.batch_size, config2.batch_size);
         assert_eq!(config1.string_capacity, config2.string_capacity);
         assert_eq!(config1.binary_capacity, config2.binary_capacity);
-        assert_eq!(config1.coerce_types, config2.coerce_types);
         assert_eq!(config1.max_lob_bytes, config2.max_lob_bytes);
     }
 
@@ -497,13 +490,10 @@ mod tests {
 
     #[test]
     fn test_batch_config_override_after_preset() {
-        let config = BatchConfig::small()
-            .string_capacity(1_000_000)
-            .coerce_types(true);
+        let config = BatchConfig::small().string_capacity(1_000_000);
 
         assert_eq!(config.batch_size.get(), 1024);
         assert_eq!(config.string_capacity, 1_000_000);
-        assert!(config.coerce_types);
     }
 
     #[test]

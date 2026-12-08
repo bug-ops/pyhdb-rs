@@ -53,8 +53,8 @@ Unit tests with `MockRow`; property tests over schema and value pairs; doc-tests
 | Item | Preconditions | Postconditions | Undefined behaviour |
 |------|---------------|----------------|---------------------|
 | `hana_type_to_arrow` / `SchemaMapper` | Driver metadata | One field per column per section 5 of the spec | Types the driver does not recognize |
-| `HanaBatchProcessor::new`, `with_defaults` | Any schema | `Ok` only if every field is supported (Decimal128 with 1 <= p <= 38 and 0 <= s <= p, Decimal256(76, 38)); never panics | none |
-| Decimal append | A decimal value | Stored exactly, or a scale loss or overflow error | Reusing a processor after an error |
+| `HanaBatchProcessor::new`, `with_defaults` | Any schema | `Ok` only if every field is supported (Decimal128 with 1 <= p <= 38 and 0 <= s <= p, Decimal256(76, 38)); the schema decides the type of floating decimals; never panics | none |
+| Decimal append | A decimal value | `Exact`: stored exactly, or a scale loss or overflow error. `HalfEven`: rounded half to even at the column scale, or an overflow error | Reusing a processor after an error |
 | `process_row_async` | Row matches schema width; awaited in the runtime that drives the connection | As `process_row`, with LOB content loaded; error if a LOB exceeds `max_lob_bytes` or cannot be read | Reusing a processor after an error |
 | `process_row` | Row matches schema width and holds no LOB locator | `Some(batch)` exactly when the batch is full; on error the caller discards the processor | Reusing a processor after an error |
 | `flush` | none | Remaining rows, or `None` | none |

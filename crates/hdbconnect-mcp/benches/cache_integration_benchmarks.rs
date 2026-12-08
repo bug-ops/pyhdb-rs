@@ -137,7 +137,7 @@ fn bench_cached_or_fetch_hit_vs_miss(c: &mut Criterion) {
                     let key = key.clone();
                     async move {
                         let result: Vec<TableInfo> =
-                            cached_or_fetch(cache_ref, &key, Duration::from_secs(3600), || {
+                            cached_or_fetch(cache_ref, &key, Duration::from_hours(1), || {
                                 simulate_db_fetch(tables, latency)
                             })
                             .await
@@ -165,14 +165,12 @@ fn bench_cached_or_fetch_hit_vs_miss(c: &mut Criterion) {
                     let i = counter_clone.fetch_add(1, Ordering::Relaxed);
                     let key = CacheKey::table_list(Some(&format!("BENCH_{i}")));
                     async move {
-                        let result: Vec<TableInfo> = cached_or_fetch(
-                            cache.as_ref(),
-                            &key,
-                            Duration::from_secs(3600),
-                            || simulate_db_fetch(tables, latency),
-                        )
-                        .await
-                        .unwrap();
+                        let result: Vec<TableInfo> =
+                            cached_or_fetch(cache.as_ref(), &key, Duration::from_hours(1), || {
+                                simulate_db_fetch(tables, latency)
+                            })
+                            .await
+                            .unwrap();
                         black_box(result)
                     }
                 });
@@ -199,7 +197,7 @@ fn bench_cached_or_fetch_hit_vs_miss(c: &mut Criterion) {
             let key = key.clone();
             async move {
                 let result: TableSchema =
-                    cached_or_fetch(cache_ref, &key, Duration::from_secs(3600), || {
+                    cached_or_fetch(cache_ref, &key, Duration::from_hours(1), || {
                         simulate_db_fetch(schema, 0)
                     })
                     .await
@@ -469,7 +467,7 @@ fn bench_cache_disabled_overhead(c: &mut Criterion) {
             let key = CacheKey::table_list(Some("BENCH"));
             async move {
                 let result: Vec<TableInfo> =
-                    cached_or_fetch(noop.as_ref(), &key, Duration::from_secs(3600), || async {
+                    cached_or_fetch(noop.as_ref(), &key, Duration::from_hours(1), || async {
                         Ok(tables)
                     })
                     .await
@@ -488,7 +486,7 @@ fn bench_cache_disabled_overhead(c: &mut Criterion) {
             let key = CacheKey::table_schema(Some("BENCH"), "USERS");
             async move {
                 let result: TableSchema =
-                    cached_or_fetch(noop.as_ref(), &key, Duration::from_secs(3600), || async {
+                    cached_or_fetch(noop.as_ref(), &key, Duration::from_hours(1), || async {
                         Ok(schema)
                     })
                     .await
@@ -512,7 +510,7 @@ fn bench_cache_disabled_overhead(c: &mut Criterion) {
             let key = CacheKey::table_list(Some(&format!("BENCH_{i}")));
             async move {
                 let result: Vec<TableInfo> =
-                    cached_or_fetch(memory.as_ref(), &key, Duration::from_secs(3600), || async {
+                    cached_or_fetch(memory.as_ref(), &key, Duration::from_hours(1), || async {
                         Ok(tables)
                     })
                     .await

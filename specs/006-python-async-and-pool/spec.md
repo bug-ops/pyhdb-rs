@@ -18,7 +18,7 @@ related:
 > [!info] Metadata
 > **Baseline**: version 0.5.0, commit bc9eea8
 > **Evidence**: code reading unless an issue states otherwise.
-> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA. The backlog sweep delta (`changes/archive/2026-12-07-p0-p3-backlog-sweep.md`) is applied with the same level of evidence.
+> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA. The backlog sweep delta (`changes/archive/2026-12-07-p0-p3-backlog-sweep.md`) is applied with the same level of evidence, as is the second sweep (`changes/archive/2026-12-08-p1-p4-backlog-sweep.md`).
 
 ## 1. Overview
 
@@ -66,13 +66,13 @@ WHEN `execute_arrow` is awaited on a direct or pooled connection THE SYSTEM SHAL
 
 ### FR-004
 
-WHEN a pool is built (`ConnectionPoolBuilder`: url, max_size default 10, connection_timeout default 30 s, TLS, config, network group) THE SYSTEM SHALL honor every setting or reject it.
+WHEN a pool is built (`ConnectionPoolBuilder`: url, max_size default 10, connection_timeout default 30 s, TLS, config, network group) THE SYSTEM SHALL honor every setting or reject it. `connection_timeout` bounds the whole acquisition (waiting, connecting and resetting) and raises `OperationalError`; 0 is rejected with `ProgrammingError`.
 
 **Priority**: must
 
 ### FR-005
 
-WHEN a pooled connection is reused THE SYSTEM SHALL verify it is alive and free of the previous borrower's open transaction and session settings. Recycling rolls back, restores the builder's autocommit and the schema captured at creation, and validates the connection.
+WHEN a pooled connection is reused THE SYSTEM SHALL verify it is alive and free of the previous borrower's open transaction and driver settings. Recycling restores the configured fetch size, LOB lengths and read timeout, rolls back, restores autocommit and the schema captured at creation, and validates the connection. A connection whose client info was changed is discarded instead (a reconnect on the next borrow), because the driver cannot unset it. SQL session state is not reset.
 
 **Priority**: must
 
@@ -100,6 +100,12 @@ THE SYSTEM SHALL report `size`, `available` and `max_size`, and expose public na
 
 **Priority**: should
 
+### FR-010
+
+WHEN `AsyncCursor.executemany_arrow` is awaited THE SYSTEM SHALL behave as [[005-python-dbapi/spec|005]] FR-016, on direct and pooled connections.
+
+**Priority**: should
+
 ## 4. Non-Functional Requirements
 
 [[nfr]]: NFR-REL-001, NFR-REL-002, NFR-PERF-001, NFR-SEC-001.
@@ -110,7 +116,7 @@ THE SYSTEM SHALL report `size`, `available` and `max_size`, and expose public na
 |--------|----------------|
 | `AsyncConnection` | open or disconnected |
 | `PooledConnection` | held or returned |
-| `ConnectionPool` | status, wait timeout |
+| `ConnectionPool` | status, acquisition timeout |
 
 ## 6. Edge Cases and Error Handling
 
@@ -124,10 +130,7 @@ THE SYSTEM SHALL report `size`, `available` and `max_size`, and expose public na
 
 ## 7. Current Gaps
 
-| Gap | Requirement | Evidence | Reference |
-|-----|-------------|----------|-----------|
-| Connection creation and recycling are not bounded by a timeout | FR-004, [[nfr]] NFR-REL-003 | code reading | #343 |
-| Settings changed on a pooled connection leak to the next borrower | FR-005 | code reading | #345 |
+None recorded.
 
 ## 8. Success Criteria
 

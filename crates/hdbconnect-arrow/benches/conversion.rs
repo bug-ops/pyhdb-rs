@@ -31,7 +31,9 @@ use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use hdbconnect_arrow::traits::row::MockRowBuilder;
 use hdbconnect_arrow::traits::streaming::BatchConfig;
-use hdbconnect_arrow::{BuilderFactory, HanaBatchProcessor, MockRow};
+use hdbconnect_arrow::{
+    BuilderFactory, DecimalRounding, FloatingDecimalType, HanaBatchProcessor, MockRow,
+};
 
 /// Create test rows with Int32 values.
 fn create_int32_rows(count: usize) -> Vec<MockRow> {
@@ -820,6 +822,48 @@ fn bench_batch_sizes(c: &mut Criterion) {
     group.finish();
 }
 
+/// Floating `DECIMAL` has no declared scale, so the cost depends on each value's exponent.
+fn bench_floating_decimal(c: &mut Criterion) {
+    let mut group = c.benchmark_group("floating_decimal");
+
+    let size = 10_000_u32;
+    group.throughput(Throughput::Elements(u64::from(size)));
+
+    let mut bench = |name: &str, exponent: i32, rounding: DecimalRounding| {
+        let rows: Vec<MockRow> = (0..size)
+            .map(|i| {
+                MockRowBuilder::new()
+                    .decimal_str(&format!("123456789012345678901234567{i:07}E{exponent}"))
+                    .build()
+            })
+            .collect();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            FloatingDecimalType::default().data_type(),
+            true,
+        )]));
+        group.bench_with_input(BenchmarkId::new(name, exponent), &rows, |b, rows| {
+            b.iter(|| {
+                let config = BatchConfig::default().decimal_rounding(rounding);
+                let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config).unwrap();
+                // Not `process_rows`: a swallowed error would time the failure path.
+                for row in rows {
+                    black_box(processor.process_row_generic(row).unwrap());
+                }
+                black_box(processor.flush().unwrap())
+            });
+        });
+    };
+
+    // E4 is the largest exponent at which a 34-digit mantissa fits 38 integer digits.
+    for exponent in [4, 0, -10, -20, -30, -38] {
+        bench("exact", exponent, DecimalRounding::Exact);
+    }
+    bench("half_even", -39, DecimalRounding::HalfEven);
+
+    group.finish();
+}
+
 // ═══════════════════════════════════════════════════════════════════════════════
 // Builder Creation Benchmarks
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -920,6 +964,7 @@ criterion_group!(
     bench_decimal_conversion,
     bench_decimal_precision_scale,
     bench_decimal_large_values,
+    bench_floating_decimal,
     bench_temporal_null_handling,
     bench_binary_conversion,
     bench_large_binary_lob,

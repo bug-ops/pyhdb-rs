@@ -17,6 +17,8 @@ pub enum SqlValue {
     Bool(bool),
     Int(i64),
     Float(f64),
+    /// For a `REAL` parameter, which the driver binds only from an `f32`.
+    Real(f32),
     String(String),
     Bytes(Vec<u8>),
 }
@@ -28,6 +30,7 @@ impl Serialize for SqlValue {
             Self::Bool(v) => serializer.serialize_bool(*v),
             Self::Int(v) => serializer.serialize_i64(*v),
             Self::Float(v) => serializer.serialize_f64(*v),
+            Self::Real(v) => serializer.serialize_f32(*v),
             Self::String(v) => serializer.serialize_str(v),
             Self::Bytes(v) => serializer.serialize_bytes(v),
         }
@@ -44,6 +47,12 @@ impl Serialize for ParameterRow {
     }
 }
 
+impl From<Vec<SqlValue>> for ParameterRow {
+    fn from(values: Vec<SqlValue>) -> Self {
+        Self(values)
+    }
+}
+
 impl ParameterRow {
     /// Convert a Python sequence; nothing has been sent to the server if this fails.
     pub(crate) fn from_python(params: &Bound<'_, PyAny>) -> PyResult<Self> {
@@ -52,6 +61,10 @@ impl ParameterRow {
             .map(|i| python_to_sql(&sequence.get_item(i)?))
             .collect::<PyResult<_>>()
             .map(Self)
+    }
+
+    pub(crate) fn values_mut(&mut self) -> &mut [SqlValue] {
+        &mut self.0
     }
 
     pub(crate) const fn len(&self) -> usize {
@@ -63,6 +76,12 @@ impl ParameterRow {
 #[derive(Debug, Clone)]
 pub struct ParameterBatch(Vec<ParameterRow>);
 
+impl From<Vec<ParameterRow>> for ParameterBatch {
+    fn from(rows: Vec<ParameterRow>) -> Self {
+        Self(rows)
+    }
+}
+
 impl ParameterBatch {
     pub(crate) fn from_python(rows: &Bound<'_, PyAny>) -> PyResult<Self> {
         let sequence = rows.cast::<PySequence>()?;
@@ -70,6 +89,10 @@ impl ParameterBatch {
             .map(|i| ParameterRow::from_python(&sequence.get_item(i)?))
             .collect::<PyResult<_>>()
             .map(Self)
+    }
+
+    pub(crate) fn rows_mut(&mut self) -> &mut [ParameterRow] {
+        &mut self.0
     }
 
     pub(crate) fn rows(&self) -> &[ParameterRow] {

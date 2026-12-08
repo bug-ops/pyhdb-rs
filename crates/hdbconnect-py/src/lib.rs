@@ -62,7 +62,7 @@ pub use async_support::{
     AsyncPyConnection, AsyncPyCursor, PooledConnection, PyConnectionPool, PyConnectionPoolBuilder,
     pool::AcquireGuard,
 };
-pub use config::{PyArrowConfig, PyConnectionConfig};
+pub use config::{PyArrowConfig, PyConnectionConfig, PyDecimalRounding};
 #[cfg(feature = "async")]
 pub use connection::PyAsyncConnectionBuilder;
 pub use connection::{PyCacheStats, PyConnection, PyConnectionBuilder};
@@ -148,6 +148,7 @@ fn pyhdb_rs_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyRecordBatchReader>()?;
     m.add_class::<PyConnectionConfig>()?;
     m.add_class::<PyArrowConfig>()?;
+    m.add_class::<PyDecimalRounding>()?;
     m.add_class::<PyCacheStats>()?;
     m.add_class::<PyConnectionStatistics>()?;
 

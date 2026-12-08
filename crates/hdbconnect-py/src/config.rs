@@ -19,15 +19,76 @@
 
 use std::time::Duration;
 
-use hdbconnect_arrow::BatchConfig;
+use hdbconnect_arrow::{BatchConfig, DecimalRounding, FloatingDecimalType};
 use hdbconnect_async::ConnectionConfiguration;
 use pyo3::prelude::*;
 
 use crate::error::PyHdbError;
 use crate::types::prepared_cache::DEFAULT_CACHE_CAPACITY;
+use crate::utils::parse_timeout_secs;
 
 /// Default batch size for Arrow conversions (65536 rows).
 pub const DEFAULT_ARROW_BATCH_SIZE: usize = 65536;
+
+/// What to do with a `DECIMAL` value that has more fraction digits than its column scale.
+///
+/// Example:
+/// ```python
+/// config = ArrowConfig(floating_decimal_scale=2, decimal_rounding=DecimalRounding.HalfEven)
+/// ```
+#[pyclass(
+    name = "DecimalRounding",
+    module = "pyhdb_rs._core",
+    eq,
+    eq_int,
+    from_py_object
+)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PyDecimalRounding {
+    /// Fail the conversion, so that no value is changed (default).
+    #[default]
+    Exact,
+    /// Round half to even at the column scale.
+    HalfEven,
+}
+
+impl From<PyDecimalRounding> for DecimalRounding {
+    fn from(value: PyDecimalRounding) -> Self {
+        match value {
+            PyDecimalRounding::Exact => Self::Exact,
+            PyDecimalRounding::HalfEven => Self::HalfEven,
+        }
+    }
+}
+
+/// The `floating_decimal_scale` argument, validated while it is extracted.
+#[derive(Debug, Clone, Copy)]
+struct FloatingScale {
+    scale: i8,
+    floating: FloatingDecimalType,
+}
+
+impl FloatingScale {
+    fn new(scale: i8) -> Option<Self> {
+        let floating = FloatingDecimalType::decimal128(scale).ok()?;
+        Some(Self { scale, floating })
+    }
+}
+
+impl<'py> FromPyObject<'_, 'py> for FloatingScale {
+    type Error = PyErr;
+
+    fn extract(value: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
+        value
+            .extract::<i8>()
+            .ok()
+            .and_then(Self::new)
+            .ok_or_else(|| {
+                PyHdbError::programming("floating_decimal_scale must be an integer from 0 to 38")
+                    .into()
+            })
+    }
+}
 
 /// Python-facing Arrow configuration for `execute_arrow()`.
 ///
@@ -51,6 +112,8 @@ pub const DEFAULT_ARROW_BATCH_SIZE: usize = 65536;
 pub struct PyArrowConfig {
     batch_size: usize,
     max_lob_bytes: Option<usize>,
+    floating_scale: Option<FloatingScale>,
+    decimal_rounding: PyDecimalRounding,
 }
 
 impl PyArrowConfig {
@@ -63,7 +126,13 @@ impl PyArrowConfig {
     /// Conversion settings for `config`, or the defaults without one.
     pub(crate) fn batch_config(config: Option<&Self>) -> BatchConfig {
         let config = config.cloned().unwrap_or_default();
-        BatchConfig::with_batch_size(config.batch_size).max_lob_bytes(config.max_lob_bytes)
+        let floating = config
+            .floating_scale
+            .map_or_else(FloatingDecimalType::default, |scale| scale.floating);
+        BatchConfig::with_batch_size(config.batch_size)
+            .max_lob_bytes(config.max_lob_bytes)
+            .floating_decimal(floating)
+            .decimal_rounding(config.decimal_rounding.into())
     }
 }
 
@@ -72,6 +141,8 @@ impl Default for PyArrowConfig {
         Self {
             batch_size: DEFAULT_ARROW_BATCH_SIZE,
             max_lob_bytes: None,
+            floating_scale: None,
+            decimal_rounding: PyDecimalRounding::Exact,
         }
     }
 }
@@ -88,13 +159,29 @@ impl PyArrowConfig {
     ///
     /// * `batch_size` - Number of rows per Arrow batch (default: 65536). Higher values reduce
     ///   overhead but increase memory usage per batch. Recommended range: 1,000 - 100,000.
+    /// * `max_lob_bytes` - Largest LOB value accepted (default: unlimited).
+    /// * `floating_decimal_scale` - Export floating `DECIMAL` columns as `Decimal128(38, scale)`
+    ///   with a scale from 0 to 38 (default: `Decimal256(76, 38)`).
+    /// * `decimal_rounding` - Treatment of values finer than their column scale (default:
+    ///   `DecimalRounding.Exact`, which fails the batch).
     ///
     /// # Raises
     ///
-    /// `ProgrammingError`: If `batch_size` is 0.
+    /// `ProgrammingError`: If `batch_size` or `max_lob_bytes` is 0, or the scale is out of range.
     #[new]
-    #[pyo3(signature = (batch_size=DEFAULT_ARROW_BATCH_SIZE, max_lob_bytes=None))]
-    fn new(batch_size: usize, max_lob_bytes: Option<usize>) -> PyResult<Self> {
+    #[pyo3(signature = (
+        batch_size=DEFAULT_ARROW_BATCH_SIZE,
+        max_lob_bytes=None,
+        *,
+        floating_decimal_scale=None,
+        decimal_rounding=PyDecimalRounding::Exact,
+    ))]
+    fn new(
+        batch_size: usize,
+        max_lob_bytes: Option<usize>,
+        floating_decimal_scale: Option<FloatingScale>,
+        decimal_rounding: PyDecimalRounding,
+    ) -> PyResult<Self> {
         if batch_size == 0 {
             return Err(PyHdbError::programming("batch_size must be > 0").into());
         }
@@ -104,6 +191,8 @@ impl PyArrowConfig {
         Ok(Self {
             batch_size,
             max_lob_bytes,
+            floating_scale: floating_decimal_scale,
+            decimal_rounding,
         })
     }
 
@@ -119,11 +208,26 @@ impl PyArrowConfig {
         self.max_lob_bytes
     }
 
+    /// Scale of floating `DECIMAL` columns exported as `Decimal128` (None = `Decimal256`).
+    #[getter]
+    fn floating_decimal_scale(&self) -> Option<i8> {
+        self.floating_scale.map(|scale| scale.scale)
+    }
+
+    /// Treatment of `DECIMAL` values finer than their column scale.
+    #[getter]
+    const fn decimal_rounding(&self) -> PyDecimalRounding {
+        self.decimal_rounding
+    }
+
     fn __repr__(&self) -> String {
         format!(
-            "ArrowConfig(batch_size={}, max_lob_bytes={})",
+            "ArrowConfig(batch_size={}, max_lob_bytes={}, floating_decimal_scale={}, \
+             decimal_rounding=DecimalRounding.{:?})",
             self.batch_size,
-            format_option(self.max_lob_bytes)
+            format_option(self.max_lob_bytes),
+            format_option(self.floating_decimal_scale()),
+            self.decimal_rounding
         )
     }
 }
@@ -145,7 +249,7 @@ pub struct PyConnectionConfig {
     lob_write_length: Option<u32>,
     max_buffer_size: Option<usize>,
     min_compression_size: Option<usize>,
-    read_timeout_secs: Option<f64>,
+    read_timeout: Option<Duration>,
     max_cached_statements: Option<usize>,
 }
 
@@ -170,14 +274,7 @@ impl PyConnectionConfig {
         if let Some(mcs) = self.min_compression_size {
             config.set_min_compression_size(mcs);
         }
-        if let Some(rt) = self.read_timeout_secs {
-            let duration = if rt > 0.0 {
-                Some(Duration::from_secs_f64(rt))
-            } else {
-                None
-            };
-            config.set_read_timeout(duration);
-        }
+        config.set_read_timeout(self.read_timeout);
 
         config
     }
@@ -236,7 +333,7 @@ impl PyConnectionConfig {
     /// * `min_compression_size` - Threshold for request compression (default: 400 bytes). Requests
     ///   larger than this may be compressed.
     /// * `read_timeout` - Network read timeout in seconds (default: None = no timeout). Connection
-    ///   dropped if response takes longer.
+    ///   dropped if response takes longer. 0 also means no timeout.
     /// * `max_cached_statements` - Maximum number of prepared statements to cache per connection
     ///   (default: 16). Set to 0 to disable caching.
     ///
@@ -287,11 +384,7 @@ impl PyConnectionConfig {
             ))
             .into());
         }
-        if let Some(rt) = read_timeout
-            && rt < 0.0
-        {
-            return Err(PyHdbError::programming("read_timeout cannot be negative").into());
-        }
+        let read_timeout = parse_timeout_secs(read_timeout, "read_timeout")?;
 
         Ok(Self {
             fetch_size,
@@ -299,7 +392,7 @@ impl PyConnectionConfig {
             lob_write_length,
             max_buffer_size,
             min_compression_size,
-            read_timeout_secs: read_timeout,
+            read_timeout,
             max_cached_statements,
         })
     }
@@ -336,8 +429,8 @@ impl PyConnectionConfig {
 
     /// Network read timeout in seconds (None = no timeout).
     #[getter]
-    const fn read_timeout(&self) -> Option<f64> {
-        self.read_timeout_secs
+    fn read_timeout(&self) -> Option<f64> {
+        self.read_timeout.map(|timeout| timeout.as_secs_f64())
     }
 
     /// Maximum prepared statements to cache per connection (None = use default).
@@ -355,7 +448,7 @@ impl PyConnectionConfig {
             format_option(self.lob_write_length),
             format_option(self.max_buffer_size),
             format_option(self.min_compression_size),
-            format_option(self.read_timeout_secs),
+            format_option(self.read_timeout()),
             format_option(self.max_cached_statements),
         )
     }
@@ -373,6 +466,30 @@ mod tests {
     // PyArrowConfig Tests
     // ═══════════════════════════════════════════════════════════════════════════════
 
+    fn arrow_config(batch_size: usize, max_lob_bytes: Option<usize>) -> PyResult<PyArrowConfig> {
+        PyArrowConfig::new(batch_size, max_lob_bytes, None, PyDecimalRounding::Exact)
+    }
+
+    #[test]
+    fn arrow_config_passes_the_decimal_options_on() {
+        let default = PyArrowConfig::batch_config(None);
+        assert_eq!(default.floating_decimal, FloatingDecimalType::Decimal256);
+        assert_eq!(default.decimal_rounding, DecimalRounding::Exact);
+
+        let config =
+            PyArrowConfig::new(10, None, FloatingScale::new(7), PyDecimalRounding::HalfEven)
+                .unwrap();
+        let batch = PyArrowConfig::batch_config(Some(&config));
+        assert_eq!(
+            batch.floating_decimal,
+            FloatingDecimalType::decimal128(7).unwrap()
+        );
+        assert_eq!(batch.decimal_rounding, DecimalRounding::HalfEven);
+        assert_eq!(config.floating_decimal_scale(), Some(7));
+        assert!(FloatingScale::new(39).is_none());
+        assert!(FloatingScale::new(-1).is_none());
+    }
+
     #[test]
     fn test_arrow_config_default() {
         let config = PyArrowConfig::default();
@@ -381,30 +498,30 @@ mod tests {
 
     #[test]
     fn test_arrow_config_new() {
-        let config = PyArrowConfig::new(10000, None).unwrap();
+        let config = arrow_config(10000, None).unwrap();
         assert_eq!(config.batch_size(), 10000);
     }
 
     #[test]
     fn test_arrow_config_zero_batch_size() {
-        let result = PyArrowConfig::new(0, None);
+        let result = arrow_config(0, None);
         assert!(result.is_err());
     }
 
     #[test]
     fn arrow_config_passes_the_lob_limit_on() {
-        let config = PyArrowConfig::new(10, Some(5)).unwrap();
+        let config = arrow_config(10, Some(5)).unwrap();
         assert_eq!(
             PyArrowConfig::batch_config(Some(&config)).max_lob_bytes,
             Some(5)
         );
         assert_eq!(PyArrowConfig::batch_config(None).max_lob_bytes, None);
-        assert!(PyArrowConfig::new(10, Some(0)).is_err());
+        assert!(arrow_config(10, Some(0)).is_err());
     }
 
     #[test]
     fn test_arrow_config_repr() {
-        let config = PyArrowConfig::new(10000, None).unwrap();
+        let config = arrow_config(10000, None).unwrap();
         let repr = config.__repr__();
         assert!(repr.contains("ArrowConfig"));
         assert!(repr.contains("batch_size=10000"));
@@ -412,14 +529,14 @@ mod tests {
 
     #[test]
     fn test_arrow_config_clone() {
-        let config = PyArrowConfig::new(10000, None).unwrap();
+        let config = arrow_config(10000, None).unwrap();
         let cloned = config.clone();
         assert_eq!(cloned.batch_size(), config.batch_size());
     }
 
     #[test]
     fn test_arrow_config_debug() {
-        let config = PyArrowConfig::new(10000, None).unwrap();
+        let config = arrow_config(10000, None).unwrap();
         let debug_str = format!("{config:?}");
         assert!(debug_str.contains("PyArrowConfig"));
         assert!(debug_str.contains("10000"));

@@ -58,10 +58,10 @@ impl Default for JwtConfig {
             issuer: Url::parse("https://example.com").expect("valid default URL"),
             audience: vec![],
             jwks_uri: None,
-            clock_skew: Duration::from_secs(60),
+            clock_skew: Duration::from_mins(1),
             hs_secret: None,
-            jwks_cache_ttl: Duration::from_secs(3600),
-            jwks_refresh_interval: Duration::from_secs(300),
+            jwks_cache_ttl: Duration::from_hours(1),
+            jwks_refresh_interval: Duration::from_mins(5),
         }
     }
 }
@@ -240,7 +240,7 @@ mod tests {
         let config = JwtConfig::new(issuer);
 
         assert_eq!(config.audience, [] as [String; 0]);
-        assert_eq!(config.clock_skew, Duration::from_secs(60));
+        assert_eq!(config.clock_skew, Duration::from_mins(1));
     }
 
     #[test]
@@ -335,9 +335,9 @@ mod tests {
         assert_eq!(config.audience, [] as [String; 0]);
         assert!(config.jwks_uri.is_none());
         assert!(config.hs_secret.is_none());
-        assert_eq!(config.clock_skew, Duration::from_secs(60));
-        assert_eq!(config.jwks_cache_ttl, Duration::from_secs(3600));
-        assert_eq!(config.jwks_refresh_interval, Duration::from_secs(300));
+        assert_eq!(config.clock_skew, Duration::from_mins(1));
+        assert_eq!(config.jwks_cache_ttl, Duration::from_hours(1));
+        assert_eq!(config.jwks_refresh_interval, Duration::from_mins(5));
     }
 
     #[test]

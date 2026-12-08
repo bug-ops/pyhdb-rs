@@ -1360,9 +1360,17 @@ mod tests {
 
         use crate::traits::row::MockRowBuilder;
         use crate::types::arrow::hana_field_to_arrow;
+        use crate::types::hana::FloatingDecimalType;
 
         for type_id in [TypeId::FIXED8, TypeId::FIXED12, TypeId::FIXED16] {
-            let field = hana_field_to_arrow("amount", type_id, true, Some(15), Some(2));
+            let field = hana_field_to_arrow(
+                "amount",
+                type_id,
+                true,
+                Some(15),
+                Some(2),
+                FloatingDecimalType::default(),
+            );
             let schema = Arc::new(Schema::new(vec![field]));
             let mut processor = HanaBatchProcessor::with_defaults(schema).unwrap();
             for value in ["1.00", "2.50", "-9.99"] {

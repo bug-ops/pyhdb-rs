@@ -14,6 +14,7 @@ use crate::cursor::description::ColumnDescription;
 use crate::error::PyHdbError;
 use crate::session::{Executed, Session};
 use crate::statement::{StatementOutcome, build_description, description_list};
+use crate::types::arrow_params::ArrowParameterStream;
 use crate::types::params::{ParameterBatch, ParameterRow};
 use crate::utils::procedure_call;
 
@@ -148,6 +149,35 @@ impl AsyncPyCursor {
         self.source.run(py, |lease| async move {
             let executed = lease.session.execute_batch(&sql, &batch).await?;
             *last.lock() = settle(&lease.session, executed);
+            Ok(())
+        })
+    }
+
+    /// Execute a DML statement once per row of Arrow data.
+    ///
+    /// Behaves like `Cursor.executemany_arrow`: rows are sent in chunks, and under
+    /// autocommit each chunk commits on its own.
+    ///
+    /// Raises:
+    ///     `NotSupportedError`: If a column has an unsupported Arrow type
+    ///     `DataError`: If a value cannot be represented in HANA
+    ///     `ProgrammingError`: If `data` is not Arrow data, the statement is not DML or the
+    ///         column count differs
+    fn executemany_arrow<'py>(
+        &self,
+        py: Python<'py>,
+        sql: String,
+        data: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        self.reset();
+        let stream = ArrowParameterStream::from_python(data)?;
+        let last = Arc::clone(&self.last);
+        self.source.run(py, |lease| async move {
+            let rowcount = lease.session.execute_arrow_batches(&sql, stream).await?;
+            *last.lock() = LastStatement {
+                description: None,
+                rowcount,
+            };
             Ok(())
         })
     }

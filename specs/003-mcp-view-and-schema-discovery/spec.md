@@ -221,4 +221,4 @@ SC-001 and SC-002 need confirmation against a live HANA instance, including one 
 
 ## 11. Deviations
 
-- Schema lists are not cached; FR-008 is met for relations and columns only.
+None open. The schema list is cached since #356.

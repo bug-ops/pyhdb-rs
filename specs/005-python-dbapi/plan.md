@@ -65,6 +65,7 @@ Offline pytest (signatures, stubs, conversion), wire-level HANA stand-in for exe
 | `connect`, `ConnectionBuilder.build` | Host and credentials | Open connection with autocommit, or `InterfaceError`/`OperationalError` | none |
 | `execute` | Open connection; parameters convertible | New result state; on error, empty state | Concurrent use of one cursor |
 | `executemany` | Rows match placeholders | `rowcount` set | Partial batch effects under autocommit |
+| `executemany_arrow` | Open connection; DML statement; tabular Arrow data matching the placeholders | `rowcount` set, `description` `None`; errors per spec FR-016. Chunks already executed stay applied | Data mutated by its producer while being read |
 | `callproc` | Valid name | Result sets available; inputs returned | OUT and INOUT parameters |
 | `execute_arrow` | At most one result set | One-shot reader, empty without a result set; errors raised during iteration | Using the connection while streaming |
 | `fetch_arrow` | An active result set | One-shot reader that takes over the result set; otherwise `ProgrammingError` | Using the connection while streaming |

@@ -368,7 +368,9 @@ pub struct CallProcedureParams {
     pub schema: Option<SchemaName>,
     /// Use explicit transaction control (disable auto-commit)
     #[serde(default)]
-    #[schemars(description = "Use explicit transaction control")]
+    #[schemars(
+        description = "Use explicit transaction control. Without it a call that is reported to fail may nevertheless have been committed"
+    )]
     pub explicit_transaction: bool,
     /// Skip confirmation prompt
     #[serde(default)]

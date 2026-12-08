@@ -31,7 +31,7 @@ test-utils = ["hdbconnect-arrow/test-utils"]
 [dependencies]
 arrow-array = { workspace = true }
 arrow-schema = { workspace = true }
-deadpool = { workspace = true, optional = true, features = ["rt_tokio_1", "managed"] }
+deadpool = { workspace = true, optional = true, features = ["managed"] }
 hdbconnect-arrow = { workspace = true }
 hdbconnect_async = { workspace = true }
 lru = { workspace = true }
@@ -44,7 +44,7 @@ rustls = { workspace = true, features = ["aws-lc-rs", "prefer-post-quantum"] }
 serde = { workspace = true, features = ["derive"] }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "sync"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
 url = { workspace = true }
 
 [dev-dependencies]

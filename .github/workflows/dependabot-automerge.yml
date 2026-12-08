@@ -13,7 +13,8 @@ jobs:
   dependabot:
     name: Auto-merge
     runs-on: ubuntu-latest
-    if: github.actor == 'dependabot[bot]'
+    # The author check cannot be spoofed; the actor check only narrows it, skipping pushes by others.
+    if: github.event.pull_request.user.login == 'dependabot[bot]' && github.actor == 'dependabot[bot]' # zizmor: ignore[bot-conditions] ANDed with the author check
     steps:
       - name: Fetch Dependabot metadata
         id: metadata
