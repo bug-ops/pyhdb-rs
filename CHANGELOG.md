@@ -9,8 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking Changes
 
-- **Workspace**: the minimum supported Rust version is 1.100 (was 1.96) (#PR)
-- **`hdbconnect-mcp`**: `OidcConfig` gains a private `signature_policy` field, so it can no longer be built with a struct literal outside the crate; use the builder methods (#PR)
+- **Workspace**: the minimum supported Rust version is 1.100 (was 1.96) (#446)
+- **`hdbconnect-mcp`**: `OidcConfig` gains a private `signature_policy` field, so it can no longer be built with a struct literal outside the crate; use the builder methods (#446)
 - **`hdbconnect-arrow`**
   - Date, time and timestamp text is parsed strictly: `24:00:00`, the 12 Julian-only `YYYY-02-29` labels (years 100-1500), out-of-range fields and non-7-digit or non-digit fractions are errors instead of being normalized; one rejected value aborts the batch (#421)
   - Schema functions (`hana_type_to_arrow`, `hana_field_to_arrow`, `FieldMetadataExt`, `SchemaMapper`) return `Result`; `BLOCATOR` columns are rejected when the schema is built, not on the first value (#428)
@@ -24,9 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **`pyhdb-rs`**: Python 3.15 and free-threaded wheels (`cp314-cp314t`, `cp315-abi3.abi3t`) next to `cp312-abi3`; the module declares `gil_used = false`; `dev-ft` extra and 3.14t/3.15/3.15t CI legs; 3.13t is unsupported (#PR)
-- **`hdbconnect-mcp`**: `OidcConfig::with_signature_policy` selects the post-quantum-only signature policy for the OIDC client; a canary test tracks the `rmcp` handling of out-of-range JSON numbers (#PR)
-- **Build**: dependency cooldown (`global-min-publish-age`, uv `exclude-newer`) and cargo lint gate (#PR)
+- **`pyhdb-rs`**: Python 3.15 and free-threaded wheels (`cp314-cp314t`, `cp315-abi3.abi3t`) next to `cp312-abi3`; the module declares `gil_used = false`; `dev-ft` extra and 3.14t/3.15/3.15t CI legs; 3.13t is unsupported (#446)
+- **`hdbconnect-mcp`**: `OidcConfig::with_signature_policy` selects the post-quantum-only signature policy for the OIDC client; a canary test tracks the `rmcp` handling of out-of-range JSON numbers (#446)
+- **Build**: dependency cooldown (`global-min-publish-age`, uv `exclude-newer`) and cargo lint gate (#446)
 - **`formal/`**: Lean 4 proofs (no Mathlib) of DECIMAL rescaling and rounding and of date/time conversion in `hdbconnect-arrow`, a JSON-lines oracle with `hdbconnect-formal-tests` differential tests, `mise run formal` and a `formal` CI job (#421)
 - **`hdbconnect-arrow`**: `HanaDate`, `TemporalError` and `HanaDate::from_datetime_label` for HANA day numbers and labels; Lean proofs and oracle tests for the DECIMAL parameter fit checks (D5-D7) (#428)
 - **`hdbconnect-mcp`**: `SignaturePolicy::QuantumResistantOnly` refuses classical JWT signatures (opt-in, default unchanged); an unknown `kid` triggers a rate-limited JWKS refresh (#428)
@@ -35,15 +35,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **`hdbconnect-py`**: parameter binding reports a typed `BindRefusal` and consumes values instead of cloning them; std bool-to-Result and prefix-stripping APIs replace manual code in `hdbconnect-mcp` and `hdbconnect-py` (#PR)
-- **Python tooling**: `ruff.toml` is the single ruff config, so annotation and naming rules run (#PR)
+- **`hdbconnect-py`**: parameter binding reports a typed `BindRefusal` and consumes values instead of cloning them; std bool-to-Result and prefix-stripping APIs replace manual code in `hdbconnect-mcp` and `hdbconnect-py` (#446)
+- **Python tooling**: `ruff.toml` is the single ruff config, so annotation and naming rules run (#446)
 - **CI**
-  - Wheels are built by one `build-wheels` action with explicit per-interpreter runs, and e2e runs on 3.12, 3.14t, 3.15 and 3.15t (#PR)
+  - Wheels are built by one `build-wheels` action with explicit per-interpreter runs, and e2e runs on 3.12, 3.14t, 3.15 and 3.15t (#446)
   - Tool versions and local tasks come from mise (`.config/mise/`, `mise run ci`); workflows drop `setup-python`/`setup-uv` and unpinned `pip install`, CodSpeed installs from `uv.lock`, actionlint joins workflow linting (#413)
 
 ### Fixed
 
-- **`hdbconnect-mcp`**: the static bearer token is compared in constant time (#PR)
+- **`hdbconnect-mcp`**: the static bearer token is compared in constant time (#446)
 - **`hdbconnect-arrow`**: `shortened` overflowed the scale for huge exponents and rejected long texts with a sign after the leading point that `BigDecimal` accepts (found by the D5 proof) (#428)
 - **`hdbconnect-mcp`**: one malformed RSA/EC/OKP JWK no longer fails the whole JWKS refresh; refresh after the TTL is single-flight and rate-limited and serves stale keys on failure; `auth` without `http` passes clippy on test targets (#428)
 - **`pyhdb-rs`**: `__arrow_c_stream__` stub signature takes `requested_schema: object | None`; `datetime` examples fixed after type checking (#428)
