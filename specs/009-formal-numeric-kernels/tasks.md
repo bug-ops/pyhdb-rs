@@ -18,7 +18,7 @@ related:
 > **Spec**: [[009-formal-numeric-kernels/spec|spec]]
 > **Plan**: [[009-formal-numeric-kernels/plan|plan]]
 > **Total tasks**: 22
-> T001-T015 (phase 1, #411) are implemented and verified (gate at L2: 7 requirements, 51 checks proved, 0 `sorry`; reviewer approved). T016-T022 (phase 2, #417 and #419) are open. L3 is #418 and has no tasks here. Deviations: [[009-formal-numeric-kernels/plan#11. Deviations|plan section 11]].
+> T001-T015 (phase 1, #411) are implemented and verified (gate at L2: 7 requirements, 51 checks proved, 0 `sorry`; reviewer approved). T016-T022 (phase 2, #417 and #419) are done and shipped in #428. L3 is #418 and has no tasks here. Deviations: [[009-formal-numeric-kernels/plan#11. Deviations|plan section 11]].
 
 ## Progress
 

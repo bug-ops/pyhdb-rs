@@ -227,7 +227,9 @@ flowchart TB
 | Python API | [python/README.md](python/README.md) |
 | MCP Server | [crates/hdbconnect-mcp/README.md](crates/hdbconnect-mcp/README.md) |
 | Arrow Integration | [crates/hdbconnect-arrow/README.md](crates/hdbconnect-arrow/README.md) |
+| Upgrading to 0.7.0 | [Python](python/README.md#upgrading-to-070), [MCP server](crates/hdbconnect-mcp/README.md#upgrading-to-07), [Arrow crate](crates/hdbconnect-arrow/README.md#upgrading-to-07) |
 | Changelog | [CHANGELOG.md](CHANGELOG.md) |
+| Security policy | [SECURITY.md](SECURITY.md) |
 | Contributing | [CONTRIBUTING.md](CONTRIBUTING.md) |
 
 ## License

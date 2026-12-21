@@ -18,7 +18,7 @@ related:
 > [!info] Metadata
 > **Baseline**: version 0.6.0, commit e4f1339
 > **Nature**: requirements state intended behavior. Implementation status is not asserted except where section 7 lists a gap.
-> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA. The backlog sweep delta (`changes/archive/2026-12-07-p0-p3-backlog-sweep.md`) is applied with the same level of evidence. The number and ML-DSA delta (`changes/archive/2026-12-08-issue-392-numbers-and-pqc.md`) is verified by unit tests and, for FR-014, the stand-in; ML-DSA tokens are tested through `JwtValidator` only.
+> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA. The backlog sweep delta (`changes/archive/2026-12-07-p0-p3-backlog-sweep.md`) is applied with the same level of evidence. The number and ML-DSA delta (`changes/archive/2026-12-08-issue-392-numbers-and-pqc.md`) is verified by unit tests and, for FR-014, the stand-in; ML-DSA tokens are tested through `JwtValidator` only. The authentication hardening delta (`changes/archive/2026-12-21-auth-hardening.md`, shipped in 0.7.0) is verified by unit tests; the empty-token refusal also by a probe of the built binary.
 
 ## 1. Overview
 
@@ -126,7 +126,19 @@ WHEN a request holds a JSON number that cannot be parsed without changing its va
 
 ### FR-015
 
-WHERE feature `auth` is enabled THE SYSTEM SHALL verify JWT signatures with ML-DSA-44, ML-DSA-65 and ML-DSA-87 (JWK `kty: AKP`) in addition to the classical algorithms, applying the same claim rules to both: matching issuer, unexpired `exp`, `nbf` not further ahead than the clock skew, and, when an audience is configured, a matching `aud` that must be present. A JWKS key whose `use` is present and is not `sig` is ignored, as is an unusable `AKP` key, including one carrying private key material. An ML-DSA token longer than 16 KiB is rejected. A key that cannot be used (malformed RSA or EC key, unsupported algorithm or curve) is skipped and never fails the refresh. The JWKS is fetched again after its lifetime, and once for a token whose `kid` the cache does not hold, so a rotated key is accepted without waiting; every fetch, whichever its cause, passes one gate that allows at most one fetch per 60 seconds across all callers, failures included, so an unreachable identity provider is not hit by every request. A token without `kid` never causes a fetch. When the fetch after the lifetime fails, the stale keys stay in use (an empty cache returns the error).
+WHERE feature `auth` is enabled THE SYSTEM SHALL verify JWT signatures with ML-DSA-44, ML-DSA-65 and ML-DSA-87 (JWK `kty: AKP`) in addition to the classical algorithms, applying the same claim rules to both: an issuer equal to the configured identifier as an exact string (a trailing slash counts), unexpired `exp`, `nbf` not further ahead than the clock skew, and, when an audience is configured, a matching `aud` that must be present. A JWKS key whose `use` is present and is not `sig` is ignored, as is an unusable `AKP` key, including one carrying private key material. An ML-DSA token longer than 16 KiB is rejected. A key that cannot be used (malformed RSA or EC key, unsupported algorithm or curve) is skipped and never fails the refresh. The JWKS is fetched again after its lifetime, and once for a token whose `kid` the cache does not hold, so a rotated key is accepted without waiting; every fetch, whichever its cause, passes one gate that allows at most one fetch per 60 seconds across all callers, failures included, so an unreachable identity provider is not hit by every request. A token without `kid` never causes a fetch. When the fetch after the lifetime fails, the stale keys stay in use (an empty cache returns the error).
+
+**Priority**: must
+
+### FR-016
+
+WHERE the HTTP transport is configured with `MCP_HTTP_BEARER_TOKEN` THE SYSTEM SHALL require `Authorization: Bearer <token>` with exactly that value, compared in constant time. IF the value is empty, blank, padded with whitespace, not printable ASCII or not valid Unicode THEN THE SYSTEM SHALL refuse to start with an error that names the variable and never prints the value. An unset variable means no bearer authentication.
+
+**Priority**: must
+
+### FR-017
+
+WHERE feature `auth` is enabled THE SYSTEM SHALL let a library user restrict token signatures with `SignaturePolicy`, on `JwtConfig` and on `OidcConfig`: `AnySupported` (default) or `QuantumResistantOnly`, which accepts ML-DSA and HMAC (HS256/384/512) and refuses RS*, PS*, ES* and EdDSA before any key is looked up. With `http` also enabled, `jwt_auth_middleware` SHALL be mountable with axum `from_fn_with_state`.
 
 **Priority**: must
 
@@ -163,11 +175,10 @@ Features: `auth`, `cache`, `http`, `metrics`, `telemetry`; all off by default.
 |-----|-------------|----------|-----------|
 | SAP HANA server certificates are verified only with classical signatures | NFR-SEC-002 | server support unverified; ML-DSA chain tested against a test server only | #397 |
 | Post-quantum key exchange with HANA is unverified | FR-013 | no live HANA | #353 |
-| Token validation cannot be restricted to post-quantum signatures | FR-015, [[constitution]] V | code reading | #398 |
-| Tokens of an issuer whose identifier ends in a slash are rejected | FR-015 | code reading | #399 |
-| The classical JWK algorithm mapping is largely untested | FR-015 | test coverage | #401 |
-| Test targets fail clippy with `auth` enabled and `http` disabled | [[nfr]] NFR-MNT-001 | per issue | #402 |
-| The raw message number check is a local workaround for the protocol library | FR-014 (workaround) | library behavior | #404 |
+| The raw message number check is a local workaround for the protocol library | FR-014 (workaround) | canary test on the library behavior | #439 |
+| Classical token signatures are accepted by default and identity provider TLS may fall back to classical key exchange | FR-013, FR-017, [[constitution]] V | code reading | #422 |
+| The library's `AuthMode::BearerToken` accepts an empty or blank token string | FR-006 | code reading | #447 |
+| The server binary does not validate JWT or OIDC tokens, map tenants or apply roles, even with feature `auth`: they are library API only, and the binary compares the static token | FR-006 | code reading, `hdbconnect-mcp` README | none filed |
 
 ## 8. Success Criteria
 

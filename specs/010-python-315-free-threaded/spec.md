@@ -8,7 +8,7 @@ tags:
   - ci
   - packaging
 created: 2026-12-21
-status: draft
+status: permanent
 related:
   - "[[constitution]]"
   - "[[nfr]]"
@@ -24,8 +24,8 @@ related:
 > **Issues**: #438 (this specification), #430 (Python 3.15), #431 (free-threaded dev environment), #432 (free-threaded wheels), #433 (ruff `N` and `ANN` rules) and #424 (`exclude-newer`), both of which this work touches in the same files
 > **Extends**: [[005-python-dbapi/spec|005]], [[006-python-async-and-pool/spec|006]]
 > **Baseline**: version 0.6.0, PyO3 0.30.1, maturin 1.16, uv 0.13, CPython 3.15.3 (released 2026-10-09)
-> **Implementation status**: implemented and verified locally on macOS arm64 (wheels for all three tags; tests and e2e on 3.12, 3.14t, 3.15, 3.15t). The CI-only parts (new legs, composite action on runners and images, release mirror) are unverified until the first PR run; see [[010-python-315-free-threaded/tasks|tasks]].
-> **Evidence**: local runs on macOS arm64 recorded in #430 and #432 (the 3.15 and 3.15t suites pass with the current code). No CI run of any new leg exists yet; Linux, Windows, musllinux and cross-target behaviour is unverified until the first PR run.
+> **Implementation status**: shipped in 0.7.0 (#446, #448). All six test legs on Linux, macOS and Windows, the four e2e legs and the wheel tag check on every CI target passed on #446. The tag-time `release.yml` run has not happened yet. Open: the thread test does not run on the 3.13 and 3.14 legs (FR-010-009); polars exclusion #443.
+> **Evidence**: CI checks of #446 and #448; earlier local runs on macOS arm64 recorded in #430 and #432.
 
 ## 1. Overview
 
@@ -156,7 +156,7 @@ WHEN CI runs THE SYSTEM SHALL test the following legs, each installing the wheel
 | 3.15 | `cp315-abi3.abi3t` | `dev` |
 | 3.15t | `cp315-abi3.abi3t` | `dev-ft` |
 
-Each leg SHALL assert the interpreter version, the installed wheel tag and `sysconfig.get_config_var("Py_GIL_DISABLED")` (`1` on `t` legs, `0` or `None` otherwise) against the matrix entry, using the interpreter the tests run with; the check is the single script `.github/scripts/check-wheel-leg.py`, called from every job that has the matrix. The version list SHALL exist once or be edited together in `test-python-ubuntu` and `test-python`.
+Each leg SHALL assert the interpreter version, the installed wheel tag and `sysconfig.get_config_var("Py_GIL_DISABLED")` (`1` on `t` legs, `0` or `None` otherwise) against the matrix entry, using the interpreter the tests run with; the check is the single script `.github/scripts/check-wheel-leg.py`, called from every job that has the matrix. The legs SHALL be declared once, in `.github/python-matrix.json`, from which a `matrix` job feeds `test-python-ubuntu`, `test-python` and `e2e-release`; an empty or malformed list fails the job (#448).
 
 **Priority**: must
 
@@ -277,9 +277,9 @@ Not applicable. Artifacts of this feature are the wheel tags and CI jobs defined
 
 ## 9. Open Questions
 
-- [NEEDS CLARIFICATION: first CI run decides whether the musllinux and cross images provide `python3.14t` and `python3.15`; the affected rows get a shorter expected-tag set]
-- [NEEDS CLARIFICATION: when upstream polars ships a free-threaded wheel, drop the `dev-ft` split and the `importorskip` guards (tracking, no issue yet)]
-- [NEEDS CLARIFICATION: whether `mise lock` produces `mise.py314t.lock` and `mise.py315t.lock` for envs that add no tools]
+- [NEEDS CLARIFICATION: should the thread test also run on the 3.13 and 3.14 legs, or should FR-010-009 be narrowed to the e2e interpreters of FR-010-008]
+
+Resolved: every docker image provided all interpreters, so no `expected-tags` row is shortened; `mise lock` emits no lock for the `t` environments (plan D8); dropping the `dev-ft` split once polars ships a free-threaded wheel is tracked as #443.
 
 ## 10. See Also
 

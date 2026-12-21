@@ -13,7 +13,7 @@ related:
 
 # Roadmap: public issues by capability
 
-State as of release 0.6.0 (commit e4f1339).
+State as of release 0.7.0 (#448).
 
 The issue tracker is authoritative for scope, priority and acceptance. Tick an item only when its fix is merged and verified.
 
@@ -50,7 +50,7 @@ The issue tracker is authoritative for scope, priority and acceptance. Tick an i
 - [x] Features: #267 ([[001-async-cursor-parameter-binding/tasks|001]]), #269 ([[003-mcp-view-and-schema-discovery/tasks|003]])
 - [x] Project: #239, #251
 - [x] Project, verified by CI on pull requests: #334, #339
-- [ ] Project: #324 (closed; startup failure gone, but the auto-merge step has not yet run on a patch or minor Dependabot update)
+- [x] Project: #324 (auto-merge ran on the Dependabot updates #409 and #415)
 - [x] Pool: #343, #345 ([[006-python-async-and-pool/spec|006]])
 - [x] Python: #373 ([[005-python-dbapi/spec|005]])
 - [x] Python: #379 ([[005-python-dbapi/spec|005]])
@@ -79,11 +79,28 @@ The issue tracker is authoritative for scope, priority and acceptance. Tick an i
 - [x] Python: #335 ([[005-python-dbapi/spec|005]]; remainder: #397)
 - [ ] Python: #352, #353
 - [x] MCP: #393 ([[008-mcp-server-runtime/spec|008]])
-- [ ] MCP: #398, #399, #400, #401, #402, #403, #404 ([[008-mcp-server-runtime/spec|008]])
+- [x] MCP: #398, #399, #400, #401, #402, #403 ([[008-mcp-server-runtime/spec|008]])
+- [x] MCP: #404 (canary test; upstream report: #439)
 - [ ] TLS: #397 ([[nfr]])
 - [x] Project: #395 (done in the untracked local `CLAUDE.md`)
 - [ ] Arrow: #394 ([[004-arrow-conversion/spec|004]])
 - [ ] Project: #238, #354, #355
+
+## Shipped in 0.7.0 after the phases above
+
+- [x] Arrow: #406 ([[004-arrow-conversion/spec|004]]), #416
+- [x] Formal: #411, #417 ([[009-formal-numeric-kernels/spec|009]]), #420, #425, #427
+- [x] Python: #419 ([[005-python-dbapi/spec|005]]), #426, #434
+- [x] Python 3.15 and free-threading: #424, #430, #431, #432, #433, #438 ([[010-python-315-free-threaded/spec|010]])
+- [x] MCP: #423, #429, #440, #441 ([[008-mcp-server-runtime/spec|008]])
+- [x] Project: #407, #410, #412, #435, #436, #437, #442, #444, #445
+
+## Open after 0.7.0
+
+- [ ] MCP: #422, #447 ([[008-mcp-server-runtime/spec|008]])
+- [ ] MCP: #439
+- [ ] Python: #443 ([[010-python-315-free-threaded/spec|010]])
+- [ ] Formal: #418 ([[009-formal-numeric-kernels/spec|009]])
 
 ## See Also
 

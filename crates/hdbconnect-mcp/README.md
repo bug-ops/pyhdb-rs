@@ -37,6 +37,12 @@ cargo install --path .
 > [!IMPORTANT]
 > Requires Rust 1.100 or later. See the [`hdbconnect-arrow` MSRV policy](../hdbconnect-arrow/README.md#msrv-policy) (this crate shares the workspace MSRV).
 
+## Upgrading to 0.7
+
+- The minimum Rust version is 1.100.
+- An invalid `MCP_HTTP_BEARER_TOKEN` now stops the HTTP server at startup. Check your secret for surrounding whitespace such as a trailing newline. See [`http`](#http).
+- Library users of [`auth`](#auth): the token `iss` must match the configured issuer exactly, including a trailing slash. `OidcConfig` can no longer be built with a struct literal, so use its builder methods. `JwtConfig` has a new public field, `signature_policy`. `AuthError::MissingKeyComponent` and `AuthError::InvalidKey` are removed.
+
 ## Quick Start
 
 ### Standalone Server
@@ -387,10 +393,10 @@ Enable HTTP transport for remote MCP access.
 
 ```toml
 [dependencies]
-hdbconnect-mcp = { version = "0.6", features = ["http"] }
+hdbconnect-mcp = { version = "0.7", features = ["http"] }
 ```
 
-Run with `--transport http --http-host 0.0.0.0 --http-port 8080`. To require authentication, set `MCP_HTTP_BEARER_TOKEN`: every HTTP request must then send `Authorization: Bearer <token>` with that exact value. The token must be printable ASCII (`0x20` to `0x7E`, interior spaces allowed) with no leading or trailing whitespace; an empty, blank, non-ASCII, control-character or non-Unicode value stops startup with a configuration error that names `MCP_HTTP_BEARER_TOKEN` and never prints the value. An unset variable still means no bearer authentication. The server binary compares this static token and does not validate JWT or OIDC tokens, even when built with the [`auth`](#auth) feature. See [`deploy/`](deploy/) for a sample systemd unit and Kubernetes manifests.
+Run with `--transport http --http-host 0.0.0.0 --http-port 8080`. To require authentication, set `MCP_HTTP_BEARER_TOKEN`: every HTTP request must then send `Authorization: Bearer <token>` with that exact value (compared in constant time). The token must be printable ASCII (`0x20` to `0x7E`, interior spaces allowed) with no leading or trailing whitespace; an empty, blank, non-ASCII, control-character or non-Unicode value stops startup with a configuration error that names `MCP_HTTP_BEARER_TOKEN` and never prints the value. An unset variable still means no bearer authentication. The server binary compares this static token and does not validate JWT or OIDC tokens, even when built with the [`auth`](#auth) feature. See [`deploy/`](deploy/) for a sample systemd unit and Kubernetes manifests.
 
 ### `cache`
 
@@ -398,7 +404,7 @@ Enable in-memory caching for schema metadata and query results.
 
 ```toml
 [dependencies]
-hdbconnect-mcp = { version = "0.6", features = ["cache"] }
+hdbconnect-mcp = { version = "0.7", features = ["cache"] }
 ```
 
 Caching is off by default. Enable it with `MCP_CACHE_ENABLED=true` or in the config file:
@@ -442,7 +448,7 @@ The `hdbconnect-mcp` binary does not use this API: its HTTP transport only compa
 
 ```toml
 [dependencies]
-hdbconnect-mcp = { version = "0.6", features = ["auth", "http", "cache"] }
+hdbconnect-mcp = { version = "0.7", features = ["auth", "http", "cache"] }
 ```
 
 **Library features:**
@@ -499,7 +505,7 @@ Expose Prometheus metrics via the `metrics`/`metrics-exporter-prometheus` crates
 
 ```toml
 [dependencies]
-hdbconnect-mcp = { version = "0.6", features = ["metrics", "http"] }
+hdbconnect-mcp = { version = "0.7", features = ["metrics", "http"] }
 ```
 
 The HTTP server serves Prometheus metrics at `/metrics`. All names start with `hdbconnect_mcp_`; they cover requests (`requests_total`), queries (`queries_total`, `query_duration_seconds`, `query_errors_total`, `query_rows_total`), the cache (`cache_hits_total`, `cache_misses_total`) and the pool (`pool_connections`, `pool_wait_seconds`, `pool_errors_total`).
@@ -510,7 +516,7 @@ Export distributed traces over OTLP using `opentelemetry`/`tracing-opentelemetry
 
 ```toml
 [dependencies]
-hdbconnect-mcp = { version = "0.6", features = ["telemetry"] }
+hdbconnect-mcp = { version = "0.7", features = ["telemetry"] }
 ```
 
 Set `OTEL_EXPORTER_OTLP_ENDPOINT` to an `http://` or `https://` collector address, and `OTEL_SERVICE_NAME` to name the service.

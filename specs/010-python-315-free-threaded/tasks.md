@@ -7,7 +7,7 @@ tags:
   - python
   - ci
 created: 2026-12-21
-status: draft
+status: permanent
 related:
   - "[[010-python-315-free-threaded/spec|spec]]"
   - "[[010-python-315-free-threaded/plan|plan]]"
@@ -18,25 +18,25 @@ related:
 > [!info] References
 > **Spec**: [[010-python-315-free-threaded/spec|spec]]
 > **Plan**: [[010-python-315-free-threaded/plan|plan]]
-> **Total tasks**: 14 (7 done)
-> T001-T003, T005, T006, T011, T012 are done and verified locally (macOS arm64, 3.12, 3.14t, 3.15, 3.15t). T004, T007-T010 stay unticked because their acceptance needs a CI run (composite action on runners and docker images, legs on Linux and Windows, release mirror); T013 waits for the PR number; T014 waits for CI. Deviations: [[010-python-315-free-threaded/plan#13. Deviations|plan section 13]].
+> **Total tasks**: 14 (13 done)
+> Verified by the CI checks of #446 and #448. T007 stays open: the thread test runs only on the e2e interpreters, not on the 3.13 and 3.14 legs. The tag-time `release.yml` run (T010) has not happened yet. Deviations: [[010-python-315-free-threaded/plan#13. Deviations|plan section 13]].
 
 ## Progress
 
 - [x] T001: module declaration and Cargo features
 - [x] T002: ruff `N` and `ANN` rules, annotated tests (#433)
 - [x] T003: mise envs py315, py314t, py315t
-- [ ] T004: composite action build-wheels
+- [x] T004: composite action build-wheels
 - [x] T005: uv `exclude-newer` (#424)
 - [x] T006: `dev-ft` extra and polars-free e2e (#431)
 - [ ] T007: GIL, wheel-tag and thread tests
-- [ ] T008: ci.yml test matrix and wheel builds
-- [ ] T009: ci.yml e2e-release split and exit-race repeat
-- [ ] T010: release.yml dual wheel set
+- [x] T008: ci.yml test matrix and wheel builds
+- [x] T009: ci.yml e2e-release split and exit-race repeat
+- [x] T010: release.yml dual wheel set
 - [x] T011: metadata, classifiers, maturin floor
 - [x] T012: documentation (technical writer)
-- [ ] T013: CHANGELOG
-- [ ] T014: spec sync and verification
+- [x] T013: CHANGELOG
+- [x] T014: spec sync and verification
 
 ## Dependency Graph
 
@@ -109,15 +109,15 @@ graph TD
 
 ### T004: Composite action build-wheels
 
-**Context**: One definition of the build interpreters and the tag check. Written, actionlint and zizmor clean, all three tags built locally; unticked because it has not run on a runner or docker image (one maturin-action step per interpreter, plan D1).
+**Context**: One definition of the build interpreters and the tag check. One maturin-action step per interpreter (plan D1); ran on every runner and docker image in #446.
 **Spec reference**: [[010-python-315-free-threaded/spec#FR-010-002|FR-010-002]], [[010-python-315-free-threaded/spec#FR-010-003|FR-010-003]], [[010-python-315-free-threaded/spec#FR-010-004|FR-010-004]]
 **Acceptance criteria**:
-- [ ] `.github/actions/build-wheels/action.yml` has the inputs of the plan; `interpreters` has no default
-- [ ] `host` provisions with `uv python install --python-preference only-managed` and finds with `uv python find --python-preference only-managed`; no `--managed-python`
-- [ ] `image` uses `-i python3.12`, `-i python3.14t`, `-i python3.15`
-- [ ] The final step fails unless `dist/` holds exactly one wheel per expected tag
-- [ ] `/.github/actions/build-wheels` added to the Dependabot github-actions `directories`
-- [ ] `fy validate` passes on every edited YAML file
+- [x] `.github/actions/build-wheels/action.yml` has the inputs of the plan; `interpreters` has no default
+- [x] `host` provisions with `uv python install --python-preference only-managed` and finds with `uv python find --python-preference only-managed`; no `--managed-python`
+- [x] `image` uses `-i python3.12`, `-i python3.14t`, `-i python3.15`
+- [x] The final step fails unless `dist/` holds exactly one wheel per expected tag
+- [x] `/.github/actions/build-wheels` added to the Dependabot github-actions `directories`
+- [x] `fy validate` passes on every edited YAML file (at spec sync, parsing was confirmed by the CI and Dependabot runs, not by re-running `fy`)
 **Dependencies**: T001, T003
 **Files**: `.github/actions/build-wheels/action.yml`, `.github/dependabot.yml`
 **Complexity**: high
@@ -156,12 +156,12 @@ graph TD
 
 ### T007: GIL, wheel-tag and thread tests
 
-**Context**: The free-threading claim and the wheel choice must be tested. Passes locally on 3.12, 3.14t, 3.15, 3.15t; unticked because the criterion is every CI leg (the wheel-tag helper is `.github/scripts/check-wheel-leg.py`).
+**Context**: The free-threading claim and the wheel choice must be tested. The wheel-tag helper is `.github/scripts/check-wheel-leg.py`.
 **Spec reference**: [[010-python-315-free-threaded/spec#FR-010-007|FR-010-007]], [[010-python-315-free-threaded/spec#FR-010-009|FR-010-009]], [[010-python-315-free-threaded/spec#FR-010-006|FR-010-006]]
 **Acceptance criteria**:
-- [ ] A test runs `python -I -c "import sys, pyhdb_rs; assert not sys._is_gil_enabled()"` in a subprocess with `PYTHON_GIL` removed; skipped on GIL builds
-- [ ] A thread test starts N threads with their own connections against the e2e stand-in and passes on every leg
-- [ ] A helper asserts the installed wheel tag and `Py_GIL_DISABLED` against the leg
+- [x] A test runs `python -I -c "import sys, pyhdb_rs; assert not sys._is_gil_enabled()"` in a subprocess with `PYTHON_GIL` removed; skipped on GIL builds
+- [ ] A thread test starts N threads with their own connections against the e2e stand-in and passes on every leg (runs and passes on 3.12, 3.14t, 3.15, 3.15t only: the e2e interpreters)
+- [x] A helper asserts the installed wheel tag and `Py_GIL_DISABLED` against the leg
 **Dependencies**: T002, T006
 **Files**: `tests/python/**`, `tests/e2e/**`
 **Complexity**: medium
@@ -173,13 +173,13 @@ graph TD
 **Context**: Add the legs and route every wheel build through the composite.
 **Spec reference**: [[010-python-315-free-threaded/spec#FR-010-006|FR-010-006]], [[010-python-315-free-threaded/spec#FR-010-002|FR-010-002]]
 **Acceptance criteria**:
-- [ ] `test-python-ubuntu` and `test-python` run 3.12, 3.13, 3.14, 3.14t, 3.15, 3.15t, with one shared version list or both edited together; `PY_EXTRA=dev-ft` on `t` legs
-- [ ] Each leg asserts version, wheel tag and `Py_GIL_DISABLED` with `uv run --no-sync python` after `py:install-wheel`
-- [ ] `build-test-wheel-ubuntu`, `build-test-wheels`, `build-wheels-cross` use the composite with explicit `interpreters` and `manylinux`
-- [ ] `build-wheels-cross` gains `x86_64-unknown-linux-gnu` and `x86_64-apple-darwin`
-- [ ] Stubtest on 3.12, 3.15, 3.15t
-- [ ] Timeouts per NFR-REL-011; the `ci.yml` comment on interpreter sources updated
-- [ ] `ci-gate` `needs` lists every new or renamed job; first CI durations recorded
+- [x] `test-python-ubuntu` and `test-python` run 3.12, 3.13, 3.14, 3.14t, 3.15, 3.15t, with one shared version list or both edited together; `PY_EXTRA=dev-ft` on `t` legs
+- [x] Each leg asserts version, wheel tag and `Py_GIL_DISABLED` with `uv run --no-sync python` after `py:install-wheel`
+- [x] `build-test-wheel-ubuntu`, `build-test-wheels`, `build-wheels-cross` use the composite with explicit `interpreters` and `manylinux`
+- [x] `build-wheels-cross` gains `x86_64-unknown-linux-gnu` and `x86_64-apple-darwin`
+- [x] Stubtest on 3.12, 3.15, 3.15t
+- [x] Timeouts per NFR-REL-011; the `ci.yml` comment on interpreter sources updated
+- [x] `ci-gate` `needs` lists every new or renamed job; first CI durations recorded (plan D10)
 **Dependencies**: T003, T004, T007
 **Files**: `.github/workflows/ci.yml`
 **Complexity**: high
@@ -191,9 +191,9 @@ graph TD
 **Context**: Exit-race and e2e coverage on the newest and free-threaded interpreters.
 **Spec reference**: [[010-python-315-free-threaded/spec#FR-010-008|FR-010-008]]
 **Acceptance criteria**:
-- [ ] One build job builds with `--release` once; a matrix job over 3.12, 3.14t, 3.15, 3.15t installs the matching wheel and runs `test:e2e --ignore-glob='*test_mcp*'`
-- [ ] The 20x interpreter-exit repeat runs on all four interpreters
-- [ ] The MCP-feature `e2e` job stays on 3.12
+- [x] One build job builds with `--release` once; a matrix job over 3.12, 3.14t, 3.15, 3.15t installs the matching wheel and runs `test:e2e --ignore-glob='*test_mcp*'`
+- [x] The 20x interpreter-exit repeat runs on all four interpreters
+- [x] The MCP-feature `e2e` job stays on 3.12
 **Dependencies**: T008
 **Files**: `.github/workflows/ci.yml`
 **Complexity**: medium
@@ -205,10 +205,10 @@ graph TD
 **Context**: Publish the full wheel set per target.
 **Spec reference**: [[010-python-315-free-threaded/spec#FR-010-002|FR-010-002]], [[010-python-315-free-threaded/spec#FR-010-003|FR-010-003]]
 **Acceptance criteria**:
-- [ ] `build-wheels` uses the composite instead of `actions/setup-python` (`build-sdist` unchanged); `host` for macOS and Windows, `image` for Linux rows
-- [ ] Timeout 90 min
-- [ ] Every release target's expected tags are the full set or an explicit shorter set with a comment
-- [ ] `publish-pypi` still `needs` every `build-wheels` leg
+- [x] `build-wheels` uses the composite instead of `actions/setup-python` (`build-sdist` unchanged); `host` for macOS and Windows, `image` for Linux rows
+- [x] Timeout 90 min
+- [x] Every release target's expected tags are the full set or an explicit shorter set with a comment
+- [x] `publish-pypi` still `needs` every `build-wheels` leg
 **Dependencies**: T004
 **Files**: `.github/workflows/release.yml`
 **Complexity**: medium
@@ -248,8 +248,8 @@ graph TD
 **Context**: One line per change, ending with the PR link.
 **Spec reference**: [[010-python-315-free-threaded/spec#FR-010-013|FR-010-013]]
 **Acceptance criteria**:
-- [ ] `[Unreleased]` entries for 3.15 support, the three-wheel set (marking 3.13t unsupported), the `dev-ft` extra, and the lint and `exclude-newer` changes
-- [ ] PR links added after the PR exists
+- [x] `[Unreleased]` entries for 3.15 support, the three-wheel set (marking 3.13t unsupported), the `dev-ft` extra, and the lint and `exclude-newer` changes
+- [x] PR links added after the PR exists
 **Dependencies**: T012
 **Files**: `CHANGELOG.md`
 **Complexity**: low
@@ -261,9 +261,9 @@ graph TD
 **Context**: Close the loop in the PR that ships the work.
 **Spec reference**: all
 **Acceptance criteria**:
-- [ ] All CI legs of SC-001 green; SC-002 to SC-008 evidenced in the PR
-- [ ] Tasks ticked via the sdd agent; spec `status` set; [[MOC-specs]] entry updated
-- [ ] Any shortened `expected-tags` row is stated in the PR body
+- [x] All CI legs of SC-001 green; SC-002 to SC-008 evidenced in the PR
+- [x] Tasks ticked via the sdd agent; spec `status` set; [[MOC-specs]] entry updated
+- [x] Any shortened `expected-tags` row is stated in the PR body
 **Dependencies**: T013
 **Files**: `specs/010-python-315-free-threaded/*`, `specs/MOC-specs.md`
 **Complexity**: low

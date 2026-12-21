@@ -11,7 +11,7 @@ PyO3 bindings for SAP HANA via hdbconnect, exposing the native Rust driver to Py
 ## Features
 
 - **DB-API 2.0 compliant** — `Connection` and `Cursor` classes following PEP 249
-- **Zero-copy Arrow** — Data transfer via PyCapsule Interface (PEP 3118)
+- **Zero-copy Arrow** — Data transfer via PyCapsule Interface
 - **Native integrations** — Direct Polars/pandas support
 - **Async support** — Non-blocking operations with connection pooling
 - **Type-safe** — Full Python type hints via inline stubs
@@ -40,7 +40,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-hdbconnect-py = "0.6"
+hdbconnect-py = "0.7"
 ```
 
 > [!NOTE]
@@ -95,7 +95,7 @@ Enables async/await support with tokio runtime and deadpool connection pool.
 
 ```toml
 [dependencies]
-hdbconnect-py = { version = "0.6", features = ["async"] }
+hdbconnect-py = { version = "0.7", features = ["async"] }
 ```
 
 > [!TIP]
@@ -110,36 +110,36 @@ Dependencies enabled:
 
 ## Building
 
+Run maturin from the `python/` directory, whose `pyproject.toml` points to this crate:
+
 ```bash
-cd crates/hdbconnect-py
+cd python
 
-# Development build
+# Development build (async support is on by default)
 maturin develop
-
-# Development build with async support (default)
-maturin develop --features async
 
 # Development build without async
 maturin develop --no-default-features
 
 # Release build
 maturin build --release
-
-# Release build with all features
-maturin build --release --features async
 ```
 
 ## Testing
 
-```bash
-# Rust unit tests
-cargo nextest run -p hdbconnect-py
+Run from the repository root:
 
-# Python integration tests (requires wheel)
-cd python
-maturin develop
-pytest
+```bash
+# Rust unit tests (link libpython; the mise task sets the library path)
+mise run test:rust-py
+
+# Python tests against a built wheel
+mise run wheel:build
+mise run py:install-wheel
+mise run test:python
 ```
+
+See [CONTRIBUTING.md](../../CONTRIBUTING.md) for the development setup.
 
 ## Performance Improvements in v0.3.2
 

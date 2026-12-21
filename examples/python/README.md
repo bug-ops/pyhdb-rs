@@ -18,6 +18,8 @@ This directory contains comprehensive examples demonstrating the new features in
 
 ### Prerequisites
 
+You need Python 3.12 or later. The `all` extra includes Polars, which cannot be installed on free-threaded Python (3.14t, 3.15t).
+
 ```bash
 # Install pyhdb-rs with all features
 uv pip install pyhdb_rs[all]
@@ -60,6 +62,8 @@ python examples/python/ha_network_group.py
 # Migration guide
 python examples/python/migration_guide.py
 ```
+
+Contributors: `mise run lint:python` lints and type-checks these examples.
 
 ## Key Features Demonstrated
 
