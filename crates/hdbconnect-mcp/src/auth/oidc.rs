@@ -96,6 +96,16 @@ impl OidcConfig {
         self
     }
 
+    /// Accept only tokens signed with algorithms allowed by `policy`.
+    ///
+    /// # Panics
+    ///
+    /// Always: stub until #423 is implemented.
+    #[must_use]
+    pub const fn with_signature_policy(self, _policy: SignaturePolicy) -> Self {
+        todo!()
+    }
+
     /// Convert to `JwtConfig` for use with `JwtValidator`
     #[must_use]
     pub fn to_jwt_config(&self) -> JwtConfig {
