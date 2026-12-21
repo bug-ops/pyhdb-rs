@@ -7,6 +7,7 @@ import tomllib
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import pytest
 from test_wheel import run
 
 if TYPE_CHECKING:
@@ -14,6 +15,7 @@ if TYPE_CHECKING:
 
 
 def test_polars_reads_floating_decimal_with_a_scale(standin: Server) -> None:
+    pytest.importorskip("polars")
     run(
         standin.url,
         """

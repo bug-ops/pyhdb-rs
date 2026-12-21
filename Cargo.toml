@@ -5,7 +5,7 @@ resolver = "3"
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.96"
+rust-version = "1.100"
 version = "0.6.0"
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/bug-ops/pyhdb-rs"
@@ -18,6 +18,11 @@ unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 unused_lifetimes = "warn"
 unused_qualifications = "warn"
+
+[workspace.lints.cargo]
+missing_lints_inheritance = "deny"
+unused_dependencies = "deny"
+unused_workspace_dependencies = "deny"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

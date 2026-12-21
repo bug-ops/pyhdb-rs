@@ -28,6 +28,7 @@ use pyo3_arrow::{PyRecordBatch, PyRecordBatchReader};
 use serde_db::ser::to_params;
 
 use super::params::{BoundBatch, BoundRow, BoundValue, SqlValue};
+use super::refusal::BindRefusal;
 use super::target::{Binding, ParameterType, ValueClass};
 use super::temporal::DayTicks;
 use crate::error::PyHdbError;
@@ -131,14 +132,14 @@ impl ColumnKind {
     }
 
     /// The value at `row`; errors describe the problem without quoting the value.
-    fn value(self, array: &dyn Array, row: usize) -> Result<SqlValue, &'static str> {
+    fn value(self, array: &dyn Array, row: usize) -> Result<SqlValue, BindRefusal> {
         macro_rules! primitive {
             ($arrow:ty) => {
                 array.as_primitive::<$arrow>().value(row)
             };
         }
         if row >= array.len() {
-            return Err(MALFORMED);
+            return Err(BindRefusal::MalformedArray);
         }
         if array.is_null(row) {
             return Ok(SqlValue::Null);
@@ -175,7 +176,7 @@ impl ColumnKind {
             Self::Date64 => {
                 let millis = primitive!(Date64Type);
                 if millis % MILLIS_PER_DAY != 0 {
-                    return Err("DATE value is not at midnight");
+                    return Err(BindRefusal::DateNotMidnight);
                 }
                 date(millis / MILLIS_PER_DAY)?
             }
@@ -201,35 +202,37 @@ impl ColumnKind {
     }
 }
 
-const MALFORMED: &str = "the Arrow array is malformed";
-
 /// A copy of one variable-length value, with its offsets checked again: they were validated
 /// per batch, but the memory belongs to the producer.
 fn bytes_at<T: ByteArrayType>(
     array: &GenericByteArray<T>,
     row: usize,
-) -> Result<Vec<u8>, &'static str> {
+) -> Result<Vec<u8>, BindRefusal> {
     let offsets = array.value_offsets();
     let offset = |index: usize| offsets.get(index).and_then(|offset| offset.to_usize());
     offset(row)
         .zip(offset(row + 1))
         .and_then(|(start, end)| array.value_data().get(start..end))
         .map(<[u8]>::to_vec)
-        .ok_or(MALFORMED)
+        .ok_or(BindRefusal::MalformedArray)
 }
 
 /// [`bytes_at`] for the view layout: a length, then the value itself or where it is.
 fn view_at<T: ByteViewType>(
     array: &GenericByteViewArray<T>,
     row: usize,
-) -> Result<Vec<u8>, &'static str> {
+) -> Result<Vec<u8>, BindRefusal> {
     const INLINE: usize = 12;
-    let view = array.views().get(row).ok_or(MALFORMED)?.to_le_bytes();
+    let view = array
+        .views()
+        .get(row)
+        .ok_or(BindRefusal::MalformedArray)?
+        .to_le_bytes();
     let word = |at: usize| {
         view[at..]
             .first_chunk()
             .and_then(|bytes| usize::try_from(u32::from_le_bytes(*bytes)).ok())
-            .ok_or(MALFORMED)
+            .ok_or(BindRefusal::MalformedArray)
     };
     let length = word(0)?;
     let value = if length <= INLINE {
@@ -242,13 +245,13 @@ fn view_at<T: ByteViewType>(
             .zip(start.checked_add(length))
             .and_then(|(buffer, end)| buffer.get(start..end))
     };
-    value.map(<[u8]>::to_vec).ok_or(MALFORMED)
+    value.map(<[u8]>::to_vec).ok_or(BindRefusal::MalformedArray)
 }
 
-fn text(bytes: Vec<u8>) -> Result<SqlValue, &'static str> {
+fn text(bytes: Vec<u8>) -> Result<SqlValue, BindRefusal> {
     String::from_utf8(bytes)
         .map(SqlValue::String)
-        .map_err(|_| MALFORMED)
+        .map_err(|_| BindRefusal::MalformedArray)
 }
 
 /// A column as it is stored: the values themselves, or keys into a dictionary of them.
@@ -273,23 +276,22 @@ impl ColumnLayout {
     }
 
     /// Dictionary values are looked up per row, so a batch is never decoded as a whole.
-    fn value(self, array: &dyn Array, row: usize) -> Result<SqlValue, &'static str> {
-        const BAD_KEY: &str = "dictionary key is not a valid index";
+    fn value(self, array: &dyn Array, row: usize) -> Result<SqlValue, BindRefusal> {
         let Self::Dictionary(kind) = self else {
             return self.kind().value(array, row);
         };
         let dictionary = array.as_any_dictionary();
         let keys = dictionary.keys();
         match ColumnKind::of(keys.data_type())
-            .ok_or(BAD_KEY)?
+            .ok_or(BindRefusal::BadDictionaryKey)?
             .value(keys, row)?
         {
             SqlValue::Null => Ok(SqlValue::Null),
             SqlValue::Int(key) => kind.value(
                 dictionary.values().as_ref(),
-                usize::try_from(key).map_err(|_| BAD_KEY)?,
+                usize::try_from(key).map_err(|_| BindRefusal::BadDictionaryKey)?,
             ),
-            _ => Err(BAD_KEY),
+            _ => Err(BindRefusal::BadDictionaryKey),
         }
     }
 }
@@ -299,17 +301,15 @@ fn unsigned(value: u64) -> SqlValue {
     i64::try_from(value).map_or_else(|_| SqlValue::String(value.to_string()), SqlValue::Int)
 }
 
-const OUT_OF_RANGE: &str = "date is outside the years 0001 to 9999";
-
-fn date(days: i64) -> Result<SqlValue, &'static str> {
+fn date(days: i64) -> Result<SqlValue, BindRefusal> {
     day(days).map(SqlValue::Date)
 }
 
-fn day(days: i64) -> Result<HanaDate, &'static str> {
+fn day(days: i64) -> Result<HanaDate, BindRefusal> {
     i32::try_from(days)
         .ok()
         .and_then(HanaDate::from_days)
-        .ok_or(OUT_OF_RANGE)
+        .ok_or(BindRefusal::DateOutOfRange)
 }
 
 /// Whole seconds and the remaining nanoseconds of a value counted in `unit`.
@@ -326,13 +326,13 @@ const fn split(value: i64, unit: TimeUnit) -> (i64, i64) {
     )
 }
 
-fn time(value: i64, unit: TimeUnit) -> Result<SqlValue, &'static str> {
+fn time(value: i64, unit: TimeUnit) -> Result<SqlValue, BindRefusal> {
     let (seconds, nanos) = split(value, unit);
     if nanos != 0 {
-        return Err("TIME has second precision");
+        return Err(BindRefusal::TimeNotWholeSeconds);
     }
     if !(0..SECONDS_PER_DAY).contains(&seconds) {
-        return Err("TIME value is outside one day");
+        return Err(BindRefusal::TimeOutsideDay);
     }
     Ok(SqlValue::String(format!(
         "{:02}:{:02}:{:02}",
@@ -343,15 +343,15 @@ fn time(value: i64, unit: TimeUnit) -> Result<SqlValue, &'static str> {
 }
 
 // ASSUMPTION: HANA timestamps carry no zone, so zoned values are stored as UTC.
-fn timestamp(value: i64, unit: TimeUnit) -> Result<SqlValue, &'static str> {
+fn timestamp(value: i64, unit: TimeUnit) -> Result<SqlValue, BindRefusal> {
     let (seconds, nanos) = split(value, unit);
     if nanos % NANOS_PER_TICK != 0 {
-        return Err("timestamp is finer than 100 nanoseconds");
+        return Err(BindRefusal::TimestampTooFine);
     }
     let date = day(seconds.div_euclid(SECONDS_PER_DAY))?;
     let ticks = seconds.rem_euclid(SECONDS_PER_DAY) * TICKS_PER_SECOND + nanos / NANOS_PER_TICK;
     // The ticks of a valid second and sub-second part are always within one day.
-    let time = DayTicks::new(ticks).ok_or(OUT_OF_RANGE)?;
+    let time = DayTicks::new(ticks).ok_or(BindRefusal::DateOutOfRange)?;
     Ok(SqlValue::DateTime { date, time })
 }
 
@@ -678,7 +678,9 @@ fn convert_row(
         .zip(bindings)
         .zip(batch.columns())
         .map(|((column, binding), array)| {
-            let refused = |problem: &str| PyHdbError::data(problem).in_column(&column.name);
+            let refused = |problem: BindRefusal| {
+                PyHdbError::data(problem.to_string()).in_column(&column.name)
+            };
             let value = column.layout.value(array.as_ref(), row).map_err(refused)?;
             // Converted before it is measured: the text of a float can be long.
             let value = binding.bind(value).map_err(refused)?;
@@ -1164,15 +1166,18 @@ class Producer:
             let array = unsafe {
                 StringArray::new_unchecked(offsets(bad), Buffer::from(b"ab".as_slice()), None)
             };
-            assert_matches!(ColumnKind::Utf8.value(&array, 0), Err(MALFORMED));
+            assert_matches!(
+                ColumnKind::Utf8.value(&array, 0),
+                Err(BindRefusal::MalformedArray)
+            );
         }
         assert_matches!(
             ColumnKind::Utf8.value(non_utf8().as_ref(), 0),
-            Err(MALFORMED)
+            Err(BindRefusal::MalformedArray)
         );
         assert_matches!(
             ColumnKind::Utf8.value(strings(&["a"]).as_ref(), 1),
-            Err(MALFORMED)
+            Err(BindRefusal::MalformedArray)
         );
 
         let long = u128::from(20_u32) | (u128::from(7_u32) << 64);
@@ -1180,7 +1185,10 @@ class Producer:
         let view = unsafe {
             BinaryViewArray::new_unchecked(vec![long].into(), Vec::<Buffer>::new().into(), None)
         };
-        assert_matches!(ColumnKind::BinaryView.value(&view, 0), Err(MALFORMED));
+        assert_matches!(
+            ColumnKind::BinaryView.value(&view, 0),
+            Err(BindRefusal::MalformedArray)
+        );
     }
 
     #[test]

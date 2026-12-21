@@ -6,6 +6,7 @@ use pyo3::types::{PyByteArray, PyBytes, PyFloat, PyInt, PySequence, PyString};
 use serde::{Serialize, Serializer};
 
 use super::cache::{get_date_cls, get_datetime_cls, get_decimal_cls, get_time_cls};
+use super::refusal::BindRefusal;
 use super::target::{Binding, ParameterType, ValueClass};
 use super::temporal::{DayTicks, ORDINAL_OF_EPOCH};
 use crate::error::PyHdbError;
@@ -40,7 +41,7 @@ impl SqlValue {
     /// The value as the driver takes it, for a value no rule of a parameter type changes.
     ///
     /// A date or datetime has no such form: it is refused.
-    pub(crate) fn into_bound(self) -> Result<BoundValue, &'static str> {
+    pub(crate) fn into_bound(self) -> Result<BoundValue, BindRefusal> {
         Ok(match self {
             Self::Null => BoundValue::Null,
             Self::Bool(v) => BoundValue::Bool(v),
@@ -49,7 +50,7 @@ impl SqlValue {
             Self::String(v) => BoundValue::String(v),
             Self::Bytes(v) => BoundValue::Bytes(v),
             Self::Date(_) | Self::DateTime { .. } => {
-                return Err("a date or datetime has no parameter type to be bound to");
+                return Err(BindRefusal::UnboundTemporal);
             }
         })
     }
@@ -165,16 +166,15 @@ impl ParameterRow {
 
     /// The row as the parameters of the prepared statement take it.
     pub(crate) fn bound_to(
-        &self,
+        self,
         parameters: impl Iterator<Item = impl Into<ParameterType>>,
     ) -> Result<BoundRow, PyHdbError> {
         let mut parameters = parameters.fuse();
         self.0
-            .iter()
+            .into_iter()
             .enumerate()
             .map(|(index, value)| {
                 let position = index + 1;
-                let value = value.clone();
                 let Some(parameter) = parameters.next().map(Into::into) else {
                     // The driver reports the surplus value.
                     return value.into_bound().map_err(|problem| {
@@ -269,8 +269,8 @@ impl ParameterBatch {
             .map(Self)
     }
 
-    pub(crate) fn rows(&self) -> &[ParameterRow] {
-        &self.0
+    pub(crate) fn into_rows(self) -> Vec<ParameterRow> {
+        self.0
     }
 }
 
@@ -280,7 +280,7 @@ fn python_date(obj: &Bound<'_, PyAny>) -> Result<HanaDate, ConversionError> {
     ordinal
         .checked_sub(ORDINAL_OF_EPOCH)
         .and_then(HanaDate::from_days)
-        .ok_or_else(|| PyHdbError::data("date is outside the years 0001 to 9999").into())
+        .ok_or_else(|| PyHdbError::data(BindRefusal::DateOutOfRange.to_string()).into())
 }
 
 /// The day and time of a `datetime.datetime`; aware values are converted to UTC.
@@ -389,6 +389,24 @@ mod tests {
     }
 
     #[test]
+    fn binding_moves_text_and_bytes_without_copying() {
+        let text = "x".repeat(1 << 16);
+        let bytes = vec![7_u8; 1 << 16];
+        let (text_ptr, bytes_ptr) = (text.as_ptr(), bytes.as_ptr());
+        let row = ParameterRow::from(vec![SqlValue::String(text), SqlValue::Bytes(bytes)]);
+
+        let bound = row
+            .bound_to([TypeId::NVARCHAR, TypeId::BLOB].into_iter())
+            .unwrap();
+
+        assert_matches!(
+            bound.values(),
+            [BoundValue::String(text), BoundValue::Bytes(bytes)]
+                if text.as_ptr() == text_ptr && bytes.as_ptr() == bytes_ptr
+        );
+    }
+
+    #[test]
     fn integers_are_refused_for_temporal_parameters() {
         for parameter in [
             TypeId::LONGDATE,
@@ -400,6 +418,35 @@ mod tests {
             assert!(error.to_string().contains("parameter 1"), "{error}");
             assert!(!error.to_string().contains("20240101"), "{error}");
         }
+    }
+
+    #[test]
+    fn an_unbindable_integer_is_a_programming_error_naming_the_parameter_type() {
+        let error = bind(SqlValue::Int(20_240_101), TypeId::DAYDATE).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "ProgrammingError: parameter 1: an integer cannot be bound to a DAYDATE parameter; \
+             bind a date, time or datetime value"
+        );
+    }
+
+    #[test]
+    fn an_unbindable_date_or_datetime_is_a_data_error_naming_the_parameter_type() {
+        let date = SqlValue::Date(HanaDate::MIN);
+        let datetime = SqlValue::DateTime {
+            date: HanaDate::MIN,
+            time: DayTicks::MIDNIGHT,
+        };
+
+        assert_eq!(
+            bind(date, TypeId::INT).unwrap_err().to_string(),
+            "DataError: parameter 1: a date cannot be bound to a INT parameter"
+        );
+        assert_eq!(
+            bind(datetime, TypeId::INT).unwrap_err().to_string(),
+            "DataError: parameter 1: a datetime cannot be bound to a INT parameter"
+        );
     }
 
     #[test]

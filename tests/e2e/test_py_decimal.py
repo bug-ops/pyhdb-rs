@@ -29,6 +29,7 @@ assert list(frame["AMOUNT"]) == expected
 
 
 def test_polars_reads_decimal_with_a_declared_scale(standin: Server) -> None:
+    pytest.importorskip("polars")
     run(
         standin.url,
         """
@@ -49,6 +50,7 @@ assert frame["AMOUNT"].to_list() == [
     reason="Polars has no Decimal256 (checked with 2.0.0)",
 )
 def test_polars_reads_floating_decimal(standin: Server) -> None:
+    pytest.importorskip("polars")
     run(
         standin.url,
         EXPECTED

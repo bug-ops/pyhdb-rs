@@ -29,11 +29,8 @@ impl SchemaFilter {
 
     /// Validate schema access, returning an error if denied
     pub fn validate(&self, schema: &str) -> Result<(), Error> {
-        if self.is_allowed(schema) {
-            Ok(())
-        } else {
-            Err(Error::SchemaAccessDenied(schema.to_string()))
-        }
+        self.is_allowed(schema)
+            .ok_or_else(|| Error::SchemaAccessDenied(schema.to_string()))
     }
 
     /// Create a filter from configuration strings

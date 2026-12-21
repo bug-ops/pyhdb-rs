@@ -1,0 +1,134 @@
+name: Build wheels
+description: >-
+  Build the pyhdb_rs wheel set (cp312-abi3, cp314-cp314t, cp315-abi3.abi3t) for one target and fail
+  unless python/dist holds exactly the expected tags. The only place that declares the build
+  interpreters.
+
+inputs:
+  interpreters:
+    description: >-
+      Where the build interpreters come from. `host`: uv-managed installs on the runner (uv pinned
+      by mise). `image`: python3.X names inside the maturin docker image.
+    required: true
+  manylinux:
+    description: maturin-action `manylinux` value (`off` for builds that do not run in docker).
+    required: true
+  target:
+    description: Rust target triple; empty builds for the host.
+    required: false
+    default: ""
+  profile-args:
+    description: Extra maturin build arguments, e.g. `--release`.
+    required: false
+    default: ""
+  sccache:
+    description: Pass `sccache` to maturin-action (`true` or `false`).
+    required: false
+    default: "false"
+  python-versions:
+    description: Build interpreters, space separated; a `t` suffix selects the free-threaded build.
+    required: false
+    default: "3.12 3.14t 3.15"
+  expected-tags:
+    description: >-
+      Space separated `<python tag>-<abi tag>` set that python/dist must hold exactly. Shorten it in
+      a call site only with a comment naming the missing interpreter.
+    required: false
+    default: "cp312-abi3 cp314-cp314t cp315-abi3.abi3t"
+
+runs:
+  using: composite
+  steps:
+    - name: Check the interpreters input
+      shell: bash
+      env:
+        INTERPRETERS: ${{ inputs.interpreters }}
+      run: |
+        case "$INTERPRETERS" in
+          host | image) ;;
+          *) echo "::error::interpreters must be host or image, got '$INTERPRETERS'"; exit 1 ;;
+        esac
+    - uses: ./.github/actions/setup-mise # zizmor: ignore[self-repository]
+      if: inputs.interpreters == 'host'
+      with:
+        install-args: uv
+    - name: Resolve the build interpreters
+      id: resolve
+      shell: bash
+      env:
+        INTERPRETERS: ${{ inputs.interpreters }}
+        VERSIONS: ${{ inputs.python-versions }}
+      run: |
+        set -euo pipefail
+        if [ "$INTERPRETERS" = host ]; then
+          # The preference goes on the command line: the mise config sets
+          # UV_PYTHON_PREFERENCE=only-system and overrides a step-level value.
+          # shellcheck disable=SC2086 # word splitting of the version list is intended
+          uv python install --python-preference only-managed $VERSIONS
+        fi
+        n=0
+        # shellcheck disable=SC2086
+        for version in $VERSIONS; do
+          n=$((n + 1))
+          if [ "$INTERPRETERS" = host ]; then
+            path=$(uv python find --python-preference only-managed "$version")
+            echo "interpreter-$n=${path//\\//}" >> "$GITHUB_OUTPUT"
+          else
+            echo "interpreter-$n=python$version" >> "$GITHUB_OUTPUT"
+          fi
+        done
+        if [ "$n" -gt 3 ]; then
+          echo "::error::at most 3 python-versions are supported, got $n"
+          exit 1
+        fi
+    # One maturin run per interpreter: with a free-threaded interpreter in the same run, maturin
+    # builds the GIL interpreters version-specific (cp312-cp312) instead of abi3.
+    - name: Build wheel for the first interpreter
+      if: steps.resolve.outputs.interpreter-1 != ''
+      uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+      with:
+        working-directory: python
+        target: ${{ inputs.target }}
+        args: --out dist ${{ inputs.profile-args }} -i ${{ steps.resolve.outputs.interpreter-1 }}
+        manylinux: ${{ inputs.manylinux }}
+        sccache: ${{ inputs.sccache }}
+    - name: Build wheel for the second interpreter
+      if: steps.resolve.outputs.interpreter-2 != ''
+      uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+      with:
+        working-directory: python
+        target: ${{ inputs.target }}
+        args: --out dist ${{ inputs.profile-args }} -i ${{ steps.resolve.outputs.interpreter-2 }}
+        manylinux: ${{ inputs.manylinux }}
+        sccache: ${{ inputs.sccache }}
+    - name: Build wheel for the third interpreter
+      if: steps.resolve.outputs.interpreter-3 != ''
+      uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+      with:
+        working-directory: python
+        target: ${{ inputs.target }}
+        args: --out dist ${{ inputs.profile-args }} -i ${{ steps.resolve.outputs.interpreter-3 }}
+        manylinux: ${{ inputs.manylinux }}
+        sccache: ${{ inputs.sccache }}
+    - name: Check the wheel set
+      shell: bash
+      working-directory: python
+      env:
+        EXPECTED: ${{ inputs.expected-tags }}
+      run: |
+        set -euo pipefail
+        shopt -s nullglob
+        found=()
+        for wheel in dist/*.whl; do
+          name=$(basename "$wheel" .whl)
+          IFS=- read -ra parts <<< "$name"
+          count=${#parts[@]}
+          found+=("${parts[count-3]}-${parts[count-2]}")
+        done
+        got=$(printf '%s\n' "${found[@]:-}" | sort | tr '\n' ' ')
+        want=$(printf '%s\n' $EXPECTED | sort | tr '\n' ' ')
+        if [ "$got" != "$want" ]; then
+          echo "::error::wheel tags are [$got], expected exactly [$want]"
+          ls -l dist
+          exit 1
+        fi

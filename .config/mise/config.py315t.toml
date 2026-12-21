@@ -1,0 +1,8 @@
+# MISE_ENV=py315t: free-threaded Python 3.15 test leg. The interpreter is a uv-managed
+# install (its own +freethreaded name), not a mise Python, so it never shares an install
+# directory with the GIL build; the base [tools] python is only the bootstrap interpreter.
+[env]
+UV_PYTHON = "3.15t"
+UV_PYTHON_PREFERENCE = "only-managed"
+UV_NO_BUILD = "1"
+PY_EXTRA = "dev-ft"

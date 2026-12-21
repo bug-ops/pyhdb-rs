@@ -42,13 +42,13 @@ pytestmark = pytest.mark.skipif(
 class TestAsyncImports:
     """Test that async module imports correctly."""
 
-    def test_import_aio_module(self):
+    def test_import_aio_module(self) -> None:
         """Test importing the aio module."""
         from pyhdb_rs import aio
 
         assert hasattr(aio, "ASYNC_AVAILABLE")
 
-    def test_import_async_classes(self):
+    def test_import_async_classes(self) -> None:
         """Test importing async classes."""
         from pyhdb_rs.aio import (
             AsyncConnection,
@@ -64,7 +64,7 @@ class TestAsyncImports:
         assert PooledConnection is not None
         assert PoolStatus is not None
 
-    def test_async_available_flag(self):
+    def test_async_available_flag(self) -> None:
         """Test ASYNC_AVAILABLE flag."""
         from pyhdb_rs import ASYNC_AVAILABLE
         from pyhdb_rs.aio import ASYNC_AVAILABLE as AIO_ASYNC_AVAILABLE
@@ -85,12 +85,12 @@ class TestAsyncConnection:
     """
 
     @pytest.fixture
-    def hana_url(self):
+    def hana_url(self) -> str:
         """Get HANA connection URL from environment."""
         return os.environ["HANA_TEST_URI"]
 
     @pytest.mark.asyncio
-    async def test_connect_and_query(self, hana_url):
+    async def test_connect_and_query(self, hana_url: str) -> None:
         """Test basic async connection and query."""
         from pyhdb_rs.aio import connect
 
@@ -99,7 +99,7 @@ class TestAsyncConnection:
             assert reader is not None
 
     @pytest.mark.asyncio
-    async def test_cursor_execute(self, hana_url):
+    async def test_cursor_execute(self, hana_url: str) -> None:
         """Test async cursor execution."""
         from pyhdb_rs.aio import connect
 
@@ -110,7 +110,7 @@ class TestAsyncConnection:
             assert cursor.description is not None
 
     @pytest.mark.asyncio
-    async def test_execute_arrow(self, hana_url):
+    async def test_execute_arrow(self, hana_url: str) -> None:
         """Test async Arrow execution."""
         from pyhdb_rs.aio import connect
 
@@ -130,11 +130,11 @@ class TestAsyncPool:
     """
 
     @pytest.fixture
-    def hana_url(self):
+    def hana_url(self) -> str:
         """Get HANA connection URL from environment."""
         return os.environ["HANA_TEST_URI"]
 
-    def test_create_pool(self, hana_url):
+    def test_create_pool(self, hana_url: str) -> None:
         """Test pool creation."""
         from conftest import create_pool
 
@@ -143,7 +143,7 @@ class TestAsyncPool:
         assert pool.max_size == 5
 
     @pytest.mark.asyncio
-    async def test_pool_acquire_release(self, hana_url):
+    async def test_pool_acquire_release(self, hana_url: str) -> None:
         """Test acquiring and releasing connections from pool."""
         from conftest import create_pool
 
@@ -158,7 +158,7 @@ class TestAsyncPool:
         assert status.available >= 0
 
     @pytest.mark.asyncio
-    async def test_pool_status(self, hana_url):
+    async def test_pool_status(self, hana_url: str) -> None:
         """Test pool status reporting."""
         from conftest import create_pool
 

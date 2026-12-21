@@ -9,9 +9,10 @@ import pytest
 import pytest_asyncio
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import AsyncGenerator, Generator
 
     import pyhdb_rs
+    import pyhdb_rs.aio
 
 
 def get_test_uri() -> str | None:
@@ -77,7 +78,14 @@ def cursor(connection: pyhdb_rs.Connection) -> Generator[pyhdb_rs.Cursor, None, 
         cur.close()
 
 
-def create_pool(url: str, **kwargs):
+def create_pool(
+    url: str,
+    *,
+    max_size: int | None = None,
+    connection_timeout: int | None = None,
+    config: pyhdb_rs.ConnectionConfig | None = None,
+    tls_config: pyhdb_rs.TlsConfig | None = None,
+) -> pyhdb_rs.aio.ConnectionPool:
     """Helper function for tests to create connection pool using builder.
 
     This is a test helper that wraps ConnectionPoolBuilder for backward compatibility
@@ -87,14 +95,14 @@ def create_pool(url: str, **kwargs):
 
     builder = ConnectionPoolBuilder().url(url)
 
-    if "max_size" in kwargs:
-        builder = builder.max_size(kwargs["max_size"])
-    if "connection_timeout" in kwargs:
-        builder = builder.connection_timeout(kwargs["connection_timeout"])
-    if "config" in kwargs:
-        builder = builder.config(kwargs["config"])
-    if "tls_config" in kwargs:
-        builder = builder.tls(kwargs["tls_config"])
+    if max_size is not None:
+        builder = builder.max_size(max_size)
+    if connection_timeout is not None:
+        builder = builder.connection_timeout(connection_timeout)
+    if config is not None:
+        builder = builder.config(config)
+    if tls_config is not None:
+        builder = builder.tls(tls_config)
 
     return builder.build()
 
@@ -128,7 +136,9 @@ def sync_connection(hana_uri: str) -> Generator[pyhdb_rs.Connection, None, None]
 
 
 @pytest_asyncio.fixture
-async def async_connection(hana_uri: str):
+async def async_connection(
+    hana_uri: str,
+) -> AsyncGenerator[pyhdb_rs.aio.AsyncConnection, None]:
     """Create an async HANA connection for tests.
 
     Yields:
@@ -146,7 +156,9 @@ async def async_connection(hana_uri: str):
 
 
 @pytest_asyncio.fixture
-async def connection_pool(hana_uri: str):
+async def connection_pool(
+    hana_uri: str,
+) -> AsyncGenerator[pyhdb_rs.aio.ConnectionPool, None]:
     """Create a connection pool for tests.
 
     Yields:
@@ -162,7 +174,9 @@ async def connection_pool(hana_uri: str):
 
 
 @pytest_asyncio.fixture
-async def pooled_connection(connection_pool):
+async def pooled_connection(
+    connection_pool: pyhdb_rs.aio.ConnectionPool,
+) -> AsyncGenerator[pyhdb_rs.aio.PooledConnection, None]:
     """Create a pooled connection for tests.
 
     Yields:

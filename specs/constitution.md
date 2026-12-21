@@ -29,8 +29,8 @@ pyhdb-rs is a SAP HANA toolkit that needs no SAP client libraries: Arrow convers
 
 ## II. Technology
 
-- Rust edition 2024; MSRV is `rust-version` in the workspace `Cargo.toml` (1.96 at the time of writing)
-- Python 3.12+, PyO3 `abi3-py312`; Arrow exchange through the PyCapsule interface
+- Rust edition 2024; MSRV is `rust-version` in the workspace `Cargo.toml` (1.100 at the time of writing)
+- Python 3.12+, PyO3 `abi3-py312` (plus `abi3t-py315` and a `cp314t` wheel for free-threaded builds, see [[010-python-315-free-threaded/spec|010]]); Arrow exchange through the PyCapsule interface
 - Pooling with `deadpool`; MCP with `rmcp`
 
 ## III. Correctness (non-negotiable)

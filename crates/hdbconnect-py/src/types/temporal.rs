@@ -15,6 +15,8 @@
 use arrow_array::temporal_conversions::date32_to_datetime;
 use hdbconnect_arrow::HanaDate;
 
+use super::refusal::BindRefusal;
+
 /// Days from 0001-01-01 of the proleptic Gregorian calendar to 1970-01-01, plus the one that
 /// HANA adds so that raw 0 can stand for the empty date.
 const DAYDATE_RAW_OF_EPOCH: i32 = 719_165;
@@ -109,17 +111,17 @@ pub const fn longdate_raw(date: HanaDate, time: DayTicks) -> i64 {
 }
 
 /// `YYYY-MM-DD` of the proleptic Gregorian calendar, for character parameters.
-pub fn iso_date(date: HanaDate) -> Result<String, &'static str> {
+pub fn iso_date(date: HanaDate) -> Result<String, BindRefusal> {
     date32_to_datetime(date.days())
         .map(|datetime| datetime.date().to_string())
-        .ok_or("date is outside the years 0001 to 9999")
+        .ok_or(BindRefusal::DateOutOfRange)
 }
 
 /// `YYYY-MM-DDTHH:MM:SS[.FFFFFF[F]]` of the proleptic Gregorian calendar.
 ///
 /// The fraction is left out when zero and has six digits unless the value is finer than a
 /// microsecond, so a Python `datetime` reads back as its own `isoformat()`.
-pub fn iso_datetime(date: HanaDate, time: DayTicks) -> Result<String, &'static str> {
+pub fn iso_datetime(date: HanaDate, time: DayTicks) -> Result<String, BindRefusal> {
     let (hour, minute, second, microsecond) = time.clock();
     let fraction = time.ticks() % TICKS_PER_SECOND;
     let mut text = format!("{}T{hour:02}:{minute:02}:{second:02}", iso_date(date)?);

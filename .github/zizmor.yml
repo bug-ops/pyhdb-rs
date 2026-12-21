@@ -7,3 +7,4 @@ rules:
       - codspeed.yml
       - fuzz.yml
       - formal.yml
+      - release.yml

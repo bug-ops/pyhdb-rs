@@ -52,7 +52,7 @@ Dependency advisories SHALL fail CI unless an exception is recorded with a reaso
 
 ## NFR-COM-001
 
-Supported: Python 3.12, 3.13, 3.14; the workspace MSRV; Linux, macOS and Windows wheels. [NEEDS CLARIFICATION: minimum supported SAP HANA and HANA Cloud versions]
+Supported: Python 3.12, 3.13, 3.14, 3.15 and the free-threaded 3.14t and 3.15t (prebuilt wheels `cp312-abi3`, `cp314-cp314t`, `cp315-abi3.abi3t`; 3.13t is not supported, see [[010-python-315-free-threaded/spec|010]]); the workspace MSRV; Linux, macOS and Windows wheels. [NEEDS CLARIFICATION: minimum supported SAP HANA and HANA Cloud versions]
 
 ## NFR-MNT-001
 

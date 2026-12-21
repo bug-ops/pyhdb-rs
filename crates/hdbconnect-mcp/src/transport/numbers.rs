@@ -18,8 +18,8 @@ const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
 /// The error reply for `message`, or `None` if it may be passed on to the protocol layer.
 pub(super) fn inspect(message: &[u8]) -> Option<ServerJsonRpcMessage> {
     // The same preprocessing as rmcp applies, or a byte order mark would slip past the scan.
-    let message = message.strip_suffix(b"\r").unwrap_or(message);
-    let message = message.strip_prefix(UTF8_BOM).unwrap_or(message);
+    let message = message.trim_suffix(b"\r");
+    let message = message.trim_prefix(UTF8_BOM);
     match scan(message, is_exact) {
         Ok(Scan {
             inexact: Some(path),

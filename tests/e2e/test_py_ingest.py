@@ -14,6 +14,17 @@ if TYPE_CHECKING:
 INSERT = "INSERT INTO T VALUES (?, ?)"
 
 
+def _import_producers(build: str) -> str:
+    """Import the dataframe libraries a producer expression names, skipping when one is absent.
+
+    Polars has no free-threaded wheel, so the free-threaded legs run without it.
+    """
+    modules = [name for name in ("pandas", "polars") if name in build]
+    for name in modules:
+        pytest.importorskip(name)
+    return f"import {', '.join(modules)}" if modules else ""
+
+
 def _chunks(server: Server) -> list[int]:
     return [entry["parameter_rows"] for entry in server.executions()]
 
@@ -86,10 +97,11 @@ def test_integer_widths_and_large_unsigned(standin: Server) -> None:
     ],
 )
 def test_sync_and_async_cursors_accept_producers(standin: Server, build: str) -> None:
+    imports = _import_producers(build)
     run(
         standin.url,
         f"""
-        import pandas, polars
+        {imports}
         columns = {{"a": [1, 2, 3], "b": [4, 5, 6]}}
         columns = {{k: pa.array(v) for k, v in columns.items()}} if "pa." in {build!r} else columns
         data = {build}
@@ -313,10 +325,11 @@ def test_row_wise_numbers_reach_a_real_parameter(standin: Server) -> None:
     ],
 )
 def test_dictionary_columns_are_bound_as_values(standin: Server, build: str) -> None:
+    imports = _import_producers(build)
     run(
         standin.url,
         f"""
-        import pandas, polars
+        {imports}
         cur = pyhdb_rs.connect(URL).cursor()
         cur.executemany_arrow("INSERT INTO MIXPARAM VALUES (?)", {build})
         assert cur.rowcount == 3

@@ -1,5 +1,5 @@
 # Build stage (the toolchain must satisfy rust-version in Cargo.toml)
-FROM rust:1.96-bookworm@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663 AS builder
+FROM rust:1.100-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS builder
 WORKDIR /build
 
 COPY Cargo.toml Cargo.lock ./

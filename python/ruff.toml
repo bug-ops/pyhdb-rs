@@ -10,6 +10,8 @@ select = [
     "W",      # pycodestyle warnings
     "F",      # Pyflakes
     "I",      # isort
+    "N",      # pep8-naming
+    "ANN",    # flake8-annotations
     "B",      # flake8-bugbear
     "C4",     # flake8-comprehensions
     "UP",     # pyupgrade
@@ -24,9 +26,12 @@ ignore = [
     "B008",   # do not perform function calls in argument defaults
     "ARG001", # unused function argument
     "RUF022", # __all__ is not sorted (we use logical grouping)
+    "ANN401", # Any is required at dynamic DB-API boundaries
 ]
 
 [lint.per-file-ignores]
+"**/pyhdb_rs/dbapi.py" = ["N802"]    # DB-API 2.0 requires PascalCase constructor names
+"**/pyhdb_rs/_core.pyi" = ["N818"]  # DB-API 2.0 requires the exception name Warning
 "tests/**/*.py" = [
     "ARG",    # unused arguments in tests
     "S101",   # assert in tests

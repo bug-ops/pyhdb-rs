@@ -4,10 +4,11 @@
 
 use std::fmt::Display;
 
-use hdbconnect_arrow::{DecimalBindError, DecimalParameter, float_text_overflows};
+use hdbconnect_arrow::{DecimalParameter, float_text_overflows};
 use hdbconnect_async::{ParameterDescriptor, TypeId};
 
 use super::params::{BoundValue, SqlValue};
+use super::refusal::BindRefusal;
 use super::temporal::{
     DayTicks, daydate_raw, iso_date, iso_datetime, longdate_raw, seconddate_raw, secondtime_raw,
 };
@@ -79,7 +80,7 @@ impl Binding {
     }
 
     /// The value in the form the driver binds to the parameter.
-    pub(crate) fn bind(self, value: SqlValue) -> Result<BoundValue, &'static str> {
+    pub(crate) fn bind(self, value: SqlValue) -> Result<BoundValue, BindRefusal> {
         let converted = self.target.apply(value)?;
         let Some(decimal) = self.decimal else {
             return Ok(converted);
@@ -92,14 +93,14 @@ impl Binding {
 fn fit_decimal(
     parameter: DecimalParameter,
     value: &BoundValue,
-) -> Result<Option<BoundValue>, &'static str> {
+) -> Result<Option<BoundValue>, BindRefusal> {
     let fit = match value {
         BoundValue::Int(v) => parameter.check(&v.to_string()),
         BoundValue::String(text) => parameter.check(text),
         _ => return Ok(None),
     };
     fit.map(|fit| fit.replacement().map(BoundValue::String))
-        .map_err(DecimalBindError::reason)
+        .map_err(BindRefusal::from)
 }
 
 /// The kind of number a value or column holds, as far as binding rules care.
@@ -191,7 +192,7 @@ impl Target {
     }
 
     /// The value in the form the driver binds.
-    pub(crate) fn apply(self, value: SqlValue) -> Result<BoundValue, &'static str> {
+    pub(crate) fn apply(self, value: SqlValue) -> Result<BoundValue, BindRefusal> {
         match (self, value) {
             (Self::Double | Self::Real, SqlValue::Int(v)) => {
                 self.float(exact_double(i128::from(v))?)
@@ -240,7 +241,7 @@ impl Target {
         }
     }
 
-    fn float(self, double: f64) -> Result<BoundValue, &'static str> {
+    fn float(self, double: f64) -> Result<BoundValue, BindRefusal> {
         if self == Self::Real {
             exact_real(double).map(BoundValue::Real)
         } else {
@@ -250,20 +251,16 @@ impl Target {
 }
 
 /// The shortest text that reads back as the same float.
-fn decimal_text(value: impl Display, finite: bool) -> Result<BoundValue, &'static str> {
+fn decimal_text(value: impl Display, finite: bool) -> Result<BoundValue, BindRefusal> {
     if finite {
         Ok(BoundValue::String(value.to_string()))
     } else {
-        Err("NaN and infinity cannot be stored in a DECIMAL parameter")
+        Err(BindRefusal::NonFiniteDecimal)
     }
 }
 
-fn in_range(parameter: TypeId, text: &str) -> Result<(), &'static str> {
-    if float_text_overflows(parameter, text) {
-        Err("number is out of range for the floating-point parameter")
-    } else {
-        Ok(())
-    }
+fn in_range(parameter: TypeId, text: &str) -> Result<(), BindRefusal> {
+    (!float_text_overflows(parameter, text)).ok_or(BindRefusal::FloatOutOfRange)
 }
 
 #[expect(
@@ -279,12 +276,12 @@ const fn single(value: f64) -> f32 {
     clippy::cast_possible_truncation,
     reason = "the round trip detects any loss"
 )]
-const fn exact_double(value: i128) -> Result<f64, &'static str> {
+const fn exact_double(value: i128) -> Result<f64, BindRefusal> {
     let double = value as f64;
     if double as i128 == value {
         Ok(double)
     } else {
-        Err("integer cannot be stored exactly in a floating-point parameter")
+        Err(BindRefusal::InexactDouble)
     }
 }
 
@@ -292,12 +289,12 @@ const fn exact_double(value: i128) -> Result<f64, &'static str> {
     clippy::cast_possible_truncation,
     reason = "the round trip detects any loss"
 )]
-fn exact_real(value: f64) -> Result<f32, &'static str> {
+fn exact_real(value: f64) -> Result<f32, BindRefusal> {
     let real = value as f32;
     if value.is_nan() || f64::from(real).to_bits() == value.to_bits() {
         Ok(real)
     } else {
-        Err("number cannot be stored exactly in a REAL parameter")
+        Err(BindRefusal::InexactReal)
     }
 }
 

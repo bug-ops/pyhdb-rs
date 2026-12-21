@@ -71,16 +71,6 @@ impl PyCursorHoldability {
     const fn none_alias() -> Self {
         Self::None
     }
-
-    #[expect(clippy::trivially_copy_pass_by_ref, reason = "Python method")]
-    fn __repr__(&self) -> String {
-        match self {
-            Self::None => "CursorHoldability.None".to_string(),
-            Self::Commit => "CursorHoldability.Commit".to_string(),
-            Self::Rollback => "CursorHoldability.Rollback".to_string(),
-            Self::CommitAndRollback => "CursorHoldability.CommitAndRollback".to_string(),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -97,22 +87,25 @@ mod tests {
 
     #[test]
     fn test_cursor_holdability_repr() {
-        assert_eq!(
-            PyCursorHoldability::None.__repr__(),
-            "CursorHoldability.None"
-        );
-        assert_eq!(
-            PyCursorHoldability::Commit.__repr__(),
-            "CursorHoldability.Commit"
-        );
-        assert_eq!(
-            PyCursorHoldability::Rollback.__repr__(),
-            "CursorHoldability.Rollback"
-        );
-        assert_eq!(
-            PyCursorHoldability::CommitAndRollback.__repr__(),
-            "CursorHoldability.CommitAndRollback"
-        );
+        Python::initialize();
+        Python::attach(|py| {
+            for (holdability, expected) in [
+                (PyCursorHoldability::None, "CursorHoldability.None"),
+                (PyCursorHoldability::Commit, "CursorHoldability.Commit"),
+                (PyCursorHoldability::Rollback, "CursorHoldability.Rollback"),
+                (
+                    PyCursorHoldability::CommitAndRollback,
+                    "CursorHoldability.CommitAndRollback",
+                ),
+            ] {
+                let repr = Bound::new(py, holdability)
+                    .unwrap()
+                    .as_any()
+                    .repr()
+                    .unwrap();
+                assert_eq!(repr.to_str().unwrap(), expected);
+            }
+        });
     }
 
     #[test]

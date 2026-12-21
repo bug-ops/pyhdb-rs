@@ -30,7 +30,7 @@ This project adheres to the Contributor Covenant code of conduct. By participati
 
 ### Prerequisites
 
-- Rust 1.96+ (see `rust-version` in Cargo.toml for MSRV)
+- Rust 1.100+ (see `rust-version` in Cargo.toml for MSRV)
 - [mise](https://mise.jdx.dev) installs the pinned Python, uv, cargo-nextest, cargo-deny, cargo-llvm-cov and zizmor from `.config/mise/` (locked per platform) and runs the project tasks (`mise tasks`)
 - maturin, ruff, mypy and pytest are pinned in `python/uv.lock` and run through uv
 
@@ -58,6 +58,19 @@ source .venv/bin/activate  # On Windows: .venv\Scripts\activate
 # Build the Python extension in development mode
 maturin develop
 ```
+
+### Free-threaded Python
+
+Free-threaded interpreters (3.14t, 3.15t) cannot install polars, which ships no free-threaded wheel. Use the `dev-ft` extra, which is `dev` without polars and nbqa:
+
+```bash
+cd python
+UV_PYTHON=3.15t uv sync --locked --extra dev-ft --no-install-project --no-build
+```
+
+`--no-build` makes a missing free-threaded wheel an error instead of a source build. The mise environments `py314t` and `py315t` set `UV_PYTHON` and use a uv-managed interpreter; `MISE_ENV=py315t mise run test:python` runs the Python tests on it. The nbqa notebook lint runs on 3.12 with `dev`.
+
+Python 3.13t is not supported: PyO3 0.30 builds free-threaded extensions for 3.14 and later only.
 
 ### Building
 
@@ -230,7 +243,7 @@ The approved statements in `formal/Hdb/Spec/` and the definitions they rely on i
    mise run deny
    ```
 
-   `mise run ci` runs the `CI Gate` checks in order: formatting, clippy, ruff and mypy, the workflow audit, Rust tests, the MSRV check, the wheel build, Python tests, the stub check and the end-to-end tests. The MCP Docker image and the Python 3.13 and 3.14 legs run only in CI (set `MISE_ENV=py313` or `MISE_ENV=py314` to run the Python tasks, for example `MISE_ENV=py313 mise run test:python`, on that interpreter). No task needs a HANA instance: the end-to-end tests use the in-repository stand-in, and Python tests that need a live database skip themselves when `HANA_TEST_URI` is unset.
+   `mise run ci` runs the `CI Gate` checks in order: formatting, clippy, ruff and mypy, the workflow audit, Rust tests, the MSRV check, the wheel build, Python tests, the stub check and the end-to-end tests. The MCP Docker image and the Python 3.13, 3.14, 3.14t, 3.15 and 3.15t legs run only in CI (set `MISE_ENV=py313`, `py314`, `py314t`, `py315` or `py315t` to run the Python tasks, for example `MISE_ENV=py315 mise run test:python`, on that interpreter). No task needs a HANA instance: the end-to-end tests use the in-repository stand-in, and Python tests that need a live database skip themselves when `HANA_TEST_URI` is unset.
 
 4. **Update documentation**: If your changes affect the public API, update the relevant documentation
 
@@ -248,7 +261,7 @@ The approved statements in `formal/Hdb/Spec/` and the definitions they rely on i
 - Ensure all CI checks pass
 - Add a `CHANGELOG.md` entry, and mark breaking changes
 
-CI requires the `CI Gate` check. It covers formatting, clippy, ruff, Rust tests on Linux, macOS and Windows, Python 3.12 to 3.14 tests with a type stub check, both end-to-end jobs, the MCP Docker image, the MSRV build and a `zizmor` workflow audit. `cargo deny` and dependency review run in a separate workflow. Documentation-only changes skip most build and test jobs.
+CI requires the `CI Gate` check. It covers formatting, clippy, ruff, Rust tests on Linux, macOS and Windows, Python 3.12 to 3.15 tests (including free-threaded 3.14t and 3.15t) with a type stub check, both end-to-end jobs, the MCP Docker image, the MSRV build and a `zizmor` workflow audit. `cargo deny` and dependency review run in a separate workflow. Documentation-only changes skip most build and test jobs.
 
 Pin GitHub Actions to a full commit SHA with the version in a trailing comment.
 - Respond to review comments promptly

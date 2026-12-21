@@ -19,6 +19,22 @@ actions and every `mise run <task>` transitively (depends, depends_post, wait_fo
 An unresolved task fails. The script first checks itself: every forbidden sample
 below must be reported and the clean sample must pass.
 
+Limits. The scan is a heuristic over command text; a complete scan is undecidable.
+This is a contributor guardrail, not a trust boundary (a PR can edit this script).
+These forms are not seen:
+
+* scripts that a step or task calls (`bash scripts/build.sh`, `python tool.py`,
+  `./x.sh`): their bodies are not opened, so a `lake build` inside is missed;
+* commands assembled at run time (`eval`, `$(...)`, `sh -c "$CMD"`, text built from
+  files or downloads);
+* shell variable and quoting tricks (`L=lake; $L build`, `l""ake`, aliases, functions);
+* binaries reached through a path the rules do not name (path-qualified forms such as
+  `~/.elan/bin/lake` are caught only by the path-qualified rule).
+
+Decision: repository scripts that steps or tasks run are not followed, not even one
+level deep. A partial descent gives false assurance (the next level stays invisible),
+so review of such scripts is the backstop.
+
 Usage: check-formal-isolation.py [--repo-root DIR]
 Exit status: 0 when both jobs pass, 1 on a violation, 2 on a usage or parse error.
 """

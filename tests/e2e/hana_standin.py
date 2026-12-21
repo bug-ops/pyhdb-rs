@@ -183,7 +183,7 @@ class Request:
         return self.parts[kind][1]
 
 
-class CloseSession(Exception):
+class CloseSessionError(Exception):
     """The stand-in ends the TCP connection."""
 
 
@@ -814,7 +814,7 @@ class Session:
         size = struct.unpack("<I", request.body(PartKind.FETCH_SIZE))[0]
         cursor = self.cursors[cursor_id]
         if cursor.drop_on_fetch:
-            raise CloseSession
+            raise CloseSessionError
         if cursor.fail_on_fetch:
             raise ServerError(4, "stand-in: out of memory during fetch")
         chunk, cursor.rows = cursor.rows[:size], cursor.rows[size:]
@@ -884,7 +884,7 @@ class Session:
         if match := re.search(r"SLEEP_(\d+)", upper):
             await asyncio.sleep(int(match.group(1)) / 1000)
         if "DROP_CONN" in upper:
-            raise CloseSession
+            raise CloseSessionError
         self._check_statement(sql)
         # The driver sends a commit as a statement.
         if self.fail_commit and upper == "COMMIT":
@@ -977,7 +977,7 @@ class StandIn:
         self.writers.add(writer)
         try:
             await self._serve(session, reader, writer)
-        except (asyncio.IncompleteReadError, ConnectionError, CloseSession):
+        except (asyncio.IncompleteReadError, ConnectionError, CloseSessionError):
             pass
         except Exception as error:
             self.log.write(session=session.session_id, event="standin-error", error=repr(error))

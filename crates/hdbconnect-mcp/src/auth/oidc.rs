@@ -54,6 +54,7 @@ pub struct OidcConfig {
     pub clock_skew: Duration,
     /// Nonce verification mode
     pub verify_nonce: bool,
+    signature_policy: SignaturePolicy,
 }
 
 impl OidcConfig {
@@ -72,6 +73,7 @@ impl OidcConfig {
             audience: vec![],
             clock_skew: Duration::from_mins(1),
             verify_nonce: false,
+            signature_policy: SignaturePolicy::AnySupported,
         })
     }
 
@@ -96,6 +98,31 @@ impl OidcConfig {
         self
     }
 
+    /// Accept only tokens signed with algorithms allowed by `policy`.
+    ///
+    /// The default is [`SignaturePolicy::AnySupported`]. Choose
+    /// [`SignaturePolicy::QuantumResistantOnly`] to refuse every classical signature
+    /// (RS256, ES256, ...) before any key is looked up.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hdbconnect_mcp::{OidcConfig, SignaturePolicy};
+    ///
+    /// let config = OidcConfig::new("https://idp.example.com", "client")?
+    ///     .with_signature_policy(SignaturePolicy::QuantumResistantOnly);
+    /// assert_eq!(
+    ///     config.to_jwt_config().signature_policy,
+    ///     SignaturePolicy::QuantumResistantOnly
+    /// );
+    /// # Ok::<(), hdbconnect_mcp::AuthError>(())
+    /// ```
+    #[must_use]
+    pub const fn with_signature_policy(mut self, policy: SignaturePolicy) -> Self {
+        self.signature_policy = policy;
+        self
+    }
+
     /// Convert to `JwtConfig` for use with `JwtValidator`
     #[must_use]
     pub fn to_jwt_config(&self) -> JwtConfig {
@@ -107,7 +134,7 @@ impl OidcConfig {
             hs_secret: None,
             jwks_cache_ttl: Duration::from_hours(1),
             jwks_refresh_interval: Duration::from_mins(5),
-            signature_policy: SignaturePolicy::AnySupported,
+            signature_policy: self.signature_policy,
         }
     }
 }

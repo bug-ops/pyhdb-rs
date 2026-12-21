@@ -38,7 +38,7 @@ hdbconnect_async = { workspace = true }
 lru = { workspace = true }
 parking_lot = { workspace = true }
 percent-encoding = { workspace = true }
-pyo3 = { workspace = true, features = ["abi3-py312", "generate-import-lib"] }
+pyo3 = { workspace = true, features = ["abi3-py312", "abi3t-py315", "generate-import-lib"] }
 pyo3-arrow = { workspace = true }
 pyo3-async-runtimes = { workspace = true, optional = true, features = ["tokio-runtime"] }
 rustls = { workspace = true, features = ["aws-lc-rs", "prefer-post-quantum"] }
