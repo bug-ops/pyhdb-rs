@@ -10,12 +10,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Breaking Changes
 
 - **`pyhdb-rs`**
-  - The `benchmark` extra is renamed to `bench` (adds maturin and pytest-asyncio) (#410)
+  - The `benchmark` extra is renamed to `bench` (adds maturin and pytest-asyncio) (#413)
 
 ### Changed
 
 - **CI**
-  - Tool versions and local tasks come from mise (`.config/mise/`, `mise run ci`); workflows drop `setup-python`/`setup-uv` and unpinned `pip install`, CodSpeed installs from `uv.lock`, actionlint joins workflow linting (#410)
+  - Tool versions and local tasks come from mise (`.config/mise/`, `mise run ci`); workflows drop `setup-python`/`setup-uv` and unpinned `pip install`, CodSpeed installs from `uv.lock`, actionlint joins workflow linting (#413)
 
 ## [0.6.0] - 2026-12-08
 
