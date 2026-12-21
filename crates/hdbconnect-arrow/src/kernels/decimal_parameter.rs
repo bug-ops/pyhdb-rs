@@ -207,6 +207,8 @@ pub fn fit_floating(number: &BigDecimal) -> Result<DecimalFit, DecimalBindError>
             DecimalFit::Zero
         });
     }
+    // Prune, not a rule: a leading exponent outside this range ends out of range below anyway, so
+    // this only skips the work. Guarded by `fit_floating_prunes.rs` (removal panics or times out).
     // The exponent of the leading digit; the wire exponent is at most 34 below it.
     let leading = i128::from(number.digits()) - 1 - scale;
     let reachable = *EXPONENTS.start()..=*EXPONENTS.end() + i128::from(MANTISSA_DIGITS);
@@ -214,6 +216,8 @@ pub fn fit_floating(number: &BigDecimal) -> Result<DecimalFit, DecimalBindError>
         return Err(DecimalBindError::OutOfRange);
     }
     let number = number.normalized();
+    // Prune: the loop below reaches the same scale from any start above it, but would take one step
+    // per surplus digit; starting at the cut keeps huge mantissas fast.
     let excess = number.digits().saturating_sub(MANTISSA_DIGITS);
     let mut scale = number.fractional_digit_count()
         - i64::try_from(excess).map_err(|_| DecimalBindError::OutOfRange)?;

@@ -1,3 +1,7 @@
 [build]
 # Warnings fail local builds as they do in CI; override with `--config build.warnings="warn"`.
 warnings = "deny"
+
+[registry]
+# Matches the Dependabot cooldown; urgent fixes: CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo update <crate> --precise <version>.
+global-min-publish-age = "7 days"
