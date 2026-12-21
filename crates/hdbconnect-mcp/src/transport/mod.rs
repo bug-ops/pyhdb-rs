@@ -49,7 +49,7 @@ pub async fn run_transport(
         }
     });
     let served = match config.transport.mode {
-        TransportMode::Stdio => run_stdio(handler, stop).await,
+        TransportMode::Stdio => Box::pin(run_stdio(handler, stop)).await,
         #[cfg(feature = "http")]
         TransportMode::Http => {
             http::run_http(
@@ -89,23 +89,22 @@ async fn run_stdio(handler: ServerHandler, shutdown: CancellationToken) -> Resul
     let serving = async {
         let (input, output) = stdio();
         let transport = ScreenedTransport::new(input, output);
-        let server = match handler
+        let waited = match handler
             .serve_with_ct(transport, shutdown.child_token())
             .await
         {
-            Ok(server) => server,
+            Ok(server) => server.waiting().await,
             Err(_) if shutdown.is_cancelled() => return Ok(()),
             Err(e) => {
                 return Err(TransportError::StdioStart(Cause::new(e)).into());
             }
         };
-        server
-            .waiting()
-            .await
-            .map_err(|e| TransportError::Stdio(Cause::new(e)))?;
+        waited.map_err(|e| TransportError::Stdio(Cause::new(e)))?;
         Ok(())
     };
-    within_grace(&shutdown, serving).await.unwrap_or(Ok(()))
+    Box::pin(within_grace(&shutdown, serving))
+        .await
+        .unwrap_or(Ok(()))
 }
 
 #[cfg(test)]
