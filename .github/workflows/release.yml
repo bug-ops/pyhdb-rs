@@ -15,53 +15,61 @@ jobs:
   build-wheels:
     name: Build wheels (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         include:
+          # interpreters: image = python3.X of the maturin docker image, host = uv-managed
+          # installs on the runner. Every target builds the full wheel set (cp312-abi3,
+          # cp314-cp314t, cp315-abi3.abi3t); a row that cannot must carry an explicit
+          # expected-tags with a comment naming the missing interpreter.
           # Linux glibc
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             manylinux: auto
+            interpreters: image
           - os: ubuntu-latest
             target: aarch64-unknown-linux-gnu
             manylinux: auto
+            interpreters: image
           # Linux musl (Alpine, static builds)
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
             manylinux: musllinux_1_2
+            interpreters: image
           - os: ubuntu-latest
             target: aarch64-unknown-linux-musl
             manylinux: musllinux_1_2
+            interpreters: image
           # macOS x86_64 (cross-compile on ARM64 runner)
           - os: macos-latest
             target: x86_64-apple-darwin
-            manylinux: auto
+            manylinux: "off"
+            interpreters: host
           # macOS ARM64
           - os: macos-latest
             target: aarch64-apple-darwin
-            manylinux: auto
+            manylinux: "off"
+            interpreters: host
           # Windows x86_64
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            manylinux: auto
+            manylinux: "off"
+            interpreters: host
           # NOTE: aarch64-pc-windows-msvc disabled until upstream deps
           # (advapi32-sys, username) support Windows ARM64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - name: Build wheels
+        uses: ./.github/actions/build-wheels
         with:
-          python-version: "3.12"
-      - name: Build wheel
-        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
-        with:
-          working-directory: python
+          interpreters: ${{ matrix.interpreters }}
           target: ${{ matrix.target }}
-          args: --release --out dist
           manylinux: ${{ matrix.manylinux }}
+          profile-args: --release
         env:
           # The manylinux2014-cross aarch64 gcc does not predefine __ARM_ARCH, which the
           # assembly built by aws-lc-sys may require.
@@ -74,6 +82,7 @@ jobs:
         with:
           name: wheels-${{ matrix.target }}
           path: python/dist/*.whl
+          if-no-files-found: error
           retention-days: 3
 
   build-sdist:

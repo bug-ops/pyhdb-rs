@@ -97,7 +97,7 @@ description = "Build the wheel into python/dist (PY_EXTRA selects the uv extra, 
 dir = "{{config_root}}/python"
 run = [
   'uv sync --locked --inexact --extra "${PY_EXTRA:-dev}" --no-install-project',
-  "uv run --no-sync maturin build --out dist",
+  'uv run --no-sync maturin build -i "$(uv python find "$UV_PYTHON")" --out dist',
 ]
 
 [tasks."py:install-wheel"]

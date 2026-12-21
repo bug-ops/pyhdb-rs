@@ -203,26 +203,24 @@ jobs:
           RUSTC_WRAPPER: ${{ runner.os != 'Windows' && 'sccache' || '' }}
           SCCACHE_GHA_ENABLED: "true"
 
-  # Build wheels for testing (one per OS, abi3 compatible with all Python versions)
+  # Build wheels for testing (one set per OS: cp312-abi3, cp314-cp314t and cp315-abi3.abi3t;
+  # each test leg installs the wheel its interpreter selects)
   # Ubuntu builds separately for fast test startup
   build-test-wheel-ubuntu:
     name: Build test wheel (ubuntu-latest)
     needs: [lint-rust-fmt, lint-rust-clippy, lint-python]
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/setup-mise
+      - name: Build wheels (dev build for fast testing)
+        uses: ./.github/actions/build-wheels
         with:
-          install-args: python
-      - name: Build wheel (dev build for fast testing)
-        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
-        with:
-          working-directory: python
-          args: --out dist
-          sccache: true
+          interpreters: host
+          manylinux: "off"
+          sccache: "true"
         env:
           SCCACHE_GHA_ENABLED: "true"
       - name: Upload wheel
@@ -230,6 +228,7 @@ jobs:
         with:
           name: test-wheel-ubuntu-latest
           path: python/dist/*.whl
+          if-no-files-found: error
           retention-days: 1
 
   # Other platforms build together
@@ -237,7 +236,7 @@ jobs:
     name: Build test wheel (${{ matrix.os }})
     needs: [lint-rust-fmt, lint-rust-clippy, lint-python]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -246,15 +245,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/setup-mise
+      - name: Build wheels (dev build for fast testing)
+        uses: ./.github/actions/build-wheels
         with:
-          install-args: python
-      - name: Build wheel (dev build for fast testing)
-        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
-        with:
-          working-directory: python
-          args: --out dist
-          sccache: true
+          interpreters: host
+          manylinux: "off"
+          sccache: "true"
         env:
           SCCACHE_GHA_ENABLED: "true"
       - name: Upload wheel
@@ -274,17 +270,46 @@ jobs:
       fail-fast: false
       matrix:
         # python-version is the label; mise-env selects .config/mise/config.<env>.toml
-        # (empty = default 3.12), the single source of the interpreter version.
+        # (empty = default 3.12). GIL test interpreters come from mise; free-threaded test
+        # interpreters (`t`) and the build interpreters come from uv, whose version mise pins.
+        # wheel-tag is the wheel that interpreter must install, extra the uv extra
+        # (dev-ft has no polars: it has no free-threaded wheel). Keep this list identical to the
+        # one in test-python.
         include:
           - python-version: "3.12"
             mise-env: ""
+            wheel-tag: cp312-abi3
+            gil-disabled: "0"
+            extra: dev
           - python-version: "3.13"
             mise-env: py313
+            wheel-tag: cp312-abi3
+            gil-disabled: "0"
+            extra: dev
           - python-version: "3.14"
             mise-env: py314
+            wheel-tag: cp312-abi3
+            gil-disabled: "0"
+            extra: dev
+          - python-version: "3.14t"
+            mise-env: py314t
+            wheel-tag: cp314-cp314t
+            gil-disabled: "1"
+            extra: dev-ft
+          - python-version: "3.15"
+            mise-env: py315
+            wheel-tag: cp315-abi3.abi3t
+            gil-disabled: "0"
+            extra: dev
+          - python-version: "3.15t"
+            mise-env: py315t
+            wheel-tag: cp315-abi3.abi3t
+            gil-disabled: "1"
+            extra: dev-ft
     env:
       # Import the installed wheel, not the source package in the cwd.
       PYTHONSAFEPATH: "1"
+      PY_EXTRA: ${{ matrix.extra }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -293,11 +318,6 @@ jobs:
         with:
           install-args: python uv
           mise-env: ${{ matrix.mise-env }}
-      - name: Check the interpreter matches the matrix
-        shell: bash
-        env:
-          EXPECTED: ${{ matrix.python-version }}
-        run: mise exec -- python -c 'import os, sys; v = f"{sys.version_info[0]}.{sys.version_info[1]}"; assert v == os.environ["EXPECTED"], v'
       - name: Download wheel
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -305,8 +325,16 @@ jobs:
           path: python/dist
       - name: Install dependencies and wheel
         run: mise run py:install-wheel
+      - name: Check the interpreter and wheel match the matrix
+        shell: bash
+        working-directory: python
+        env:
+          EXPECTED_VERSION: ${{ matrix.python-version }}
+          EXPECTED_TAG: ${{ matrix.wheel-tag }}
+          EXPECTED_GIL_DISABLED: ${{ matrix.gil-disabled }}
+        run: mise exec -- uv run --no-sync python ../.github/scripts/check-wheel-leg.py
       - name: Check type stubs against the wheel
-        if: matrix.python-version == '3.12'
+        if: contains(fromJSON('["3.12", "3.15", "3.15t"]'), matrix.python-version)
         run: mise run test:stubtest
       - name: Run tests with coverage
         if: matrix.python-version == '3.12'
@@ -333,17 +361,43 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-latest, windows-latest]
-        python-version: ["3.12", "3.13", "3.14"]
+        python-version: ["3.12", "3.13", "3.14", "3.14t", "3.15", "3.15t"]
+        # Same legs as test-python-ubuntu; edit both together.
         include:
           - python-version: "3.12"
             mise-env: ""
+            wheel-tag: cp312-abi3
+            gil-disabled: "0"
+            extra: dev
           - python-version: "3.13"
             mise-env: py313
+            wheel-tag: cp312-abi3
+            gil-disabled: "0"
+            extra: dev
           - python-version: "3.14"
             mise-env: py314
+            wheel-tag: cp312-abi3
+            gil-disabled: "0"
+            extra: dev
+          - python-version: "3.14t"
+            mise-env: py314t
+            wheel-tag: cp314-cp314t
+            gil-disabled: "1"
+            extra: dev-ft
+          - python-version: "3.15"
+            mise-env: py315
+            wheel-tag: cp315-abi3.abi3t
+            gil-disabled: "0"
+            extra: dev
+          - python-version: "3.15t"
+            mise-env: py315t
+            wheel-tag: cp315-abi3.abi3t
+            gil-disabled: "1"
+            extra: dev-ft
     env:
       # Import the installed wheel, not the source package in the cwd.
       PYTHONSAFEPATH: "1"
+      PY_EXTRA: ${{ matrix.extra }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -352,11 +406,6 @@ jobs:
         with:
           install-args: python uv
           mise-env: ${{ matrix.mise-env }}
-      - name: Check the interpreter matches the matrix
-        shell: bash
-        env:
-          EXPECTED: ${{ matrix.python-version }}
-        run: mise exec -- python -c 'import os, sys; v = f"{sys.version_info[0]}.{sys.version_info[1]}"; assert v == os.environ["EXPECTED"], v'
       - name: Download wheel
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -364,6 +413,14 @@ jobs:
           path: python/dist
       - name: Install dependencies and wheel
         run: mise run py:install-wheel
+      - name: Check the interpreter and wheel match the matrix
+        shell: bash
+        working-directory: python
+        env:
+          EXPECTED_VERSION: ${{ matrix.python-version }}
+          EXPECTED_TAG: ${{ matrix.wheel-tag }}
+          EXPECTED_GIL_DISABLED: ${{ matrix.gil-disabled }}
+        run: mise exec -- uv run --no-sync python ../.github/scripts/check-wheel-leg.py
       - name: Run tests
         run: mise run test:python
 
@@ -372,43 +429,56 @@ jobs:
     name: Build cross wheels (${{ matrix.target }})
     needs: [test-rust]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
+        # interpreters: image = python3.X of the maturin docker image, host = uv-managed
+        # installs on the runner. Every row builds the full wheel set unless it carries an
+        # explicit expected-tags with a comment naming the missing interpreter.
         include:
+          # Linux glibc
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            manylinux: auto
+            interpreters: image
           # Cross-compiled Linux aarch64
           - os: ubuntu-latest
             target: aarch64-unknown-linux-gnu
             manylinux: auto
+            interpreters: image
           # Linux musl (Alpine, static builds)
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
             manylinux: musllinux_1_2
+            interpreters: image
           - os: ubuntu-latest
             target: aarch64-unknown-linux-musl
             manylinux: musllinux_1_2
+            interpreters: image
+          # macOS x86_64 (cross-compile on ARM64 runner)
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            manylinux: "off"
+            interpreters: host
           # macOS Apple Silicon
           - os: macos-latest
             target: aarch64-apple-darwin
-            manylinux: auto
+            manylinux: "off"
+            interpreters: host
           # NOTE: aarch64-pc-windows-msvc disabled until upstream deps
           # (advapi32-sys, username) support Windows ARM64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/setup-mise
+      - name: Build wheels (dev build for cross-platform validation)
+        uses: ./.github/actions/build-wheels
         with:
-          install-args: python
-      - name: Build wheel (dev build for cross-platform validation)
-        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
-        with:
-          working-directory: python
+          interpreters: ${{ matrix.interpreters }}
           target: ${{ matrix.target }}
-          args: --out dist
           manylinux: ${{ matrix.manylinux }}
-          sccache: true
+          sccache: "true"
         env:
           SCCACHE_GHA_ENABLED: "true"
           # The manylinux2014-cross aarch64 gcc does not predefine __ARM_ARCH, which the
@@ -422,6 +492,7 @@ jobs:
         with:
           name: wheels-cross-${{ matrix.target }}
           path: python/dist/*.whl
+          if-no-files-found: error
           retention-days: 3
 
   # Collect all wheels (native x86_64 from tests + cross-compiled)
@@ -497,9 +568,9 @@ jobs:
         env:
           REQUIRE_MLDSA_TLS: "1"
 
-  # Release-profile wheel, as published; interpreter-exit races only show up when repeated.
-  e2e-release:
-    name: E2E (release wheel)
+  # Release-profile wheels, as published, built once for every e2e-release leg.
+  build-release-wheels:
+    name: Build release wheels (ubuntu-latest)
     needs: [lint-rust-fmt, lint-rust-clippy, lint-python]
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -507,21 +578,80 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # The default 3.12 interpreter is intended here: CPython < 3.14 ends late threads
-      # with pthread_exit during finalization, which this job exercises.
+      - name: Build release wheels
+        uses: ./.github/actions/build-wheels
+        with:
+          interpreters: host
+          manylinux: "off"
+          profile-args: --release
+          sccache: "true"
+        env:
+          SCCACHE_GHA_ENABLED: "true"
+      - name: Upload wheels
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-wheels-ubuntu-latest
+          path: python/dist/*.whl
+          if-no-files-found: error
+          retention-days: 1
+
+  # Interpreter-exit races only show up when repeated. 3.12 is the interpreter where
+  # CPython < 3.14 ends late threads with pthread_exit during finalization; the others cover
+  # the newest and the free-threaded builds.
+  e2e-release:
+    name: E2E (release wheel, Python ${{ matrix.python-version }})
+    needs: [build-release-wheels]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python-version: "3.12"
+            mise-env: ""
+            wheel-tag: cp312-abi3
+            gil-disabled: "0"
+            extra: dev
+          - python-version: "3.14t"
+            mise-env: py314t
+            wheel-tag: cp314-cp314t
+            gil-disabled: "1"
+            extra: dev-ft
+          - python-version: "3.15"
+            mise-env: py315
+            wheel-tag: cp315-abi3.abi3t
+            gil-disabled: "0"
+            extra: dev
+          - python-version: "3.15t"
+            mise-env: py315t
+            wheel-tag: cp315-abi3.abi3t
+            gil-disabled: "1"
+            extra: dev-ft
+    env:
+      PY_EXTRA: ${{ matrix.extra }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/setup-mise
         with:
           install-args: python uv
-      - name: Build release wheel
-        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+          mise-env: ${{ matrix.mise-env }}
+      - name: Download wheels
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          working-directory: python
-          args: --release --out dist
-          sccache: true
-        env:
-          SCCACHE_GHA_ENABLED: "true"
+          name: release-wheels-ubuntu-latest
+          path: python/dist
       - name: Install dependencies and wheel
         run: mise run py:install-wheel
+      - name: Check the interpreter and wheel match the matrix
+        shell: bash
+        working-directory: python
+        env:
+          EXPECTED_VERSION: ${{ matrix.python-version }}
+          EXPECTED_TAG: ${{ matrix.wheel-tag }}
+          EXPECTED_GIL_DISABLED: ${{ matrix.gil-disabled }}
+        run: mise exec -- uv run --no-sync python ../.github/scripts/check-wheel-leg.py
       - name: Run wheel end-to-end tests
         run: mise run test:e2e -- --ignore-glob='*test_mcp*'
       - name: Repeat interpreter-exit tests
@@ -732,6 +862,7 @@ jobs:
       - test-python-ubuntu
       - test-python
       - e2e
+      - build-release-wheels
       - e2e-release
       - test-rust-py
       - docker-mcp

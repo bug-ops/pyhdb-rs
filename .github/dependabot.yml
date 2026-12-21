@@ -43,6 +43,7 @@ updates:
     directories:
       - "/"
       - "/.github/actions/setup-mise"
+      - "/.github/actions/build-wheels"
     schedule:
       interval: weekly
       day: monday
