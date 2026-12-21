@@ -107,7 +107,13 @@ description = "Build the MCP server binary used by the end-to-end tests"
 run = "cargo build -p hdbconnect-mcp --all-features"
 
 [tasks."test:e2e"]
-description = "End-to-end tests against the HANA stand-in (extra args after --)"
+description = "End-to-end tests against the HANA stand-in; MCP tests skip without HDB_MCP_BIN (extra args after --)"
+dir = "{{config_root}}/python"
+env = { PYTHONSAFEPATH = "1" }
+run = "uv run --no-sync pytest ../tests/e2e"
+
+[tasks."test:e2e-mcp"]
+description = "End-to-end tests including the MCP server built by build:mcp (extra args after --)"
 dir = "{{config_root}}/python"
 env = { PYTHONSAFEPATH = "1", HDB_MCP_BIN = "{{config_root}}/target/debug/hdbconnect-mcp" }
 run = "uv run --no-sync pytest ../tests/e2e"
@@ -138,5 +144,5 @@ run = [
   { task = "test:python" },
   { task = "test:stubtest" },
   { task = "build:mcp" },
-  { task = "test:e2e" },
+  { task = "test:e2e-mcp" },
 ]

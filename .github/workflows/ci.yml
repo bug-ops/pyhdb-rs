@@ -460,7 +460,7 @@ jobs:
         run: mise run py:install-wheel
       - name: Run end-to-end tests
         # Test the downloaded wheel: no rebuild, and no source package from the cwd.
-        run: mise run test:e2e
+        run: mise run test:e2e-mcp
         env:
           REQUIRE_MLDSA_TLS: "1"
 

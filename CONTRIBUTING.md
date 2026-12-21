@@ -151,7 +151,7 @@ uv pip install --no-index --find-links dist pyhdb_rs --reinstall-package pyhdb_r
 PYTHONSAFEPATH=1 HDB_MCP_BIN="$PWD/../target/debug/hdbconnect-mcp" uv run --no-sync pytest ../tests/e2e
 ```
 
-With mise, `mise run build:mcp` and `mise run test:e2e` replace the commands above; run `mise run wheel:build` and `mise run py:install-wheel` first.
+With mise, `mise run build:mcp` and `mise run test:e2e-mcp` replace the commands above; run `mise run wheel:build` and `mise run py:install-wheel` first. `mise run test:e2e` runs the same tests without building the server and skips the MCP tests when `HDB_MCP_BIN` is unset.
 
 The ML-DSA TLS test needs OpenSSL 3.5 or later, both as a CLI and in Python. CI sets `REQUIRE_MLDSA_TLS=1` so that it cannot be skipped there.
 
