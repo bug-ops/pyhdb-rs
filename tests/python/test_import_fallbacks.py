@@ -27,7 +27,7 @@ class TestAsyncAvailableFallback:
 
             real_core = importlib.import_module("pyhdb_rs._core")
 
-            def mock_getattr(name: str):
+            def mock_getattr(name: str) -> object:
                 if name == "ASYNC_AVAILABLE":
                     raise ImportError("ASYNC_AVAILABLE not available")
                 return getattr(real_core, name)
@@ -69,35 +69,35 @@ class TestAioImportFallback:
         Since the actual module has async classes available, we test the
         fallback pattern by simulating an ImportError scenario.
         """
-        ASYNC_AVAILABLE = False
-        AsyncConnection = None
-        AsyncConnectionBuilder = None
-        AsyncCursor = None
-        ConnectionPool = None
-        ConnectionPoolBuilder = None
-        PooledConnection = None
-        PoolStatus = None
+        async_available = False
+        async_connection = None
+        async_connection_builder = None
+        async_cursor = None
+        connection_pool = None
+        connection_pool_builder = None
+        pooled_connection = None
+        pool_status = None
 
         try:
             raise ImportError("Simulated: async not available")
         except ImportError:
-            ASYNC_AVAILABLE = False
-            AsyncConnection = None
-            AsyncConnectionBuilder = None
-            AsyncCursor = None
-            ConnectionPool = None
-            ConnectionPoolBuilder = None
-            PooledConnection = None
-            PoolStatus = None
+            async_available = False
+            async_connection = None
+            async_connection_builder = None
+            async_cursor = None
+            connection_pool = None
+            connection_pool_builder = None
+            pooled_connection = None
+            pool_status = None
 
-        assert ASYNC_AVAILABLE is False
-        assert AsyncConnection is None
-        assert AsyncConnectionBuilder is None
-        assert AsyncCursor is None
-        assert ConnectionPool is None
-        assert ConnectionPoolBuilder is None
-        assert PooledConnection is None
-        assert PoolStatus is None
+        assert async_available is False
+        assert async_connection is None
+        assert async_connection_builder is None
+        assert async_cursor is None
+        assert connection_pool is None
+        assert connection_pool_builder is None
+        assert pooled_connection is None
+        assert pool_status is None
 
     def test_aio_success_when_async_classes_available(self) -> None:
         """Test aio module loads correctly when async is available."""

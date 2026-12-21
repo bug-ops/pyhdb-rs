@@ -44,7 +44,7 @@ class TestPoolConfiguration:
         not os.environ.get("HANA_TEST_URI"),
         reason="HANA_TEST_URI not set",
     )
-    def test_default_pool_config(self):
+    def test_default_pool_config(self) -> None:
         """Test default pool configuration."""
         from conftest import create_pool
 
@@ -57,7 +57,7 @@ class TestPoolConfiguration:
         not os.environ.get("HANA_TEST_URI"),
         reason="HANA_TEST_URI not set",
     )
-    def test_custom_pool_config(self):
+    def test_custom_pool_config(self) -> None:
         """Test custom pool configuration."""
         from conftest import create_pool
 
@@ -74,7 +74,7 @@ class TestPoolStatus:
         not os.environ.get("HANA_TEST_URI"),
         reason="HANA_TEST_URI not set",
     )
-    def test_pool_status_attributes(self):
+    def test_pool_status_attributes(self) -> None:
         """Test that pool status has required attributes."""
         from conftest import create_pool
 
@@ -100,12 +100,12 @@ class TestPoolOperations:
     """Integration tests for pool operations."""
 
     @pytest.fixture
-    def hana_url(self):
+    def hana_url(self) -> str:
         """Get HANA connection URL from environment."""
         return os.environ["HANA_TEST_URI"]
 
     @pytest.mark.asyncio
-    async def test_concurrent_queries(self, hana_url):
+    async def test_concurrent_queries(self, hana_url: str) -> None:
         """Test running concurrent queries through pool."""
         import asyncio
 
@@ -113,7 +113,7 @@ class TestPoolOperations:
 
         pool = create_pool(hana_url, max_size=3)
 
-        async def query():
+        async def query() -> object:
             async with pool.acquire() as conn:
                 return await conn.execute_arrow("SELECT 1 AS value FROM DUMMY")
 
@@ -125,7 +125,7 @@ class TestPoolOperations:
             assert reader is not None
 
     @pytest.mark.asyncio
-    async def test_pool_connection_reuse(self, hana_url):
+    async def test_pool_connection_reuse(self, hana_url: str) -> None:
         """Test that connections are reused."""
         from conftest import create_pool
 
@@ -144,7 +144,7 @@ class TestPoolOperations:
         assert status.size <= 1
 
     @pytest.mark.asyncio
-    async def test_pool_transaction(self, hana_url):
+    async def test_pool_transaction(self, hana_url: str) -> None:
         """Test transaction operations through pooled connection."""
         from conftest import create_pool
 
@@ -157,7 +157,7 @@ class TestPoolOperations:
             await conn.commit()
 
     @pytest.mark.asyncio
-    async def test_pool_close(self, hana_url):
+    async def test_pool_close(self, hana_url: str) -> None:
         """Test closing the pool."""
         from conftest import create_pool
 
