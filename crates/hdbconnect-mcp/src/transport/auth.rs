@@ -1,25 +1,22 @@
 //! HTTP authentication middleware
 
-use std::sync::Arc;
-
 use axum::extract::Request;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::Response;
 
-use crate::bearer::token_matches;
+use crate::bearer::{BearerToken, token_matches};
 
 /// Bearer token authentication configuration
 #[derive(Debug, Clone)]
 pub struct AuthConfig {
-    token: Option<Arc<str>>,
+    token: Option<BearerToken>,
 }
 
 impl AuthConfig {
-    pub fn new(token: Option<String>) -> Self {
-        Self {
-            token: token.map(Into::into),
-        }
+    /// Requires `token` on every request, or no authentication when `None`.
+    pub const fn new(token: Option<BearerToken>) -> Self {
+        Self { token }
     }
 
     pub const fn is_enabled(&self) -> bool {
@@ -44,7 +41,7 @@ pub async fn bearer_auth_middleware(
 
     match auth_header.map(|value| value.strip_prefix("Bearer ")) {
         Some(Some(provided_token)) => {
-            if token_matches(expected_token, provided_token) {
+            if token_matches(expected_token.as_str(), provided_token) {
                 Ok(next.run(request).await)
             } else {
                 tracing::warn!("Invalid bearer token provided");
@@ -81,16 +78,16 @@ mod tests {
 
     #[test]
     fn test_auth_config_enabled() {
-        let config = AuthConfig::new(Some("test-token".to_string()));
+        let config = AuthConfig::new(Some(BearerToken::new("test-token").unwrap()));
         assert!(config.is_enabled());
     }
 
-    async fn serve() -> std::net::SocketAddr {
+    async fn serve(token: &str) -> std::net::SocketAddr {
         let app = Router::new()
             .route("/", get(|| async { "ok" }))
             .layer(axum::middleware::from_fn(bearer_auth_middleware))
             .layer(axum::extract::Extension(AuthConfig::new(Some(
-                TOKEN.to_owned(),
+                BearerToken::new(token).unwrap(),
             ))));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -99,7 +96,11 @@ mod tests {
     }
 
     async fn status(authorization: Option<&str>) -> u16 {
-        let addr = serve().await;
+        status_for(TOKEN, authorization).await
+    }
+
+    async fn status_for(token: &str, authorization: Option<&str>) -> u16 {
+        let addr = serve(token).await;
         let header = authorization.map_or_default(|value| format!("Authorization: {value}\r\n"));
         let request =
             format!("GET / HTTP/1.1\r\nHost: localhost\r\n{header}Connection: close\r\n\r\n");
@@ -116,6 +117,12 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_bearer_middleware_accepts_a_token_with_an_interior_space() {
+        assert_eq!(status_for("a b", Some("Bearer a b")).await, 200);
+        assert_eq!(status_for("a b", Some("Bearer a")).await, 401);
+    }
+
+    #[tokio::test]
     async fn test_bearer_middleware_rejects_wrong_token() {
         assert_eq!(status(Some("Bearer wrong")).await, 401);
     }
@@ -123,6 +130,12 @@ mod tests {
     #[tokio::test]
     async fn test_bearer_middleware_rejects_missing_header() {
         assert_eq!(status(None).await, 401);
+    }
+
+    #[tokio::test]
+    async fn test_bearer_middleware_scheme_is_case_sensitive_and_token_is_verbatim() {
+        assert_eq!(status(Some("bearer s3cret")).await, 401);
+        assert_eq!(status(Some("Bearer  s3cret")).await, 401);
     }
 
     #[tokio::test]

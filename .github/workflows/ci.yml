@@ -260,52 +260,51 @@ jobs:
           path: python/dist/*.whl
           retention-days: 1
 
+  # Single source of the Python test legs for test-python-ubuntu, test-python and e2e-release.
+  matrix:
+    name: Python test matrix
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      legs: ${{ steps.legs.outputs.legs }}
+      versions: ${{ steps.legs.outputs.versions }}
+      e2e-legs: ${{ steps.legs.outputs.e2e-legs }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/python-matrix.json
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      # python-version is the label; mise-env selects .config/mise/config.<env>.toml
+      # (empty = default 3.12). wheel-tag is the wheel that interpreter must install, extra the
+      # uv extra (dev-ft has no polars: no free-threaded wheel), e2e marks the e2e-release legs.
+      - name: Emit legs
+        id: legs
+        shell: bash
+        run: |
+          set -euo pipefail
+          legs=$(jq -ec 'select(type == "array" and length > 0)' .github/python-matrix.json)
+          versions=$(jq -ec 'map(."python-version") | select(length > 0)' <<<"$legs")
+          e2e_legs=$(jq -ec 'map(select(.e2e)) | select(length > 0)' <<<"$legs")
+          {
+            echo "legs=$legs"
+            echo "versions=$versions"
+            echo "e2e-legs=$e2e_legs"
+          } | tee -a "$GITHUB_OUTPUT"
+
   # Ubuntu tests start immediately after Ubuntu wheel is ready (fast path)
   test-python-ubuntu:
     name: Test Python ${{ matrix.python-version }} (ubuntu-latest)
-    needs: [build-test-wheel-ubuntu]
+    needs: [build-test-wheel-ubuntu, matrix]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        # python-version is the label; mise-env selects .config/mise/config.<env>.toml
-        # (empty = default 3.12). GIL test interpreters come from mise; free-threaded test
-        # interpreters (`t`) and the build interpreters come from uv, whose version mise pins.
-        # wheel-tag is the wheel that interpreter must install, extra the uv extra
-        # (dev-ft has no polars: it has no free-threaded wheel). Keep this list identical to the
-        # one in test-python.
-        include:
-          - python-version: "3.12"
-            mise-env: ""
-            wheel-tag: cp312-abi3
-            gil-disabled: "0"
-            extra: dev
-          - python-version: "3.13"
-            mise-env: py313
-            wheel-tag: cp312-abi3
-            gil-disabled: "0"
-            extra: dev
-          - python-version: "3.14"
-            mise-env: py314
-            wheel-tag: cp312-abi3
-            gil-disabled: "0"
-            extra: dev
-          - python-version: "3.14t"
-            mise-env: py314t
-            wheel-tag: cp314-cp314t
-            gil-disabled: "1"
-            extra: dev-ft
-          - python-version: "3.15"
-            mise-env: py315
-            wheel-tag: cp315-abi3.abi3t
-            gil-disabled: "0"
-            extra: dev
-          - python-version: "3.15t"
-            mise-env: py315t
-            wheel-tag: cp315-abi3.abi3t
-            gil-disabled: "1"
-            extra: dev-ft
+        # Legs come from .github/python-matrix.json (see the matrix job).
+        include: ${{ fromJSON(needs.matrix.outputs.legs) }}
     env:
       # Import the installed wheel, not the source package in the cwd.
       PYTHONSAFEPATH: "1"
@@ -354,46 +353,16 @@ jobs:
   # Other platforms test after all wheels are ready
   test-python:
     name: Test Python ${{ matrix.python-version }} (${{ matrix.os }})
-    needs: [build-test-wheels]
+    needs: [build-test-wheels, matrix]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         os: [macos-latest, windows-latest]
-        python-version: ["3.12", "3.13", "3.14", "3.14t", "3.15", "3.15t"]
-        # Same legs as test-python-ubuntu; edit both together.
-        include:
-          - python-version: "3.12"
-            mise-env: ""
-            wheel-tag: cp312-abi3
-            gil-disabled: "0"
-            extra: dev
-          - python-version: "3.13"
-            mise-env: py313
-            wheel-tag: cp312-abi3
-            gil-disabled: "0"
-            extra: dev
-          - python-version: "3.14"
-            mise-env: py314
-            wheel-tag: cp312-abi3
-            gil-disabled: "0"
-            extra: dev
-          - python-version: "3.14t"
-            mise-env: py314t
-            wheel-tag: cp314-cp314t
-            gil-disabled: "1"
-            extra: dev-ft
-          - python-version: "3.15"
-            mise-env: py315
-            wheel-tag: cp315-abi3.abi3t
-            gil-disabled: "0"
-            extra: dev
-          - python-version: "3.15t"
-            mise-env: py315t
-            wheel-tag: cp315-abi3.abi3t
-            gil-disabled: "1"
-            extra: dev-ft
+        python-version: ${{ fromJSON(needs.matrix.outputs.versions) }}
+        # Legs come from .github/python-matrix.json (see the matrix job).
+        include: ${{ fromJSON(needs.matrix.outputs.legs) }}
     env:
       # Import the installed wheel, not the source package in the cwd.
       PYTHONSAFEPATH: "1"
@@ -600,33 +569,13 @@ jobs:
   # the newest and the free-threaded builds.
   e2e-release:
     name: E2E (release wheel, Python ${{ matrix.python-version }})
-    needs: [build-release-wheels]
+    needs: [build-release-wheels, matrix]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - python-version: "3.12"
-            mise-env: ""
-            wheel-tag: cp312-abi3
-            gil-disabled: "0"
-            extra: dev
-          - python-version: "3.14t"
-            mise-env: py314t
-            wheel-tag: cp314-cp314t
-            gil-disabled: "1"
-            extra: dev-ft
-          - python-version: "3.15"
-            mise-env: py315
-            wheel-tag: cp315-abi3.abi3t
-            gil-disabled: "0"
-            extra: dev
-          - python-version: "3.15t"
-            mise-env: py315t
-            wheel-tag: cp315-abi3.abi3t
-            gil-disabled: "1"
-            extra: dev-ft
+        include: ${{ fromJSON(needs.matrix.outputs.e2e-legs) }}
     env:
       PY_EXTRA: ${{ matrix.extra }}
     steps:
@@ -859,6 +808,7 @@ jobs:
       - lint-rust-clippy
       - lint-python
       - test-rust
+      - matrix
       - test-python-ubuntu
       - test-python
       - e2e

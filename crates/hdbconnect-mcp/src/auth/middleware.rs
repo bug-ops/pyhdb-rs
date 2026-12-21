@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use axum::extract::Request;
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::Response;
 
@@ -62,8 +62,23 @@ impl AuthState {
     }
 }
 
-/// JWT authentication middleware
-#[expect(clippy::future_not_send, reason = "the axum request body is not Sync")]
+/// Authentication middleware for axum, honouring the configured [`AuthMode`].
+///
+/// In JWT mode the validated [`AuthenticatedUser`] is inserted into the request
+/// extensions. The returned future is `Send`, so the function can be mounted
+/// with [`axum::middleware::from_fn_with_state`].
+///
+/// # Examples
+///
+/// ```
+/// use axum::Router;
+/// use axum::middleware::from_fn_with_state;
+/// use hdbconnect_mcp::auth::AuthConfig;
+/// use hdbconnect_mcp::{AuthState, jwt_auth_middleware};
+///
+/// let state = AuthState::new(AuthConfig::default());
+/// let _app: Router = Router::new().layer(from_fn_with_state(state, jwt_auth_middleware));
+/// ```
 pub async fn jwt_auth_middleware(
     axum::extract::State(state): axum::extract::State<AuthState>,
     mut request: Request,
@@ -82,7 +97,7 @@ pub async fn jwt_auth_middleware(
         }
 
         AuthMode::Jwt(_) => {
-            let user = validate_jwt_token(&request, &state).await?;
+            let user = validate_jwt_token(request.headers(), &state).await?;
             request.extensions_mut().insert(user);
             Ok(next.run(request).await)
         }
@@ -113,13 +128,11 @@ fn validate_bearer_token(request: &Request, expected: &str) -> Result<(), Status
     }
 }
 
-#[expect(clippy::future_not_send, reason = "the axum request body is not Sync")]
 async fn validate_jwt_token(
-    request: &Request,
+    headers: &HeaderMap,
     state: &AuthState,
 ) -> Result<AuthenticatedUser, StatusCode> {
-    let auth_header = request
-        .headers()
+    let auth_header = headers
         .get(header::AUTHORIZATION)
         .and_then(|v: &axum::http::HeaderValue| v.to_str().ok())
         .ok_or_else(|| {
@@ -189,6 +202,72 @@ mod tests {
     fn test_validate_bearer_token_wrong_format() {
         let request = create_test_request(Some("Basic dXNlcjpwYXNz"));
         assert!(validate_bearer_token(&request, "test-token").is_err());
+    }
+
+    async fn status_through_router(auth_header: Option<&str>, config: AuthConfig) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let state = AuthState::new(config);
+        let app = axum::Router::new()
+            .route("/test", axum::routing::get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn_with_state(
+                state,
+                jwt_auth_middleware,
+            ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let auth_line = auth_header.map_or_default(|h| format!("Authorization: {h}\r\n"));
+        let raw = format!("GET /test HTTP/1.1\r\nHost: x\r\n{auth_line}Connection: close\r\n\r\n");
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream.write_all(raw.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        response.split_whitespace().nth(1).unwrap().parse().unwrap()
+    }
+
+    fn bearer_config() -> AuthConfig {
+        AuthConfig {
+            mode: AuthMode::BearerToken("test-token".to_owned()),
+            ..AuthConfig::default()
+        }
+    }
+
+    fn jwt_config() -> AuthConfig {
+        use super::super::config::{Issuer, JwtConfig};
+        let issuer: Issuer = "https://issuer.example".parse().unwrap();
+        AuthConfig {
+            mode: AuthMode::Jwt(Box::new(JwtConfig::new(issuer))),
+            ..AuthConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_middleware_mounts_on_router_and_accepts_bearer() {
+        let status = status_through_router(Some("Bearer test-token"), bearer_config()).await;
+        assert_eq!(status, 200);
+    }
+
+    #[tokio::test]
+    async fn test_middleware_mounts_on_router_and_rejects_bad_bearer() {
+        let status = status_through_router(Some("Bearer nope"), bearer_config()).await;
+        assert_eq!(status, 401);
+    }
+
+    #[tokio::test]
+    async fn test_jwt_mode_rejects_missing_and_malformed_header() {
+        assert_eq!(status_through_router(None, jwt_config()).await, 401);
+        assert_eq!(
+            status_through_router(Some("Basic dXNlcjpwYXNz"), jwt_config()).await,
+            401
+        );
+    }
+
+    #[tokio::test]
+    async fn test_jwt_mode_without_validator_is_server_error() {
+        let status = status_through_router(Some("Bearer abc"), jwt_config()).await;
+        assert_eq!(status, 500);
     }
 
     #[test]

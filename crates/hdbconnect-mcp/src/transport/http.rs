@@ -21,6 +21,8 @@ use tower_http::trace::TraceLayer;
 
 use super::auth::{AuthConfig, bearer_auth_middleware};
 use super::numbers;
+use crate::bearer::BearerToken;
+use crate::error::ConfigError;
 use crate::server::ServerHandler;
 use crate::{Result, TransportError};
 
@@ -35,7 +37,7 @@ struct HealthResponse {
 #[derive(Debug, Clone)]
 pub struct HttpConfig {
     pub cors_origin: Option<String>,
-    pub bearer_token: Option<String>,
+    pub bearer_token: Option<BearerToken>,
     /// Accepted `Host` header values; `None` accepts loopback names only.
     pub allowed_hosts: Option<Vec<String>>,
 }
@@ -51,13 +53,37 @@ impl Default for HttpConfig {
 }
 
 impl HttpConfig {
-    pub fn from_env() -> Self {
-        Self {
+    /// Reads the HTTP settings from the environment.
+    ///
+    /// # Errors
+    ///
+    /// Returns a configuration error when `MCP_HTTP_BEARER_TOKEN` is set but empty, blank, not
+    /// valid Unicode or not presentable in an `Authorization` header, so a broken token never
+    /// silently disables or jams authentication.
+    pub fn from_env() -> Result<Self> {
+        Ok(Self {
             cors_origin: std::env::var("MCP_CORS_ORIGIN").ok(),
-            bearer_token: std::env::var("MCP_HTTP_BEARER_TOKEN").ok(),
+            bearer_token: parse_bearer_token(std::env::var(BEARER_TOKEN_VAR))?,
             allowed_hosts: std::env::var("MCP_HTTP_ALLOWED_HOSTS")
                 .ok()
                 .and_then(|hosts| parse_hosts(&hosts)),
+        })
+    }
+}
+
+const BEARER_TOKEN_VAR: &str = "MCP_HTTP_BEARER_TOKEN";
+
+fn parse_bearer_token(
+    value: std::result::Result<String, std::env::VarError>,
+) -> Result<Option<BearerToken>> {
+    match value {
+        Ok(token) => BearerToken::new(token)
+            .map(Some)
+            .map_err(|e| ConfigError::unusable(BEARER_TOKEN_VAR, e).into()),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        // VarError's Display prints the value, which is the secret.
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(ConfigError::unusable(BEARER_TOKEN_VAR, "not valid Unicode").into())
         }
     }
 }
@@ -83,7 +109,7 @@ pub async fn run_http(
     let addr = SocketAddr::new(host, port);
 
     // Load HTTP-specific config from environment
-    let http_config = HttpConfig::from_env();
+    let http_config = HttpConfig::from_env()?;
     let auth_config = AuthConfig::new(http_config.bearer_token.clone());
 
     // Warn about security configuration
@@ -330,8 +356,48 @@ mod tests {
     fn test_loopback_no_warning_needed() {
         let host = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let http_config = HttpConfig::default();
-        let auth_config = AuthConfig::new(Some("token".to_string()));
+        let auth_config = AuthConfig::new(Some(BearerToken::new("token").unwrap()));
         emit_security_warnings(host, &http_config, &auth_config);
+    }
+
+    #[test]
+    fn an_empty_or_blank_bearer_token_is_a_configuration_error() {
+        for value in ["", "  "] {
+            let error = parse_bearer_token(Ok(value.to_string())).unwrap_err();
+            assert!(error.is_config(), "{error}");
+            assert!(error.to_string().contains(BEARER_TOKEN_VAR), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_token_no_client_can_send_is_a_configuration_error() {
+        for value in ["s3cret ", "s3cret\n", "tökén"] {
+            let error = parse_bearer_token(Ok(value.to_string())).unwrap_err();
+            assert!(error.is_config(), "{error}");
+            assert!(!error.to_string().contains("s3cret"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_missing_bearer_token_disables_auth_and_a_set_one_is_kept() {
+        assert!(
+            parse_bearer_token(Err(std::env::VarError::NotPresent))
+                .unwrap()
+                .is_none()
+        );
+        let token = parse_bearer_token(Ok("s3cret".to_string()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(token.as_str(), "s3cret");
+    }
+
+    #[test]
+    fn a_non_unicode_bearer_token_is_a_configuration_error() {
+        let value = std::ffi::OsString::from("s3cret-tok");
+        let error = parse_bearer_token(Err(std::env::VarError::NotUnicode(value))).unwrap_err();
+        assert!(error.is_config());
+        assert!(error.to_string().contains(BEARER_TOKEN_VAR), "{error}");
+        assert!(!format!("{error:?}{error}").contains("s3cret-tok"));
     }
 
     #[test]

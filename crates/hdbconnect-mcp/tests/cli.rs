@@ -262,6 +262,26 @@ fn invalid_environment_values_stop_startup() {
     }
 }
 
+#[cfg(feature = "http")]
+#[test]
+fn an_unusable_bearer_token_stops_http_startup_without_leaking_it() {
+    let home = tempfile::tempdir().unwrap();
+    for (token, leaked) in [("", None), ("s3cret\n", Some("s3cret")), ("  ", None)] {
+        let stderr = startup_failure(
+            server(home.path())
+                .env("HANA_URL", URL)
+                .env("MCP_HTTP_PORT", "0")
+                .env("MCP_HTTP_BEARER_TOKEN", token)
+                .args(["--transport", "http"]),
+        );
+        assert!(stderr.contains("MCP_HTTP_BEARER_TOKEN"), "{stderr}");
+        assert!(
+            leaked.is_none_or(|secret| !stderr.contains(secret)),
+            "{stderr}"
+        );
+    }
+}
+
 #[test]
 fn verbose_wins_over_rust_log() {
     let home = tempfile::tempdir().unwrap();
