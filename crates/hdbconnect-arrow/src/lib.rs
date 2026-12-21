@@ -41,6 +41,9 @@ static ALLOC: dhat::Alloc = dhat::Alloc;
 pub mod builders;
 pub mod conversion;
 pub mod error;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub mod formal;
 #[cfg(feature = "profiling")]
 pub mod profiling;
 pub mod schema;
