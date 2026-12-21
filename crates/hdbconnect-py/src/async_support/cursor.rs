@@ -93,7 +93,7 @@ impl AsyncPyCursor {
     ) -> PyResult<Bound<'py, PyAny>> {
         let last = Arc::clone(&self.last);
         self.source.run(py, |lease| async move {
-            let executed = lease.session.execute(&sql, parameters.as_ref()).await?;
+            let executed = lease.session.execute(&sql, parameters).await?;
             *last.lock() = settle(&lease.session, executed);
             Ok(())
         })
@@ -147,7 +147,7 @@ impl AsyncPyCursor {
         let batch = ParameterBatch::from_python(sequence)?;
         let last = Arc::clone(&self.last);
         self.source.run(py, |lease| async move {
-            let executed = lease.session.execute_batch(&sql, &batch).await?;
+            let executed = lease.session.execute_batch(&sql, batch).await?;
             *last.lock() = settle(&lease.session, executed);
             Ok(())
         })
@@ -201,7 +201,7 @@ impl AsyncPyCursor {
         let inputs = parameters.map(Bound::unbind);
         let last = Arc::clone(&self.last);
         self.source.run(py, |lease| async move {
-            let executed = lease.session.execute(&sql, row.as_ref()).await?;
+            let executed = lease.session.execute(&sql, row).await?;
             *last.lock() = LastStatement {
                 description: None,
                 ..settle(&lease.session, executed)

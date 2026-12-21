@@ -3,7 +3,7 @@
 [![PyPI](https://img.shields.io/pypi/v/pyhdb_rs)](https://pypi.org/project/pyhdb_rs/)
 [![Python](https://img.shields.io/pypi/pyversions/pyhdb_rs)](https://pypi.org/project/pyhdb_rs)
 [![codecov](https://codecov.io/gh/bug-ops/pyhdb-rs/graph/badge.svg?token=75RR61N6FI&flag=python)](https://codecov.io/gh/bug-ops/pyhdb-rs)
-[![MSRV](https://img.shields.io/badge/MSRV-1.96-blue)](https://github.com/bug-ops/pyhdb-rs)
+[![MSRV](https://img.shields.io/badge/MSRV-1.100-blue)](https://github.com/bug-ops/pyhdb-rs)
 [![License](https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-blue.svg)](../../LICENSE-APACHE)
 
 PyO3 bindings for SAP HANA via hdbconnect, exposing the native Rust driver to Python with zero-copy Arrow data transfer.
@@ -47,7 +47,7 @@ hdbconnect-py = "0.6"
 > This crate is not published to crates.io (`publish = false`). To use the driver from Python, install [`pyhdb_rs`](https://pypi.org/project/pyhdb_rs/) from PyPI.
 
 > [!IMPORTANT]
-> Requires Rust 1.96 or later. Uses PyO3 ABI3 for Python 3.12+ compatibility from a single wheel.
+> Requires Rust 1.100 or later. Uses PyO3 ABI3 for Python 3.12 to 3.14 from one `cp312-abi3` wheel; Python 3.15 and 3.15t use an `abi3t` wheel and 3.14t a `cp314t` wheel (see the [wheel matrix](../../python/README.md#supported-python-versions)).
 
 ## Exposed Types
 
@@ -165,7 +165,7 @@ Python package:
 ## MSRV Policy
 
 > [!NOTE]
-> Minimum Supported Rust Version: **1.96**. MSRV increases are minor version bumps.
+> Minimum Supported Rust Version: **1.100**. MSRV increases are minor version bumps.
 
 ## License
 

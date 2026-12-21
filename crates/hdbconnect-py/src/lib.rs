@@ -123,7 +123,7 @@ fn connect(
 ///
 /// The module is named `_core` to support maturin's nested module structure:
 /// `pyhdb_rs._core` (Rust) + `pyhdb_rs/__init__.py` (Python re-exports).
-#[pymodule]
+#[pymodule(gil_used = false)]
 #[pyo3(name = "_core")]
 fn pyhdb_rs_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // rustls 0.23 requires an explicit CryptoProvider; hdbconnect_impl uses default-features=false

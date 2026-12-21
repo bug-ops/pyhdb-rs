@@ -325,11 +325,7 @@ impl Session {
     }
 
     pub(crate) fn ensure_open(&self) -> Result<(), PyHdbError> {
-        if self.is_closed() {
-            Err(closed_error())
-        } else {
-            Ok(())
-        }
+        (!self.is_closed()).ok_or_else(closed_error)
     }
 
     /// Signal that fires when the session is closed.
@@ -461,7 +457,7 @@ impl Session {
     pub(crate) async fn execute(
         &self,
         sql: &str,
-        parameters: Option<&ParameterRow>,
+        parameters: Option<ParameterRow>,
     ) -> Result<Executed, PyHdbError> {
         let connection = self.statement_connection().await?;
         let Some(parameters) = parameters else {
@@ -497,7 +493,7 @@ impl Session {
     pub(crate) async fn execute_batch(
         &self,
         sql: &str,
-        batch: &ParameterBatch,
+        batch: ParameterBatch,
     ) -> Result<Executed, PyHdbError> {
         let connection = self.statement_connection().await?;
         let mut checked_out = self.check_out(&connection, sql).await?;
@@ -508,7 +504,7 @@ impl Session {
             .map(ParameterType::from)
             .collect();
         // A failed row drops the statement together with the rows already added to it.
-        for (index, row) in batch.rows().iter().enumerate() {
+        for (index, row) in batch.into_rows().into_iter().enumerate() {
             let bound = row
                 .bound_to(types.iter().copied())
                 .map_err(|error| error.in_row(index + 1))?;

@@ -108,7 +108,7 @@ impl PyCursor {
         Ok(())
     }
 
-    fn run(&self, py: Python<'_>, sql: &str, parameters: Option<&ParameterRow>) -> PyResult<()> {
+    fn run(&self, py: Python<'_>, sql: &str, parameters: Option<ParameterRow>) -> PyResult<()> {
         let executed = blocking(py, self.session.execute(sql, parameters))?;
         self.apply(executed)?;
         Ok(())
@@ -168,7 +168,7 @@ impl PyCursor {
     ) -> PyResult<()> {
         self.reset();
         let row = parameters.map(ParameterRow::from_python).transpose()?;
-        self.run(py, sql, row.as_ref())
+        self.run(py, sql, row)
     }
 
     /// Execute a DML statement with optional batch parameters.
@@ -186,7 +186,7 @@ impl PyCursor {
             return self.run(py, sql, None);
         };
         let batch = ParameterBatch::from_python(sequence)?;
-        let executed = blocking(py, self.session.execute_batch(sql, &batch))?;
+        let executed = blocking(py, self.session.execute_batch(sql, batch))?;
         self.apply(executed)?;
         Ok(())
     }
@@ -263,7 +263,7 @@ impl PyCursor {
     ) -> PyResult<Option<Bound<'py, PyAny>>> {
         self.reset();
         let (sql, row) = procedure_call(procname, parameters.as_ref())?;
-        self.run(py, &sql, row.as_ref())?;
+        self.run(py, &sql, row)?;
         // DB-API 2.0: return input parameters unchanged
         Ok(parameters)
     }
