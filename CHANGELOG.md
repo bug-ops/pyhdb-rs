@@ -9,8 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking Changes
 
+- **`hdbconnect-arrow`**
+  - Date, time and timestamp text is parsed strictly: `24:00:00`, the 12 Julian-only `YYYY-02-29` labels (years 100-1500), out-of-range fields and non-7-digit or non-digit fractions are errors instead of being normalized; one rejected value aborts the batch (#421)
 - **`pyhdb-rs`**
+  - Fetching a date, time or timestamp column raises an error for `24:00:00`, Julian-only `YYYY-02-29` labels and malformed values instead of returning a normalized value (#421)
   - The `benchmark` extra is renamed to `bench` (adds maturin and pytest-asyncio) (#413)
+
+### Added
+
+- **`formal/`**: Lean 4 proofs (no Mathlib) of DECIMAL rescaling and rounding and of date/time conversion in `hdbconnect-arrow`, a JSON-lines oracle with `hdbconnect-formal-tests` differential tests, `mise run formal` and a `formal` CI job (#421)
 
 ### Changed
 

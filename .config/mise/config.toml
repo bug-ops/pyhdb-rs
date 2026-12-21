@@ -11,12 +11,15 @@ cargo-deny = "0.22"
 "aqua:taiki-e/cargo-llvm-cov" = "0.9"
 zizmor = "1.32"
 actionlint = "1.7"
+lean = "4.36.0"
 
 [env]
 UV_PYTHON = "3.12"
 UV_PYTHON_PREFERENCE = "only-system"
 UV_PROJECT = "{{config_root}}/python"
 RUSTFLAGS = "-D warnings"
+# Commit of bug-ops/pjs (must be on its main) that provides the lean-verify gate scripts.
+FORMAL_GATE_REV = "85e7fd7373eea1893a5b9c1e973178058af06782"
 
 [tasks.fmt]
 description = "Format Rust sources"
@@ -126,6 +129,74 @@ run = "uv run --no-sync pytest ../tests/python/benchmarks/ --codspeed"
 [tasks."coverage:rust"]
 description = "LCOV coverage for the Rust workspace"
 run = "cargo llvm-cov --workspace --all-features --exclude hdbconnect-py --lcov --output-path lcov.info"
+
+[tasks."formal:toolchain"]
+description = "Check that formal/lean-toolchain matches the Lean version pinned in [tools]"
+run = '''
+set -eu
+want="leanprover/lean4:v$(mise current lean)"
+have=$(tr -d '[:space:]' < formal/lean-toolchain)
+if [ "$have" != "$want" ]; then
+  echo "formal/lean-toolchain is $have, mise pins $want" >&2
+  exit 1
+fi
+'''
+
+[tasks."formal:build"]
+description = "Build the Lean package with warnings as errors"
+depends = ["formal:toolchain"]
+dir = "{{config_root}}/formal"
+run = "lake build --wfail"
+
+[tasks."formal:diff"]
+description = "Differential tests of the Rust kernels against the Lean oracle (PROPTEST_CASES, default 5000)"
+depends = ["formal:build"]
+env = { FORMAL_ORACLE = "{{config_root}}/formal/.lake/build/bin/oracle" }
+run = '''
+PROPTEST_CASES="${PROPTEST_CASES:-5000}" \
+  cargo test -p hdbconnect-formal-tests --test oracle_diff -- --ignored
+'''
+
+[tasks."formal:fetch-gate"]
+description = "Fetch the lean-verify gate scripts of bug-ops/pjs at FORMAL_GATE_REV into .local/formal-gate"
+run = '''
+set -eu
+case "$FORMAL_GATE_REV" in
+  *[!0-9a-f]* | "") echo "FORMAL_GATE_REV is not a commit sha" >&2; exit 1 ;;
+esac
+dir=.local/formal-gate
+rm -rf "$dir"
+mkdir -p "$dir"
+cd "$dir"
+git init -q
+git remote add origin https://github.com/bug-ops/pjs
+git fetch -q --filter=blob:none origin main
+if ! git merge-base --is-ancestor "$FORMAL_GATE_REV" FETCH_HEAD; then
+  echo "gate rev $FORMAL_GATE_REV is not on bug-ops/pjs main" >&2
+  exit 1
+fi
+git fetch -q --depth 1 origin "$FORMAL_GATE_REV"
+git checkout -q FETCH_HEAD
+test "$(git rev-parse HEAD)" = "$FORMAL_GATE_REV"
+'''
+
+[tasks."formal:gate"]
+description = "Run the lean-verify gate (extra args after --, e.g. build|verify --formal-dir formal; none runs both halves)"
+depends = ["formal:fetch-gate"]
+run = '''
+set -eu
+uv venv --clear .local/formal-venv
+uv pip install --python .local/formal-venv --require-hashes --only-binary :all: -r formal/gate-requirements.txt
+PATH="$PWD/.local/formal-venv/bin:$PATH" bash .local/formal-gate/formal/scripts/check-gate.sh
+'''
+
+[tasks.formal]
+description = "Build the Lean package, run the differential tests and the gate"
+run = [
+  { task = "formal:build" },
+  { task = "formal:diff" },
+  { task = "formal:gate" },
+]
 
 # Sequential equivalent of the CI Gate. The release-profile e2e run, the MCP Docker
 # image and the Python version matrix are CI-only; HANA-dependent tests skip themselves.

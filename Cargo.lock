@@ -1559,6 +1559,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "hdbconnect-formal-tests"
+version = "0.6.0"
+dependencies = [
+ "arrow-array",
+ "arrow-buffer",
+ "bigdecimal",
+ "hdbconnect-arrow",
+ "hdbconnect_async",
+ "num-bigint 0.4.8",
+ "num-traits",
+ "proptest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "hdbconnect-mcp"
 version = "0.6.0"
 dependencies = [

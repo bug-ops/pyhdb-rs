@@ -9,6 +9,7 @@ Thank you for your interest in contributing to pyhdb-rs! This document provides 
 - [Development Setup](#development-setup)
 - [Code Style](#code-style)
 - [Testing](#testing)
+- [Formal Verification](#formal-verification)
 - [Pull Request Process](#pull-request-process)
 - [Commit Messages](#commit-messages)
 
@@ -184,6 +185,37 @@ export HANA_TEST_URI="hdbsql://user:pass@host:39017"
 ```
 
 Python tests that require HANA are skipped when `HANA_TEST_URI` is not set.
+
+## Formal Verification
+
+`formal/` is a Lean 4 package that models and proves the DECIMAL and temporal kernels of `hdbconnect-arrow` (`crates/hdbconnect-arrow/src/kernels/`). It has three layers:
+
+- `formal/Hdb/Model/` is an executable model of the kernels. It doubles as the oracle for differential tests of the Rust code.
+- `formal/Hdb/Spec/` holds the theorem statements, each traced to a requirement id in `formal/trace.yaml`.
+- `formal/Hdb/Proofs/` holds the proofs, checked by the Lean kernel.
+
+Requirement ids (`FR-009-NNN`) are defined in `specs/009-formal-numeric-kernels/spec.md`.
+
+### Running it
+
+The Lean toolchain is pinned in `.config/mise/config.toml`; install it with `mise install`. Then:
+
+```bash
+mise run formal:build   # lake build --wfail: model, statements and proofs, warnings are errors
+mise run formal:diff    # differential tests of the Rust kernels against the Lean oracle
+mise run formal:gate    # lean-verify gate: statements are traced, approved and proved
+mise run formal         # all three, in order
+```
+
+`formal:diff` runs 5000 cases by default; raise it with `PROPTEST_CASES=50000 mise run formal:diff`. `formal:gate` fetches the pinned gate scripts into `.local/formal-gate`, so it needs network access on the first run.
+
+### When CI runs it
+
+The formal jobs run on a pull request only when it touches a path listed in `.github/formal-paths.txt`. Edit that list when you add a file the kernels or the Lean package depend on. A scheduled run (`.github/workflows/formal.yml`) repeats the checks every night with more differential cases and catches dependency or toolchain drift.
+
+### Changing statements
+
+The approved statements in `formal/Hdb/Spec/` and the definitions they rely on in `formal/Hdb/Model/` are hashed by the gate. Do not edit them to make a proof pass. A change goes through the statement-approval flow: propose the new statements, record the approval as a `formal/events/` entry, then prove. Without a matching approval the gate fails. Proofs in `formal/Hdb/Proofs/` can change freely as long as they still prove the approved statements.
 
 ## Pull Request Process
 

@@ -31,7 +31,14 @@ jobs:
       pull-requests: read
     outputs:
       code: ${{ steps.filter.outputs.code }}
+      formal: ${{ steps.filter.outputs.formal }}
     steps:
+      # Only the formal path list: on pull_request this is the merge ref, so the PR's own list applies.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/formal-paths.txt
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - name: Classify changed files
         id: filter
         shell: bash
@@ -63,6 +70,25 @@ jobs:
             done <<<"$files"
           fi
           echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+
+          # Same doubt rule as for code. A missing list, or any edit of it, runs the formal jobs.
+          formal=false
+          if [[ -z "$files" || $(wc -l <<<"$files") -ge $limit || ! -f .github/formal-paths.txt ]]; then
+            formal=true
+          else
+            mapfile -t patterns < <(grep -vE '^[[:space:]]*(#|$)' .github/formal-paths.txt)
+            while IFS= read -r file; do
+              if [[ $file == .github/formal-paths.txt ]]; then
+                formal=true
+                continue
+              fi
+              for pattern in "${patterns[@]}"; do
+                # shellcheck disable=SC2053 # the unquoted pattern is a glob on purpose
+                [[ $file == $pattern ]] && formal=true
+              done
+            done <<<"$files"
+          fi
+          echo "formal=$formal" | tee -a "$GITHUB_OUTPUT"
 
   lint-workflows:
     name: Lint workflows (zizmor)
@@ -577,6 +603,115 @@ jobs:
           flags: hdbconnect-arrow,hdbconnect-mcp
           fail_ci_if_error: false
 
+  # Formal verification (spec 009). formal-build runs project proof code, so nothing it reports is a
+  # verdict: the verdict is formal-verify, which re-checks the export on a fresh runner. The nightly
+  # run with more cases is in formal.yml.
+  formal-build:
+    name: formal-build
+    needs: [changes]
+    if: needs.changes.outputs.formal == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: formal/.lake
+          key: lake-${{ runner.os }}-${{ hashFiles('formal/lean-toolchain', 'formal/lake-manifest.json', 'formal/**/*.lean') }}
+          restore-keys: lake-${{ runner.os }}-
+      - uses: ./.github/actions/setup-mise
+        with:
+          install-args: lean python uv
+      - name: Build the Lean package
+        run: mise run formal:build
+      - name: Build and export the proofs
+        run: mise run formal:gate -- build --formal-dir formal --export-out "$RUNNER_TEMP/proofs.ndjson"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: formal-proofs
+          path: ${{ runner.temp }}/proofs.ndjson
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  # Fresh runner: no cache, never builds or elaborates a proof module; the export lands in RUNNER_TEMP.
+  formal-verify:
+    name: formal-verify
+    needs: [changes, formal-build]
+    # Also after a failed build: the missing export then ends in a proof_failed event.
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.formal == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # A module listed in the trace only would otherwise be compared by the nightly run only.
+      - name: Check that the formal path list covers the trace
+        shell: bash
+        run: |
+          mapfile -t patterns < <(grep -vE '^[[:space:]]*(#|$)' .github/formal-paths.txt)
+          while IFS= read -r path; do
+            covered=false
+            for pattern in "${patterns[@]}"; do
+              # shellcheck disable=SC2053 # the unquoted pattern is a glob on purpose
+              [[ $path == $pattern ]] && covered=true
+            done
+            [[ $covered == true ]] || { echo "::error::$path of formal/trace.yaml is not in .github/formal-paths.txt"; exit 1; }
+          done < <(grep -oE '(crates|specs)/[^],[:space:]'"'"'"]+\.(rs|md)' formal/trace.yaml | sort -u)
+      - uses: ./.github/actions/setup-mise
+        with:
+          install-args: lean python uv
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          name: formal-proofs
+          path: ${{ runner.temp }}/formal-proofs
+      - name: Proof gate
+        run: mise run formal:gate -- verify --formal-dir formal --export "$RUNNER_TEMP/formal-proofs/proofs.ndjson" --emit-dir "$RUNNER_TEMP/formal-events"
+      - name: Upload gate event
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: formal-events
+          path: ${{ runner.temp }}/formal-events
+          if-no-files-found: ignore
+
+  formal-diff:
+    name: formal-diff
+    needs: [changes]
+    if: needs.changes.outputs.formal == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: formal/.lake
+          key: lake-${{ runner.os }}-${{ hashFiles('formal/lean-toolchain', 'formal/lake-manifest.json', 'formal/**/*.lean') }}
+          restore-keys: lake-${{ runner.os }}-
+      - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3 # v1.3.0
+        with:
+          cache-target: debug
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - uses: ./.github/actions/setup-mise
+        with:
+          install-args: lean
+      - name: Differential tests against the Lean oracle
+        run: mise run formal:diff
+        env:
+          PROPTEST_CASES: "5000"
+          RUSTC_WRAPPER: sccache
+          SCCACHE_GHA_ENABLED: "true"
+
   ci-gate:
     name: CI Gate
     if: always()
@@ -594,6 +729,9 @@ jobs:
       - test-rust-py
       - docker-mcp
       - msrv
+      - formal-build
+      - formal-verify
+      - formal-diff
     runs-on: ubuntu-latest
     timeout-minutes: 1
     steps:
