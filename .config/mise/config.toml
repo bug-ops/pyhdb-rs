@@ -1,0 +1,148 @@
+# Single source of tool versions and task runner for local development and CI.
+# Rust stays on rustup (rust-toolchain.toml); Python tooling lives in python/uv.lock.
+# Refresh locks: mise lock --platform linux-x64,linux-arm64,macos-arm64,windows-x64
+# (also with MISE_ENV=py313 and MISE_ENV=py314 for the test matrix).
+
+[tools]
+python = "3.12"
+uv = "0.13"
+cargo-nextest = "0.9"
+cargo-deny = "0.22"
+"aqua:taiki-e/cargo-llvm-cov" = "0.9"
+zizmor = "1.32"
+actionlint = "1.7"
+
+[env]
+UV_PYTHON = "3.12"
+UV_PYTHON_PREFERENCE = "only-system"
+UV_PROJECT = "{{config_root}}/python"
+RUSTFLAGS = "-D warnings"
+
+[tasks.fmt]
+description = "Format Rust sources"
+run = "cargo +nightly fmt"
+
+[tasks."fmt:check"]
+description = "Check Rust formatting"
+run = "cargo +nightly fmt --check"
+
+[tasks."lint:clippy"]
+description = "Clippy over the whole workspace"
+run = "cargo clippy --workspace --all-features --all-targets -- -D warnings"
+
+[tasks."lint:python"]
+description = "ruff check, ruff format --check and mypy"
+run = [
+  "uv sync --locked --inexact --extra dev --no-install-project",
+  "uv run --no-sync ruff check --config python/ruff.toml python/ tests/",
+  "uv run --no-sync ruff format --config python/ruff.toml --check python/ tests/",
+  "uv run --no-sync --directory python mypy pyhdb_rs",
+]
+
+[tasks."lint:workflows"]
+description = "Lint workflows with actionlint, audit workflows and Dependabot config with zizmor"
+run = [
+  "actionlint",
+  "zizmor --offline .github",
+]
+
+[tasks."test:rust"]
+description = "Rust tests without hdbconnect-py (PyO3 abi3 cannot link standalone)"
+run = "cargo nextest run --workspace --all-features --exclude hdbconnect-py"
+
+[tasks."test:rust-py"]
+description = "hdbconnect-py Rust tests (links libpython)"
+run = '''
+PYLIB=$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')
+LD_LIBRARY_PATH="$PYLIB:${LD_LIBRARY_PATH:-}" DYLD_LIBRARY_PATH="$PYLIB:${DYLD_LIBRARY_PATH:-}" \
+  cargo nextest run -p hdbconnect-py --all-features
+'''
+
+[tasks.doc]
+description = "Rustdoc gate with broken intra-doc link check"
+env = { RUSTDOCFLAGS = "--deny rustdoc::broken_intra_doc_links" }
+run = "cargo doc --no-deps --workspace"
+
+[tasks.deny]
+description = "cargo-deny policy check"
+run = "cargo deny check"
+
+[tasks.msrv]
+description = "cargo check on the rust-version from Cargo.toml"
+run = '''
+MSRV=$(sed -n 's/^rust-version *= *"\(.*\)"/\1/p' Cargo.toml | head -n 1)
+rustup toolchain install "$MSRV" --profile minimal --no-self-update
+cargo "+$MSRV" check --workspace
+'''
+
+[tasks."wheel:build"]
+description = "Build the wheel into python/dist (PY_EXTRA selects the uv extra, default dev; pass --release after --)"
+dir = "{{config_root}}/python"
+run = [
+  'uv sync --locked --inexact --extra "${PY_EXTRA:-dev}" --no-install-project',
+  "uv run --no-sync maturin build --out dist",
+]
+
+[tasks."py:install-wheel"]
+description = "Install locked Python dependencies and the wheel from python/dist"
+dir = "{{config_root}}/python"
+run = [
+  'uv sync --locked --extra "${PY_EXTRA:-dev}" --no-install-project',
+  "uv pip install --no-index --find-links dist pyhdb_rs --reinstall-package pyhdb_rs",
+]
+
+[tasks."test:python"]
+description = "pytest against the installed wheel (extra args after --)"
+dir = "{{config_root}}/python"
+env = { PYTHONSAFEPATH = "1" }
+run = "uv run --no-sync pytest --benchmark-disable"
+
+[tasks."test:stubtest"]
+description = "Check type stubs against the installed wheel"
+dir = "{{config_root}}/python"
+run = "uv run --no-sync python -P -m mypy.stubtest pyhdb_rs --allowlist stubtest-allowlist.txt"
+
+[tasks."build:mcp"]
+description = "Build the MCP server binary used by the end-to-end tests"
+run = "cargo build -p hdbconnect-mcp --all-features"
+
+[tasks."test:e2e"]
+description = "End-to-end tests against the HANA stand-in; MCP tests skip without HDB_MCP_BIN (extra args after --)"
+dir = "{{config_root}}/python"
+env = { PYTHONSAFEPATH = "1" }
+run = "uv run --no-sync pytest ../tests/e2e"
+
+[tasks."test:e2e-mcp"]
+description = "End-to-end tests including the MCP server built by build:mcp (extra args after --)"
+dir = "{{config_root}}/python"
+env = { PYTHONSAFEPATH = "1", HDB_MCP_BIN = "{{config_root}}/target/debug/hdbconnect-mcp" }
+run = "uv run --no-sync pytest ../tests/e2e"
+
+[tasks."bench:python"]
+description = "Python benchmarks (CodSpeed plugin)"
+dir = "{{config_root}}/python"
+run = "uv run --no-sync pytest ../tests/python/benchmarks/ --codspeed"
+
+[tasks."coverage:rust"]
+description = "LCOV coverage for the Rust workspace"
+run = "cargo llvm-cov --workspace --all-features --exclude hdbconnect-py --lcov --output-path lcov.info"
+
+# Sequential equivalent of the CI Gate. The release-profile e2e run, the MCP Docker
+# image and the Python version matrix are CI-only; HANA-dependent tests skip themselves.
+[tasks.ci]
+description = "Run the CI Gate checks locally, in order"
+run = [
+  { task = "fmt:check" },
+  { task = "lint:clippy" },
+  { task = "lint:python" },
+  { task = "lint:workflows" },
+  { task = "test:rust" },
+  { task = "test:rust-py" },
+  { task = "msrv" },
+  { task = "wheel:build" },
+  { task = "py:install-wheel" },
+  { task = "test:python" },
+  { task = "test:stubtest" },
+  { task = "build:mcp" },
+  { task = "test:e2e-mcp" },
+]

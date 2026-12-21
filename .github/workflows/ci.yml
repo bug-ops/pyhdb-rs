@@ -11,6 +11,9 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
+  MISE_TASK_RUN_AUTO_INSTALL: "false"
+  # Hosted Windows runners ship Git Bash; mise tasks are POSIX shell snippets.
+  MISE_WINDOWS_DEFAULT_INLINE_SHELL_ARGS: "bash -c"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -69,11 +72,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+      - uses: ./.github/actions/setup-mise
         with:
-          tool: zizmor@1.32.0
+          install-args: zizmor actionlint
       - name: Audit workflows and Dependabot config
-        run: zizmor --offline .github/workflows .github/dependabot.yml
+        run: mise run lint:workflows
 
   lint-rust-fmt:
     name: Lint Rust (fmt)
@@ -92,8 +95,9 @@ jobs:
           cache: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/setup-mise
       - name: Check formatting
-        run: cargo +nightly fmt --check
+        run: mise run fmt:check
 
   lint-rust-clippy:
     name: Lint Rust (clippy)
@@ -112,8 +116,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - uses: ./.github/actions/setup-mise
       - name: Clippy
-        run: cargo clippy --workspace --all-features --all-targets -- -D warnings
+        run: mise run lint:clippy
         env:
           RUSTC_WRAPPER: sccache
           SCCACHE_GHA_ENABLED: "true"
@@ -128,15 +133,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: ./.github/actions/setup-mise
         with:
-          python-version: "3.12"
-      - name: Install ruff
-        run: pip install ruff
-      - name: Ruff check
-        run: ruff check --config python/ruff.toml python/ tests/
-      - name: Ruff format check
-        run: ruff format --config python/ruff.toml --check python/ tests/
+          install-args: python uv
+      - name: Lint and type-check Python
+        run: mise run lint:python
 
   test-rust:
     name: Test Rust (${{ matrix.os }})
@@ -153,18 +154,17 @@ jobs:
           persist-credentials: false
       - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3 # v1.3.0
         with:
-          bins: cargo-nextest
           cache-target: release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: ./.github/actions/setup-mise
         with:
-          python-version: "3.12"
+          install-args: python cargo-nextest
       - name: Run tests
-        # Exclude hdbconnect-py: PyO3 abi3 crates can't link Python standalone.
-        # hdbconnect-py is tested via Python tests (test-python job).
-        run: cargo nextest run --workspace --all-features --exclude hdbconnect-py
+        # hdbconnect-py is excluded by the task: PyO3 abi3 crates can't link Python
+        # standalone. It is tested via the Python tests and test-rust-py.
+        run: mise run test:rust
         env:
           # sccache exceeds the Windows command-line length limit (os error 206) on hdbconnect-mcp
           RUSTC_WRAPPER: ${{ runner.os != 'Windows' && 'sccache' || '' }}
@@ -181,9 +181,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: ./.github/actions/setup-mise
         with:
-          python-version: "3.12"
+          install-args: python
       - name: Build wheel (dev build for fast testing)
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
@@ -213,9 +213,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: ./.github/actions/setup-mise
         with:
-          python-version: "3.12"
+          install-args: python
       - name: Build wheel (dev build for fast testing)
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
@@ -240,7 +240,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.12", "3.13", "3.14"]
+        # python-version is the label; mise-env selects .config/mise/config.<env>.toml
+        # (empty = default 3.12), the single source of the interpreter version.
+        include:
+          - python-version: "3.12"
+            mise-env: ""
+          - python-version: "3.13"
+            mise-env: py313
+          - python-version: "3.14"
+            mise-env: py314
     env:
       # Import the installed wheel, not the source package in the cwd.
       PYTHONSAFEPATH: "1"
@@ -248,36 +256,31 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: ./.github/actions/setup-mise
         with:
-          python-version: ${{ matrix.python-version }}
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          enable-cache: true
-          cache-dependency-glob: python/uv.lock
-          cache-suffix: ubuntu-latest-${{ matrix.python-version }}
+          install-args: python uv
+          mise-env: ${{ matrix.mise-env }}
+      - name: Check the interpreter matches the matrix
+        shell: bash
+        env:
+          EXPECTED: ${{ matrix.python-version }}
+        run: mise exec -- python -c 'import os, sys; v = f"{sys.version_info[0]}.{sys.version_info[1]}"; assert v == os.environ["EXPECTED"], v'
       - name: Download wheel
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: test-wheel-ubuntu-latest
           path: python/dist
       - name: Install dependencies and wheel
-        run: |
-          uv sync --frozen --extra dev --no-install-project
-          uv pip install --no-index --find-links dist pyhdb_rs --reinstall-package pyhdb_rs
-        working-directory: python
+        run: mise run py:install-wheel
       - name: Check type stubs against the wheel
         if: matrix.python-version == '3.12'
-        run: uv run --no-sync python -P -m mypy.stubtest pyhdb_rs --allowlist stubtest-allowlist.txt
-        working-directory: python
+        run: mise run test:stubtest
       - name: Run tests with coverage
         if: matrix.python-version == '3.12'
-        run: uv run --no-sync pytest --cov=pyhdb_rs --cov-report=xml --benchmark-disable
-        working-directory: python
+        run: mise run test:python -- --cov=pyhdb_rs --cov-report=xml
       - name: Run tests
         if: matrix.python-version != '3.12'
-        run: uv run --no-sync pytest --benchmark-disable
-        working-directory: python
+        run: mise run test:python
       - name: Upload Python coverage
         if: matrix.python-version == '3.12'
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
@@ -298,6 +301,13 @@ jobs:
       matrix:
         os: [macos-latest, windows-latest]
         python-version: ["3.12", "3.13", "3.14"]
+        include:
+          - python-version: "3.12"
+            mise-env: ""
+          - python-version: "3.13"
+            mise-env: py313
+          - python-version: "3.14"
+            mise-env: py314
     env:
       # Import the installed wheel, not the source package in the cwd.
       PYTHONSAFEPATH: "1"
@@ -305,27 +315,24 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: ./.github/actions/setup-mise
         with:
-          python-version: ${{ matrix.python-version }}
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          enable-cache: true
-          cache-dependency-glob: python/uv.lock
-          cache-suffix: ${{ matrix.os }}-${{ matrix.python-version }}
+          install-args: python uv
+          mise-env: ${{ matrix.mise-env }}
+      - name: Check the interpreter matches the matrix
+        shell: bash
+        env:
+          EXPECTED: ${{ matrix.python-version }}
+        run: mise exec -- python -c 'import os, sys; v = f"{sys.version_info[0]}.{sys.version_info[1]}"; assert v == os.environ["EXPECTED"], v'
       - name: Download wheel
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: test-wheel-${{ matrix.os }}
           path: python/dist
       - name: Install dependencies and wheel
-        run: |
-          uv sync --frozen --extra dev --no-install-project
-          uv pip install --no-index --find-links dist pyhdb_rs --reinstall-package pyhdb_rs
-        working-directory: python
+        run: mise run py:install-wheel
       - name: Run tests
-        run: uv run --no-sync pytest --benchmark-disable
-        working-directory: python
+        run: mise run test:python
 
   # Build cross-platform wheels (parallel with test-python after test-rust)
   build-wheels-cross:
@@ -358,9 +365,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: ./.github/actions/setup-mise
         with:
-          python-version: "3.12"
+          install-args: python
       - name: Build wheel (dev build for cross-platform validation)
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
@@ -414,12 +421,10 @@ jobs:
   e2e:
     name: E2E (MCP ${{ matrix.mcp-features.name }} features)
     needs: [build-test-wheel-ubuntu]
-    # The ML-DSA TLS case needs OpenSSL 3.5+: this image's CLI and a uv-managed Python have it.
+    # The ML-DSA TLS case needs OpenSSL 3.5+: this image's CLI and the mise-provided
+    # standalone Python have it.
     runs-on: ubuntu-26.04
     timeout-minutes: 30
-    env:
-      UV_MANAGED_PYTHON: "1"
-      UV_PYTHON: "3.12"
     strategy:
       fail-fast: false
       matrix:
@@ -443,29 +448,21 @@ jobs:
         env:
           RUSTC_WRAPPER: sccache
           SCCACHE_GHA_ENABLED: "true"
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - uses: ./.github/actions/setup-mise
         with:
-          enable-cache: true
-          cache-dependency-glob: python/uv.lock
-          cache-suffix: e2e
+          install-args: python uv
       - name: Download wheel
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: test-wheel-ubuntu-latest
           path: python/dist
       - name: Install dependencies and wheel
-        run: |
-          uv sync --frozen --extra dev --no-install-project
-          uv pip install --no-index --find-links dist pyhdb_rs --reinstall-package pyhdb_rs
-        working-directory: python
+        run: mise run py:install-wheel
       - name: Run end-to-end tests
         # Test the downloaded wheel: no rebuild, and no source package from the cwd.
-        run: uv run --no-sync pytest ../tests/e2e
-        working-directory: python
+        run: mise run test:e2e-mcp
         env:
-          PYTHONSAFEPATH: "1"
           REQUIRE_MLDSA_TLS: "1"
-          HDB_MCP_BIN: ${{ github.workspace }}/target/debug/hdbconnect-mcp
 
   # Release-profile wheel, as published; interpreter-exit races only show up when repeated.
   e2e-release:
@@ -473,16 +470,15 @@ jobs:
     needs: [lint-rust-fmt, lint-rust-clippy, lint-python]
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    env:
-      PYTHONSAFEPATH: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      # The default 3.12 interpreter is intended here: CPython < 3.14 ends late threads
+      # with pthread_exit during finalization, which this job exercises.
+      - uses: ./.github/actions/setup-mise
         with:
-          # CPython < 3.14 ends late threads with pthread_exit during finalization.
-          python-version: "3.12"
+          install-args: python uv
       - name: Build release wheel
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
@@ -491,26 +487,16 @@ jobs:
           sccache: true
         env:
           SCCACHE_GHA_ENABLED: "true"
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          enable-cache: true
-          cache-dependency-glob: python/uv.lock
-          cache-suffix: e2e-release
       - name: Install dependencies and wheel
-        run: |
-          uv sync --frozen --extra dev --no-install-project
-          uv pip install --no-index --find-links dist pyhdb_rs --reinstall-package pyhdb_rs
-        working-directory: python
+        run: mise run py:install-wheel
       - name: Run wheel end-to-end tests
-        run: uv run --no-sync pytest ../tests/e2e --ignore-glob='*test_mcp*'
-        working-directory: python
+        run: mise run test:e2e -- --ignore-glob='*test_mcp*'
       - name: Repeat interpreter-exit tests
         run: |
           for i in $(seq 20); do
             echo "iteration $i"
-            uv run --no-sync pytest ../tests/e2e --ignore-glob='*test_mcp*' -k 'exit or teardown or forked' -q
+            mise run test:e2e -- --ignore-glob='*test_mcp*' -k 'exit or teardown or forked' -q
           done
-        working-directory: python
 
   # hdbconnect-py links libpython here; the other Rust jobs exclude it.
   test-rust-py:
@@ -524,16 +510,15 @@ jobs:
           persist-credentials: false
       - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3 # v1.3.0
         with:
-          bins: cargo-nextest
           cache-target: debug
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: ./.github/actions/setup-mise
         with:
-          python-version: "3.12"
+          install-args: python cargo-nextest
       - name: Run tests
-        run: cargo nextest run -p hdbconnect-py --all-features
+        run: mise run test:rust-py
         env:
           RUSTC_WRAPPER: sccache
           SCCACHE_GHA_ENABLED: "true"
@@ -572,17 +557,15 @@ jobs:
           persist-credentials: false
       - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3 # v1.3.0
         with:
-          bins: cargo-llvm-cov
           cache-target: release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: ./.github/actions/setup-mise
         with:
-          python-version: "3.12"
+          install-args: python aqua:taiki-e/cargo-llvm-cov
       - name: Generate coverage
-        # Exclude hdbconnect-py: PyO3 abi3 crates can't link Python standalone.
-        run: cargo llvm-cov --workspace --all-features --exclude hdbconnect-py --lcov --output-path lcov.info
+        run: mise run coverage:rust
         env:
           RUSTC_WRAPPER: sccache
           SCCACHE_GHA_ENABLED: "true"
@@ -631,20 +614,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Extract MSRV
-        id: msrv
-        run: |
-          MSRV=$(grep '^rust-version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
-          echo "version=$MSRV" >> $GITHUB_OUTPUT
       - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3 # v1.3.0
         with:
-          channel: ${{ steps.msrv.outputs.version }}
           cache-target: release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - uses: ./.github/actions/setup-mise
       - name: Check MSRV
-        run: cargo check --workspace
+        # The task installs the rust-version toolchain from Cargo.toml.
+        run: mise run msrv
         env:
           RUSTC_WRAPPER: sccache
           SCCACHE_GHA_ENABLED: "true"

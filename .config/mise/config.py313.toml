@@ -1,0 +1,6 @@
+# MISE_ENV=py313: Python 3.13 test matrix leg.
+[tools]
+python = "3.13"
+
+[env]
+UV_PYTHON = "3.13"
