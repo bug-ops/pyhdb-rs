@@ -44,6 +44,7 @@ pub mod error;
 #[cfg(feature = "test-utils")]
 #[doc(hidden)]
 pub mod formal;
+mod kernels;
 #[cfg(feature = "profiling")]
 pub mod profiling;
 pub mod schema;

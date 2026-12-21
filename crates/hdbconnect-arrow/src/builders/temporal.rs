@@ -16,12 +16,34 @@ use arrow_array::ArrayRef;
 use arrow_array::builder::{Date32Builder, Time64NanosecondBuilder, TimestampNanosecondBuilder};
 
 use crate::Result;
+use crate::kernels::temporal::{self as kernels, TemporalError};
 use crate::traits::builder::HanaCompatibleBuilder;
 use crate::traits::sealed::private::Sealed;
 use crate::types::conversion::value_kind;
 
 /// A parse error that names the failing part, never the parsed row data.
-fn invalid_part(column: &str, part: &str, kind: &str) -> crate::ArrowConversionError {
+fn temporal_error(
+    column: &str,
+    kind: &str,
+    expected: &str,
+    error: TemporalError,
+) -> crate::ArrowConversionError {
+    let part = match error {
+        TemporalError::Malformed => {
+            return crate::ArrowConversionError::value_conversion(
+                column,
+                format!("expected {expected} in {kind} value"),
+            );
+        }
+        TemporalError::InvalidDate => "date",
+        TemporalError::InvalidTime => "time",
+        TemporalError::OutOfRange => {
+            return crate::ArrowConversionError::value_conversion(
+                column,
+                "value is out of range for a nanosecond timestamp",
+            );
+        }
+    };
     crate::ArrowConversionError::value_conversion(column, format!("invalid {part} in {kind} value"))
 }
 
@@ -48,27 +70,10 @@ impl Date32BuilderWrapper {
         }
     }
 
-    /// Parse YYYY-MM-DD string and convert to days since Unix epoch.
+    /// Parse `YYYY-MM-DD` and convert to days since Unix epoch.
     fn parse_date_string(s: &str) -> Result<i32> {
-        // Format: "YYYY-MM-DD"
-        let parts: Vec<&str> = s.split('-').collect();
-        if parts.len() != 3 {
-            return Err(invalid_part("date", "date format", "DAYDATE"));
-        }
-
-        let year: i32 = parts[0]
-            .parse()
-            .map_err(|_| invalid_part("date", "year", "DAYDATE"))?;
-        let month: u32 = parts[1]
-            .parse()
-            .map_err(|_| invalid_part("date", "month", "DAYDATE"))?;
-        let day: u32 = parts[2]
-            .parse()
-            .map_err(|_| invalid_part("date", "day", "DAYDATE"))?;
-
-        // Calculate days since Unix epoch (1970-01-01)
-        // Using a simplified algorithm
-        Ok(days_from_ymd(year, month, day))
+        kernels::parse_date(s)
+            .map_err(|error| temporal_error("date", "DAYDATE", "YYYY-MM-DD", error))
     }
 
     /// Convert HANA date value to days since epoch.
@@ -141,27 +146,10 @@ impl Time64NanosecondBuilderWrapper {
         }
     }
 
-    /// Parse HH:MM:SS string and convert to nanoseconds since midnight.
+    /// Parse `HH:MM:SS` and convert to nanoseconds since midnight.
     fn parse_time_string(s: &str) -> Result<i64> {
-        // Format: "HH:MM:SS"
-        let parts: Vec<&str> = s.split(':').collect();
-        if parts.len() != 3 {
-            return Err(invalid_part("time", "time format", "SECONDTIME"));
-        }
-
-        let hour: u32 = parts[0]
-            .parse()
-            .map_err(|_| invalid_part("time", "hour", "SECONDTIME"))?;
-        let minute: u32 = parts[1]
-            .parse()
-            .map_err(|_| invalid_part("time", "minute", "SECONDTIME"))?;
-        let second: u32 = parts[2]
-            .parse()
-            .map_err(|_| invalid_part("time", "second", "SECONDTIME"))?;
-
-        // Convert to nanoseconds since midnight
-        let total_seconds = i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second);
-        Ok(total_seconds * 1_000_000_000)
+        kernels::parse_time(s)
+            .map_err(|error| temporal_error("time", "SECONDTIME", "HH:MM:SS", error))
     }
 
     /// Convert HANA time to nanoseconds since midnight.
@@ -234,72 +222,18 @@ impl TimestampNanosecondBuilderWrapper {
         }
     }
 
-    /// Parse ISO datetime string and convert to nanoseconds since epoch.
+    /// Parse an ISO datetime and convert to nanoseconds since epoch.
     ///
     /// Formats:
     /// - `LongDate`: "YYYY-MM-DDTHH:MM:SS.FFFFFFF" (7 decimal places = 100ns)
     /// - `SecondDate`: "YYYY-MM-DDTHH:MM:SS"
     fn parse_datetime_string(s: &str) -> Result<i64> {
-        // Split date and time parts
-        let parts: Vec<&str> = s.split('T').collect();
-        if parts.len() != 2 {
-            return Err(invalid_part("timestamp", "datetime format", "timestamp"));
-        }
-
-        // Parse date part
-        let date_parts: Vec<&str> = parts[0].split('-').collect();
-        if date_parts.len() != 3 {
-            return Err(invalid_part("timestamp", "date", "timestamp"));
-        }
-
-        let year: i32 = date_parts[0]
-            .parse()
-            .map_err(|_| invalid_part("timestamp", "year", "timestamp"))?;
-        let month: u32 = date_parts[1]
-            .parse()
-            .map_err(|_| invalid_part("timestamp", "month", "timestamp"))?;
-        let day: u32 = date_parts[2]
-            .parse()
-            .map_err(|_| invalid_part("timestamp", "day", "timestamp"))?;
-
-        // Parse time part (may include fractional seconds)
-        let time_str = parts[1];
-        let (time_part, frac_nanos) = time_str.find('.').map_or((time_str, 0), |dot_pos| {
-            let frac_str = &time_str[dot_pos + 1..];
-            // HANA LongDate uses 7 decimal places (100-nanosecond precision)
-            // Pad or truncate to 9 digits for nanoseconds
-            let padded = format!("{frac_str:0<9}");
-            let frac: i64 = padded[..9].parse().unwrap_or(0);
-            (&time_str[..dot_pos], frac)
-        });
-
-        let time_parts: Vec<&str> = time_part.split(':').collect();
-        if time_parts.len() != 3 {
-            return Err(invalid_part("timestamp", "time", "timestamp"));
-        }
-
-        let hour: u32 = time_parts[0]
-            .parse()
-            .map_err(|_| invalid_part("timestamp", "hour", "timestamp"))?;
-        let minute: u32 = time_parts[1]
-            .parse()
-            .map_err(|_| invalid_part("timestamp", "minute", "timestamp"))?;
-        let second: u32 = time_parts[2]
-            .parse()
-            .map_err(|_| invalid_part("timestamp", "second", "timestamp"))?;
-
-        // Calculate total nanoseconds since epoch
-        let days = days_from_ymd(year, month, day);
-        let seconds = i128::from(days) * 86_400
-            + i128::from(hour) * 3600
-            + i128::from(minute) * 60
-            + i128::from(second);
-
-        // ASSUMPTION: reject rather than change the Arrow time unit (#317 allows either)
-        i64::try_from(seconds * 1_000_000_000 + i128::from(frac_nanos)).map_err(|_| {
-            crate::ArrowConversionError::value_conversion(
+        kernels::parse_datetime(s).map_err(|error| {
+            temporal_error(
                 "timestamp",
-                "value is out of range for a nanosecond timestamp",
+                "timestamp",
+                "YYYY-MM-DDTHH:MM:SS[.FFFFFFF]",
+                error,
             )
         })
     }
@@ -354,28 +288,6 @@ impl HanaCompatibleBuilder for TimestampNanosecondBuilderWrapper {
     fn capacity(&self) -> Option<usize> {
         Some(self.builder.capacity())
     }
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
-// Helper Functions
-// ═══════════════════════════════════════════════════════════════════════════
-
-/// Calculate days since Unix epoch (1970-01-01) from year, month, day.
-///
-/// Uses a simplified algorithm that handles leap years correctly.
-#[expect(
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss,
-    reason = "calendar arithmetic on HANA dates, years 1 to 9999, stays far inside both ranges"
-)]
-const fn days_from_ymd(year: i32, month: u32, day: u32) -> i32 {
-    // Algorithm from https://howardhinnant.github.io/date_algorithms.html
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u32;
-    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe as i32 - 719_468
 }
 
 #[cfg(test)]
@@ -496,45 +408,6 @@ mod tests {
         builder.append_null();
         let _array = builder.finish();
         assert_eq!(builder.len(), 0);
-    }
-
-    // ═══════════════════════════════════════════════════════════════════════════
-    // days_from_ymd Tests
-    // ═══════════════════════════════════════════════════════════════════════════
-
-    #[test]
-    fn test_days_from_ymd_epoch() {
-        assert_eq!(days_from_ymd(1970, 1, 1), 0);
-    }
-
-    #[test]
-    fn test_days_from_ymd_day_after_epoch() {
-        assert_eq!(days_from_ymd(1970, 1, 2), 1);
-    }
-
-    #[test]
-    fn test_days_from_ymd_before_epoch() {
-        assert_eq!(days_from_ymd(1969, 12, 31), -1);
-    }
-
-    #[test]
-    fn test_days_from_ymd_year_2000() {
-        assert_eq!(days_from_ymd(2000, 1, 1), 10957);
-    }
-
-    #[test]
-    fn test_days_from_ymd_leap_year() {
-        // 2000 is a leap year
-        assert_eq!(days_from_ymd(2000, 2, 29), 10957 + 31 + 28);
-        // 2024 is a leap year
-        let days_2024_feb_29 = days_from_ymd(2024, 2, 29);
-        let days_2024_mar_1 = days_from_ymd(2024, 3, 1);
-        assert_eq!(days_2024_mar_1 - days_2024_feb_29, 1);
-    }
-
-    #[test]
-    fn test_days_from_ymd_end_of_year() {
-        assert_eq!(days_from_ymd(1970, 12, 31), 364);
     }
 
     // ═══════════════════════════════════════════════════════════════════════════

@@ -1,0 +1,27 @@
+[package]
+name = "hdbconnect-formal-tests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Differential tests of the hdbconnect-arrow kernels against the Lean oracle"
+authors.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+# Dependencies sorted ALPHABETICALLY
+[dependencies]
+arrow-array = { workspace = true }
+arrow-buffer = { workspace = true }
+bigdecimal = { workspace = true }
+hdbconnect-arrow = { workspace = true, features = ["test-utils"] }
+hdbconnect_async = { workspace = true }
+num-bigint = { workspace = true }
+num-traits = { workspace = true }
+proptest = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }

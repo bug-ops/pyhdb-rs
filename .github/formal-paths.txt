@@ -1,0 +1,23 @@
+# Paths whose change runs the formal CI jobs (ci.yml `changes` job). One bash glob per line;
+# `*` also matches `/`. Every `crates/` and `specs/` path in formal/trace.yaml must match a line
+# (checked by formal-verify). This file itself always triggers the jobs and is not listed here.
+formal/*
+crates/hdbconnect-formal-tests/*
+crates/hdbconnect-arrow/src/kernels/*
+crates/hdbconnect-arrow/src/builders/decimal.rs
+crates/hdbconnect-arrow/src/builders/temporal.rs
+crates/hdbconnect-arrow/src/formal.rs
+crates/hdbconnect-arrow/src/lib.rs
+crates/hdbconnect-arrow/src/error.rs
+crates/hdbconnect-arrow/src/types/hana.rs
+crates/hdbconnect-arrow/src/types/decimal_parameter.rs
+crates/hdbconnect-arrow/src/conversion/batch.rs
+crates/hdbconnect-arrow/Cargo.toml
+Cargo.toml
+Cargo.lock
+rust-toolchain.toml
+.config/mise/*
+.github/workflows/ci.yml
+.github/workflows/formal.yml
+.github/actions/setup-mise/*
+specs/009-formal-numeric-kernels/spec.md

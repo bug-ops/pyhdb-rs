@@ -1,0 +1,110 @@
+version: 1
+package: Hdb
+# Assumptions A1-A4 (hdbconnect Display format, pre-1582 labels, 24:00:00, empty values) are
+# recorded in specs/009-formal-numeric-kernels/spec.md section 7: trace.yaml has no assumption key.
+requirements:
+  FR-009-001:
+    source: specs/009-formal-numeric-kernels/spec.md
+    kind: algorithm
+    target: L2
+    modules: [crates/hdbconnect-arrow/src/kernels/decimal.rs]
+    oracle_ops: [rescale]
+    statements:
+      - prop: Hdb.Spec.rescaleI128Exact
+        theorem: Hdb.Proofs.rescaleI128Exact
+      - prop: Hdb.Spec.rescaleToI128Exact
+        theorem: Hdb.Proofs.rescaleToI128Exact
+      - prop: Hdb.Spec.rescaleToI256Exact
+        theorem: Hdb.Proofs.rescaleToI256Exact
+      - prop: Hdb.Spec.rescaleBigSound
+        theorem: Hdb.Proofs.rescaleBigSound
+    witnesses: [Hdb.Spec.smallMantissa_witness, Hdb.Spec.rescaleI128Exact_witness, Hdb.Spec.rescaleBigSound_witness]
+  FR-009-002:
+    source: specs/009-formal-numeric-kernels/spec.md
+    kind: algorithm
+    target: L2
+    modules: [crates/hdbconnect-arrow/src/kernels/decimal.rs]
+    oracle_ops: [rescale]
+    statements:
+      - prop: Hdb.Spec.pathsAgree
+        theorem: Hdb.Proofs.pathsAgree
+    witnesses: [Hdb.Spec.pathsAgree_witness]
+  FR-009-003:
+    source: specs/009-formal-numeric-kernels/spec.md
+    kind: algorithm
+    target: L2
+    modules: [crates/hdbconnect-arrow/src/kernels/decimal.rs]
+    oracle_ops: [round_half_even]
+    statements:
+      - prop: Hdb.Spec.roundHalfEvenNearest
+        theorem: Hdb.Proofs.roundHalfEvenNearest
+      - prop: Hdb.Spec.rheRoundsHalfEven
+        theorem: Hdb.Proofs.rheRoundsHalfEven
+      - prop: Hdb.Spec.roundsHalfEvenUnique
+        theorem: Hdb.Proofs.roundsHalfEvenUnique
+      - prop: Hdb.Spec.divideHalfEvenAgrees
+        theorem: Hdb.Proofs.divideHalfEvenAgrees
+    witnesses: [Hdb.Spec.smallMantissa_witness, Hdb.Spec.roundHalfEvenNearest_witness, Hdb.Spec.roundsHalfEvenUnique_witness, Hdb.Spec.rheRoundsHalfEven_witness, Hdb.Spec.divideHalfEvenAgrees_witness]
+  FR-009-004:
+    source: specs/009-formal-numeric-kernels/spec.md
+    kind: algorithm
+    target: L2
+    modules: [crates/hdbconnect-arrow/src/kernels/decimal.rs]
+    oracle_ops: [convert]
+    statements:
+      - prop: Hdb.Spec.convert128Exact
+        theorem: Hdb.Proofs.convert128Exact
+      - prop: Hdb.Spec.convert256Exact
+        theorem: Hdb.Proofs.convert256Exact
+      - prop: Hdb.Spec.convert128HalfEven
+        theorem: Hdb.Proofs.convert128HalfEven
+      - prop: Hdb.Spec.convert256HalfEven
+        theorem: Hdb.Proofs.convert256HalfEven
+    witnesses: [Hdb.Spec.smallMantissa_witness, Hdb.Spec.convert128Exact_witness, Hdb.Spec.convert256Exact_witness, Hdb.Spec.convert128HalfEven_witness, Hdb.Spec.convert256HalfEven_witness]
+  FR-009-008:
+    source: specs/009-formal-numeric-kernels/spec.md
+    kind: algorithm
+    target: L2
+    modules: [crates/hdbconnect-arrow/src/kernels/temporal.rs]
+    oracle_ops: [parse_temporal]
+    statements:
+      - prop: Hdb.Spec.daysFromCivilCorrect
+        theorem: Hdb.Proofs.daysFromCivilCorrect
+    witnesses: [Hdb.Spec.daysFromCivilCorrect_witness]
+  FR-009-009:
+    source: specs/009-formal-numeric-kernels/spec.md
+    kind: algorithm
+    target: L2
+    modules: [crates/hdbconnect-arrow/src/kernels/temporal.rs]
+    oracle_ops: [parse_temporal]
+    statements:
+      - prop: Hdb.Spec.parseRenderIsoDate
+        theorem: Hdb.Proofs.parseRenderIsoDate
+      - prop: Hdb.Spec.parseRenderIsoTime
+        theorem: Hdb.Proofs.parseRenderIsoTime
+      - prop: Hdb.Spec.parseRenderIsoSecondDate
+        theorem: Hdb.Proofs.parseRenderIsoSecondDate
+      - prop: Hdb.Spec.parseRenderIsoLongDate
+        theorem: Hdb.Proofs.parseRenderIsoLongDate
+      - prop: Hdb.Spec.parseDateOnlyRendered
+        theorem: Hdb.Proofs.parseDateOnlyRendered
+      - prop: Hdb.Spec.parseTimeOnlyRendered
+        theorem: Hdb.Proofs.parseTimeOnlyRendered
+      - prop: Hdb.Spec.parseDatetimeOnlyRendered
+        theorem: Hdb.Proofs.parseDatetimeOnlyRendered
+    witnesses: [Hdb.Spec.parseRenderIsoDate_witness, Hdb.Spec.parseRenderIsoTime_witness, Hdb.Spec.parseRenderIsoSecondDate_witness, Hdb.Spec.parseRenderIsoLongDate_witness, Hdb.Spec.parseDateOnlyRendered_witness, Hdb.Spec.parseTimeOnlyRendered_witness, Hdb.Spec.parseDatetimeOnlyRendered_witness, Hdb.Spec.julianLeapRejected_witness, Hdb.Spec.hour24Rejected_witness, Hdb.Spec.fractionNonDigitRejected_witness, Hdb.Spec.fractionSixDigitsRejected_witness]
+  FR-009-010:
+    source: specs/009-formal-numeric-kernels/spec.md
+    kind: algorithm
+    target: L2
+    modules: [crates/hdbconnect-arrow/src/kernels/temporal.rs]
+    oracle_ops: [parse_temporal]
+    statements:
+      - prop: Hdb.Spec.parseDatetimeOnlyRendered
+        theorem: Hdb.Proofs.parseDatetimeOnlyRendered
+      - prop: Hdb.Spec.parseDatetimeRange
+        theorem: Hdb.Proofs.parseDatetimeRange
+    witnesses: [Hdb.Spec.parseDatetimeRange_witness, Hdb.Spec.parseDatetimeOnlyRendered_witness]
+exceptions:
+  native_decide: []
+  implemented_by: []

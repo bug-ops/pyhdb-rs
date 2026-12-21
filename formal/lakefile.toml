@@ -1,0 +1,14 @@
+name = "hdb"
+defaultTargets = ["Hdb", "oracle"]
+
+[leanOptions]
+autoImplicit = false
+relaxedAutoImplicit = false
+linter.missingDocs = true
+
+[[lean_lib]]
+name = "Hdb"
+
+[[lean_exe]]
+name = "oracle"
+root = "Oracle"

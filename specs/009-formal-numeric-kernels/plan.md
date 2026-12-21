@@ -6,7 +6,7 @@ tags:
   - plan
   - formal
 created: 2026-12-21
-status: draft
+status: permanent
 related:
   - "[[009-formal-numeric-kernels/spec|spec]]"
   - "[[004-arrow-conversion/plan|004 plan]]"
@@ -38,7 +38,7 @@ graph TD
 | Temporal grammar | Exactly hdbconnect's ISO Display language, strict | Removes silent normalization and the `unwrap_or(0)` and the multibyte panic | Lenient parse (keeps defects) |
 | Typed input | `CivilDate`, `TimeOfDay` with checked constructors | Day 0 and month 13 unrepresentable for `days_from_civil` | Raw `u32`/`i32` |
 | Model strings | `List Char`, non-ASCII is `malformed` on both sides | No `String` lemmas; bytes vs chars cannot diverge | `String` model |
-| Witnesses | `rfl`, never `decide` or `native_decide`; Model parsers structurally recursive | Lean 4.36 has no `DecidableEq` for `Except`; kernel reduces structural recursion | Well-founded recursion |
+| Witnesses | `decide +kernel` (kernel-checked, no extra axiom), never `native_decide`; a derived `DecidableEq` for `Except` lives in a Spec file; Model parsers structurally recursive | Lean 4.36 core has no `DecidableEq` for `Except`; the kernel reduces structural recursion | `rfl` (fails on deep recursion), well-founded recursion |
 | D4 HalfEven | Equation against `halfEvenAt` defined via `RoundsHalfEven` | A characterization, not a copy of the model | Compare with model |
 | Gate source | Pinned pjs commit, ancestor of its `main`, fetched by task | One place for the SHA; rejects fork-network commits | Vendor scripts (drift) |
 | Delivery | Single PR, commits in fixed order: Rust behaviour, Lean L0/L1 + oracle, mise/CI, L2 proofs | Reviewable size is smaller than the line count (proofs need no line review) | Stacked PRs (cut at commit boundaries if review stalls) |
@@ -121,9 +121,25 @@ Single PR; Rust behaviour change first. Statements go to the user for approval a
 
 - Day-preserving pre-1582 DAYDATE conversion (needs a live HANA check and a user decision): enhancement, P3.
 - The upstream isolation check of the verify job is not parameterized for a consumer repository; fix upstream: tech-debt, P3.
-- D5-D7 (FR-009-005..007) and L3: separate issues.
+- D5-D7 (FR-009-005..007): #417. L3: #418. Pre-1582 DAYDATE semantics: #419.
 
-## 11. See Also
+## 11. Deviations
+
+Approved deviations from the plan as written, recorded at spec sync.
+
+| ID | Deviation | Approval |
+|----|-----------|----------|
+| DV-1 | `FLOATING_DECIMAL_PRECISION` and `FLOATING_DECIMAL_SCALE` live in `kernels::decimal` (builders re-export them `pub(crate)`) so the kernel does not depend on `builders` | impl-critic: in scope under NFR-MNT-009-001 |
+| DV-2 (D-1) | `days_from_civil` is modelled on `Nat` with guards equal to the Rust intermediate bounds; the final value is formed in `Int`. Equivalent on `CivilDate` because year >= 1 makes Hinnant's `y` non-negative | architect ruling D-1 |
+| DV-3 (D-2) | Witnesses are checked by `decide +kernel` (no extra axiom), with a derived `DecidableEq` for `Except` in a Spec file; this replaces `rfl` | architect ruling D-2 |
+| DV-4 (D-3) | `parseDatetimeOnlyRendered` is also traced by FR-009-010 and carries "ok implies render"; `parseDatetimeRange` carries `Fits` and the `outOfRange` equivalence | architect ruling D-3 |
+| DV-5 (D-4) | Statements over a big-integer mantissa carry `bitLen m.natAbs <= 4294967295` (`SmallMantissa`), recorded as assumption A5; no code fix, no follow-up | architect ruling D-4 option (b), approved by the user with the statements digest |
+| DV-6 (D-5) | `Oracle.lean` decodes the string fields (`kind`, `column`, `rounding`, `kernel`) and passes typed arguments to the model; an unknown value is an `error`, never a default | architect ruling D-5 |
+| DV-7 | `formal/` was written by the developer tracks, not by the sdd agent | user decision |
+| DV-8 | The formal gate is fetched from the upstream repository at a pinned commit (ancestor of its `main`), not vendored | plan, user-approved |
+| DV-9 | One PR instead of two stacked PRs, committed in a fixed order so it can be cut at commit boundaries | plan M7 |
+
+## 12. See Also
 
 - [[009-formal-numeric-kernels/spec|spec]]
 - [[009-formal-numeric-kernels/tasks|tasks]]

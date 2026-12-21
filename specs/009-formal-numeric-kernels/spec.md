@@ -7,7 +7,7 @@ tags:
   - formal
   - arrow
 created: 2026-12-21
-status: draft
+status: permanent
 related:
   - "[[constitution]]"
   - "[[004-arrow-conversion/spec|004 Arrow conversion]]"
@@ -38,9 +38,9 @@ The decimal and temporal kernels have machine-checked specifications (Lean 4, le
 ### Out of Scope (phase 1)
 
 > [!warning] Deferred
-> - **FR-009-005..007 (D5-D7)**: the parameter binding checks (`DecimalParameter`, `DecimalFit`, float text overflow) and their wire-format shortening. Ids are reserved; the follow-up issue is filed by the lead.
-> - **L3**: extraction of `kernels/*.rs` to Lean (Aeneas) to prove Rust panic-freedom. Until then panic-freedom of the Rust kernels is evidenced by types and differential tests only.
-> - Pre-1582 calendar semantics (day-preserving conversion of DAYDATE); see A2 and the follow-up.
+> - **FR-009-005..007 (D5-D7)**: the parameter binding checks (`DecimalParameter`, `DecimalFit`, float text overflow) and their wire-format shortening. Ids are reserved; tracked in #417.
+> - **L3** (#418): extraction of `kernels/*.rs` to Lean (Aeneas) to prove Rust panic-freedom. Until then panic-freedom of the Rust kernels is evidenced by types and differential tests only.
+> - Pre-1582 calendar semantics (day-preserving conversion of DAYDATE, #419); see A2.
 
 Also out: any change to Arrow type mapping, public API, Python or MCP layers.
 
@@ -78,13 +78,13 @@ Each requirement below is tagged `Formal` (kind `algorithm`), target L2. The def
 
 ### FR-009-001
 
-WHEN a decimal mantissa and exponent are rescaled to a target scale by `rescale_i128`, `rescale_to_i128` or `rescale_to_i256` THE SYSTEM SHALL return the exact rescaled value if it is an integer that fits the target width, `scale_loss` if the exact value is not an integer, and `overflow` if it is an integer that does not fit; it SHALL NOT wrap, truncate or panic for any `i64` exponent, including `i64::MIN` and `i64::MAX`.
+WHEN a decimal mantissa and exponent are rescaled to a target scale by `rescale_i128`, `rescale_to_i128` or `rescale_to_i256` THE SYSTEM SHALL return the exact rescaled value if it is an integer that fits the target width, `scale_loss` if the exact value is not an integer, and `overflow` if it is an integer that does not fit; it SHALL NOT wrap, truncate or panic for any `i64` exponent, including `i64::MIN` and `i64::MAX`. The statements cover big-integer mantissas of at most 2^32-1 bits (A5).
 
 **Priority**: must
 **Formal**: algorithm
 **Formal target**: L2
 **Justification** (D1): user-requested in #411; defects #319, #347.
-**Property**: for every mantissa (`i128` for the `i128` kernel, any integer for the others) and every `i64` exponent, the outcome equals `specRescale`, defined from the exact rational value; `overflow` implies a non-zero mantissa and an exponent that cannot fit.
+**Property**: for every mantissa (`i128` for the `i128` kernel, any integer with `bitLen m.natAbs <= 4294967295` for the others, see A5) and every `i64` exponent, the outcome equals `specRescale`, defined from the exact rational value; `overflow` implies a non-zero mantissa and an exponent that cannot fit. The big-integer statements (`rescaleToI128Exact`, `rescaleToI256Exact`, `rescaleBigSound`) carry the mantissa-size hypothesis; the `i128`-typed statement does not.
 
 ### FR-009-002
 
@@ -98,28 +98,28 @@ WHEN the same mantissa and exponent are rescaled through the `i128` path and thr
 
 ### FR-009-003
 
-WHEN a value is rounded by `round_half_even` or `divide_half_even` by `10^k` THE SYSTEM SHALL return the integer nearest to the exact quotient, choosing the even integer on a tie.
+WHEN a value is rounded by `round_half_even` or `divide_half_even` by `10^k` THE SYSTEM SHALL return the integer nearest to the exact quotient, choosing the even integer on a tie. The statements cover big-integer mantissas of at most 2^32-1 bits (A5).
 
 **Priority**: must
 **Formal**: algorithm
 **Formal target**: L2
 **Justification** (D3): user-requested in #411; #319 (the rounding path was added after the first fix).
-**Property**: the result satisfies `RoundsHalfEven` (nearest, tie to even), that relation has at most one solution, and the `i128` divider agrees with the big-integer one and fits `i128` for `k <= 38`.
+**Property**: for every integer mantissa with `bitLen m.natAbs <= 4294967295` (A5) the result satisfies `RoundsHalfEven` (nearest, tie to even); that relation has at most one solution; the floor-based reference `rhe`, which FR-009-004 builds `halfEvenAt` on, is itself a nearest-with-ties-to-even quotient (`rheRoundsHalfEven`: `RoundsHalfEven m p (rhe m p)` for every `p > 0`, no size hypothesis); and the `i128` divider agrees with the big-integer one and fits `i128` for `k <= 38` (an `i128`-typed statement, no size hypothesis).
 
 ### FR-009-004
 
-WHEN a DECIMAL value is converted for a `Decimal128(p, s)` or `Decimal256(76, 38)` column THE SYSTEM SHALL, under `DecimalRounding::Exact`, return the value only if it is exactly representable and fits precision `p`, reporting `scale_loss` or `overflow` otherwise; and under `DecimalRounding::HalfEven`, never report `scale_loss`, and return the half-even rounding of the value at scale `s` if its magnitude is below `10^p`, else `overflow`.
+WHEN a DECIMAL value is converted for a `Decimal128(p, s)` or `Decimal256(76, 38)` column THE SYSTEM SHALL, under `DecimalRounding::Exact`, return the value only if it is exactly representable and fits precision `p`, reporting `scale_loss` or `overflow` otherwise; and under `DecimalRounding::HalfEven`, never report `scale_loss`, and return the half-even rounding of the value at scale `s` if its magnitude is below `10^p`, else `overflow`. The statements cover big-integer mantissas of at most 2^32-1 bits (A5).
 
 **Priority**: must
 **Formal**: algorithm
 **Formal target**: L2
 **Justification** (D4): user-requested in #411; #299, #319, #347.
-**Property**: `convert128Exact`/`convert256Exact` are a trichotomy over `SameValue`; `convert128HalfEven`/`convert256HalfEven` are equations against `halfEvenAt`, a reference defined from `RoundsHalfEven` independently of the model.
+**Property**: `convert128Exact`/`convert256Exact` are a trichotomy over `SameValue`; `convert128HalfEven`/`convert256HalfEven` are equations against `halfEvenAt`, a reference built on the floor-based `rhe` and defined independently of the model; the theorem `rheRoundsHalfEven` ties `rhe` to `RoundsHalfEven`, and a reviewer reads the `rhe` definition directly. All four carry the hypothesis `bitLen m.natAbs <= 4294967295` on the mantissa (A5).
 
 ### FR-009-005 .. FR-009-007
 
 > [!warning] Reserved, deferred (not in phase 1)
-> D5-D7: binding range checks and wire shortening (`DecimalParameter`, `DecimalFit`, floating/fixed fit). These ids are reserved so that they do not renumber; they carry no `Formal` tag until a follow-up issue schedules them. Nothing in phase 1 implements or proves them.
+> D5-D7: binding range checks and wire shortening (`DecimalParameter`, `DecimalFit`, floating/fixed fit). These ids are reserved so that they do not renumber; they carry no `Formal` tag until #417 schedules them. Nothing in phase 1 implements or proves them.
 
 ### Temporal kernels
 
@@ -144,7 +144,7 @@ WHEN date, time, `SECONDDATE` or `LONGDATE` text is parsed THE SYSTEM SHALL acce
 **Property**:
 - Round trip: `parseRenderIsoDate/Time/SecondDate/LongDate` quantify over valid `CivilDate`/`TimeOfDay` values (and `f < 10^7`).
 - Acceptance direction: `parseDateOnlyRendered`, `parseTimeOnlyRendered` and `parseDatetimeOnlyRendered` state that `ok` implies the input is an ISO render of a valid value, so a non-digit fraction mapped to 0, a 6- or 8-digit fraction, or a sign or space anywhere violates an approved statement.
-- Witnesses pin the approved rejections in the model by `rfl`: `julianLeapRejected_witness` (`1500-02-29` is `invalidDate`), `hour24Rejected_witness` (`24:00:00` is `invalidTime`), `fractionNonDigitRejected_witness` and `fractionSixDigitsRejected_witness` (both `malformed`).
+- Witnesses pin the approved rejections in the model, checked by `decide +kernel`: `julianLeapRejected_witness` (`1500-02-29` is `invalidDate`), `hour24Rejected_witness` (`24:00:00` is `invalidTime`), `fractionNonDigitRejected_witness` and `fractionSixDigitsRejected_witness` (both `malformed`).
 
 > [!warning] Narrowed domain
 > T2 quantifies over valid ISO values, not over every string hdbconnect's `Display` can render. Display equals the ISO render for every raw value except the 12 Julian-only labels and `SECONDTIME` raw 86401 (A1, A2, A3), which are rejected and pinned by the witnesses above and by Rust regression tests. Each T2/T3 statement states this in its doc comment.
@@ -157,7 +157,7 @@ WHEN a `SECONDDATE` or `LONGDATE` is converted to nanoseconds THE SYSTEM SHALL r
 **Formal**: algorithm
 **Formal target**: L2
 **Justification** (T3): user-requested in #411; #317.
-**Property**: `parseDatetimeRange` states that `ok n` implies `n` fits `i64` and is the exact nanosecond count of a SecondDate/LongDate render, and that `outOfRange` holds exactly when the exact count does not fit. `parseDatetimeOnlyRendered` (also traced by FR-009-009) fixes the acceptance direction; together they characterize the parser.
+**Property**: `parseDatetimeRange` states that `ok n` implies `n` fits `i64`, and that `outOfRange` holds exactly when the text is an ISO render whose exact nanosecond count does not fit `i64`. That an accepted text is a render with `n` its exact count is stated by `parseDatetimeOnlyRendered` (also traced by FR-009-009), not by `parseDatetimeRange`; together they characterize the parser.
 
 ### FR-009-011
 
@@ -206,7 +206,7 @@ The gate is fetched from a pinned commit of the upstream repository, verified to
 | Minute or second `60`, hour `25` | Error (`invalidTime`) |
 | Fraction not 7 ASCII digits (`abcdefg`, 6 or 8 digits, multibyte), leading `+`, whitespace, non-ASCII | Error (`malformed`); no panic |
 | `9999-12-31`, `0001-01-01` as DAYDATE | Converted (fits `i32`) |
-| Timestamp beyond i64 nanoseconds (before 1677-09-21T00:12:43.1452412 or after 2262-04-11T23:47:16.8547758) | Error (`outOfRange`) |
+| Timestamp beyond i64 nanoseconds (before 1677-09-21T00:12:43.1452242, the lowest accepted label, or after 2262-04-11T23:47:16.8547758, the highest; `...1452241` and `...8547759` are out of range) | Error (`outOfRange`) |
 | Empty values: DAYDATE raw 0, SECONDTIME raw 0 and 1, LONGDATE/SECONDDATE raw 0 | Convert like the first valid value (see A4); no `day = 0` reaches the parser |
 | One rejected temporal value in a batch | The whole `rows_to_record_batch` / batch-processor call fails, not just the row (`conversion/batch.rs:50`, `process_row(row)?`); accepted by the user |
 
@@ -224,6 +224,7 @@ The gate is fetched from a pinned commit of the upstream repository, verified to
 | A2 | Pre-1582 labels are read as proleptic Gregorian | hdbconnect renders the Julian calendar before 1582-10-15; the conversion keeps the label, not the day number. The 12 Julian-only Feb 29 are rejected (accepted by the user). Day-preserving semantics are a follow-up |
 | A3 | HANA never stores `SECONDTIME` raw 86401 (`24:00:00`) | Cannot be checked without a live HANA. If it does, the value is rejected (accepted by the user) |
 | A4 | Empty values convert like the first valid value | DAYDATE raw 0 renders `0001-01-01` (same as raw 1); SECONDTIME raw 0 and 1 render `00:00:00`; LONGDATE/SECONDDATE raw 0 render `0001-01-01T00:00:00[.0000000]`. This answers the empty-date question: no `day = 0` reaches the parser |
+| A5 | HANA DECIMAL mantissas are at most 113 bits | The Rust big-integer kernels filter exponents with `u32::try_from`, so their results differ from the exact ones only for mantissas of at least 2^32 bits (about 512 MiB), which HANA cannot produce. The Formal statements over a big-integer mantissa (`rescaleToI128Exact`, `rescaleToI256Exact`, `rescaleBigSound`, `roundHalfEvenNearest`, the four `convert*` statements) therefore carry the hypothesis `bitLen m.natAbs <= 4294967295`; values beyond it are outside every statement. No code fix and no follow-up; the hypothesis is approved with the statements digest |
 
 ## 8. Success Criteria
 
@@ -253,7 +254,7 @@ The gate is fetched from a pinned commit of the upstream repository, verified to
 
 ## 10. Open Questions
 
-- [NEEDS CLARIFICATION: does HANA count DAYDATE days on the hybrid (Julian before 1582-10-15) calendar? Decides day-preserving conversion before 1582. Needs a live HANA; follow-up enhancement, P3.]
+- [NEEDS CLARIFICATION: does HANA count DAYDATE days on the hybrid (Julian before 1582-10-15) calendar? Decides day-preserving conversion before 1582. Needs a live HANA; tracked in #419.]
 
 ## 11. See Also
 

@@ -17,7 +17,7 @@ related:
 > [!info] Metadata
 > **Baseline**: version 0.6.0, commit e4f1339
 > **Evidence**: current behavior below comes from code reading unless an issue states otherwise; no live HANA was available.
-> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA. The backlog sweep delta (`changes/archive/2026-12-07-p0-p3-backlog-sweep.md`) is applied with the same level of evidence, as is the second sweep (`changes/archive/2026-12-08-p1-p4-backlog-sweep.md`) and the third (`changes/archive/2026-12-08-issue-365-backlog-sweep.md`). The parameter range fixes (`changes/archive/2026-12-08-issue-387-binding-and-mcp-fixes.md`) are applied with the same level of evidence.
+> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA. The backlog sweep delta (`changes/archive/2026-12-07-p0-p3-backlog-sweep.md`) is applied with the same level of evidence, as is the second sweep (`changes/archive/2026-12-08-p1-p4-backlog-sweep.md`) and the third (`changes/archive/2026-12-08-issue-365-backlog-sweep.md`). The parameter range fixes (`changes/archive/2026-12-08-issue-387-binding-and-mcp-fixes.md`) are applied with the same level of evidence. Strict temporal parsing (`changes/archive/2026-12-21-formal-numeric-kernels.md`, [[009-formal-numeric-kernels/spec|009]]) is verified by unit tests, differential tests against the Lean model and machine-checked proofs of the model, not against a real SAP HANA.
 
 ## 1. Overview
 
@@ -63,7 +63,7 @@ WHEN rows are appended THE SYSTEM SHALL emit a batch each time the batch size is
 
 ### FR-003
 
-IF a value cannot be represented in its target type (overflow, range, unexpected variant) THEN THE SYSTEM SHALL return a typed `ArrowConversionError` and SHALL NOT wrap, truncate or format it as debug text, unless the caller opted into `DecimalRounding::HalfEven`, which rounds half to even at the column scale. Conversion errors name the kind of value and the failing part, never the value.
+IF a value cannot be represented in its target type (overflow, range, unexpected variant) THEN THE SYSTEM SHALL return a typed `ArrowConversionError` and SHALL NOT wrap, truncate or format it as debug text, unless the caller opted into `DecimalRounding::HalfEven`, which rounds half to even at the column scale. Conversion errors name the kind of value and the failing part, never the value. A temporal value whose text is not a valid ISO rendering (`24:00:00`, an impossible date, a fraction that is not seven digits) is such a value.
 
 **Priority**: must
 
@@ -137,6 +137,10 @@ Conversion is testable offline through `RowLike` and `MockRow` (feature `test-ut
 | Dates outside the nanosecond timestamp range (about 1677 to 2262), such as `9999-12-31` | Conversion error; the time unit stays nanoseconds |
 | DECIMAL without a fixed scale | Exact in Decimal256(76, 38) by default; a value not representable there is an error. Polars 2.0 cannot read Decimal256: select Decimal128(38, s) or cast to `DECIMAL(p, s)` in SQL |
 | Value with more fraction digits than the column scale | Error, not truncation; with `DecimalRounding::HalfEven` rounded half to even. Overflow after rounding is an error |
+| `SECONDTIME` raw 86401 (`24:00:00`) | Conversion error; previously an invalid Time64 |
+| DAYDATE label `YYYY-02-29` for a centurial year 100..1500 that is Julian-only (12 values) | Conversion error; previously shifted to 1 March |
+| Temporal text that is not exactly the ISO rendering (non-digit or wrong-length fraction, sign, whitespace, non-ASCII) | Conversion error; no panic |
+| One rejected temporal value | The whole batch call fails, not only the row (`conversion/batch.rs:50`) |
 | Unsupported Arrow type in a caller schema, or invalid decimal precision and scale | Constructor returns an error |
 
 ## 7. Current Gaps
@@ -144,6 +148,7 @@ Conversion is testable offline through `RowLike` and `MockRow` (feature `test-ut
 | Gap | Requirement | Evidence | Reference |
 |-----|-------------|----------|-----------|
 | The floating `DECIMAL` digit limit in `DecimalParameter` is a workaround for the driver encoder | FR-008 (workaround) | driver code | #394 |
+| Pre-1582 DAYDATE is converted label-preserving (proleptic Gregorian), not day-preserving | FR-003 | code reading and offline port of `as_ymd`; HANA calendar unverified | #419 |
 | `BLOCATOR` columns map to `Utf8` in the schema and fail only on their first value | FR-007 | code reading | not filed |
 
 ## 8. Success Criteria

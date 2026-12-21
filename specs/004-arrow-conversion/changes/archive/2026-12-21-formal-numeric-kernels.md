@@ -3,14 +3,14 @@ tags:
   - sdd
   - delta
 created: 2026-12-21
-status: draft
+status: permanent
 related:
   - "[[009-formal-numeric-kernels/spec|009 spec]]"
 ---
 
 # Delta: strict temporal parsing (#411)
 
-Merged into section 6 of the 004 spec at spec sync; see [[009-formal-numeric-kernels/spec|009]] FR-009-009 for the requirement and A1-A4 for the assumptions.
+Merged into the 004 spec (FR-003, sections 6 and 7) at spec sync on 2026-12-21; see [[009-formal-numeric-kernels/spec|009]] FR-009-009 for the requirement and A1-A4 for the assumptions.
 
 ## MODIFIED
 
@@ -33,7 +33,7 @@ Section 7 row (Current Gaps):
 
 | Gap | Requirement | Evidence | Reference |
 |-----|-------------|----------|-----------|
-| Pre-1582 DAYDATE is converted label-preserving (proleptic Gregorian), not day-preserving | FR-003 | code reading and offline port of `as_ymd`; HANA calendar unverified | follow-up to #411 |
+| Pre-1582 DAYDATE is converted label-preserving (proleptic Gregorian), not day-preserving | FR-003 | code reading and offline port of `as_ymd`; HANA calendar unverified | #419 |
 
 ## REMOVED
 
