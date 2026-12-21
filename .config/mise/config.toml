@@ -1,7 +1,8 @@
 # Single source of tool versions and task runner for local development and CI.
 # Rust stays on rustup (rust-toolchain.toml); Python tooling lives in python/uv.lock.
 # Refresh locks: mise lock --platform linux-x64,linux-arm64,macos-arm64,windows-x64
-# (also with MISE_ENV=py313 and MISE_ENV=py314 for the test matrix).
+# (also with MISE_ENV=py313, py314 and py315 for the test matrix; the free-threaded envs
+# py314t and py315t add no tools and need no lock).
 
 [tools]
 python = "3.12"
@@ -88,7 +89,7 @@ description = "cargo check on the rust-version from Cargo.toml"
 run = '''
 MSRV=$(sed -n 's/^rust-version *= *"\(.*\)"/\1/p' Cargo.toml | head -n 1)
 rustup toolchain install "$MSRV" --profile minimal --no-self-update
-cargo "+$MSRV" check --workspace
+cargo "+$MSRV" check --workspace --all-features --all-targets
 '''
 
 [tasks."wheel:build"]

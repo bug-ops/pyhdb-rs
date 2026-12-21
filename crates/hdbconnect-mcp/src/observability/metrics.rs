@@ -89,8 +89,7 @@ pub fn render_metrics() -> String {
 
     PROMETHEUS_HANDLE
         .get()
-        .map(PrometheusHandle::render)
-        .unwrap_or_default()
+        .map_or_default(PrometheusHandle::render)
 }
 
 /// Record an MCP request.
