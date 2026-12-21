@@ -66,7 +66,7 @@ struct BatchStream {
 
 impl BatchStream {
     fn new(result_set: &ResultSet, config: ReaderConfig) -> Result<(Self, SchemaRef), PyHdbError> {
-        let schema = SchemaMapper::schema_ref_from_result_set(result_set, config.floating_decimal);
+        let schema = SchemaMapper::schema_ref_from_result_set(result_set, config.floating_decimal)?;
         let stream = Self {
             processor: HanaBatchProcessor::new(Arc::clone(&schema), config.batch)?,
             done: false,
@@ -371,7 +371,8 @@ impl PyRecordBatchReader {
     ///
     /// # Arguments
     ///
-    /// * `requested_schema` - Optional memory address for C schema struct (as per Arrow spec)
+    /// * `requested_schema` - Schema capsule offered by the consumer; accepted and ignored, as the
+    ///   Arrow `PyCapsule` protocol allows
     ///
     /// # Returns
     ///
@@ -392,7 +393,7 @@ impl PyRecordBatchReader {
     fn __arrow_c_stream__<'py>(
         &'py mut self,
         py: Python<'py>,
-        requested_schema: Option<usize>,
+        requested_schema: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self
             .inner

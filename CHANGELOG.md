@@ -11,18 +11,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`hdbconnect-arrow`**
   - Date, time and timestamp text is parsed strictly: `24:00:00`, the 12 Julian-only `YYYY-02-29` labels (years 100-1500), out-of-range fields and non-7-digit or non-digit fractions are errors instead of being normalized; one rejected value aborts the batch (#421)
+  - Schema functions (`hana_type_to_arrow`, `hana_field_to_arrow`, `FieldMetadataExt`, `SchemaMapper`) return `Result`; `BLOCATOR` columns are rejected when the schema is built, not on the first value (#422)
+  - DAYDATE labels before 1582-10-15 are read as Julian dates (hybrid calendar): `Date32` values shift by up to 10 days against 0.6.0, labels 1582-10-05..14 are errors, raw values 0-2 saturate to 0001-01-01 (#422)
 - **`pyhdb-rs`**
   - Fetching a date, time or timestamp column raises an error for `24:00:00`, Julian-only `YYYY-02-29` labels and malformed values instead of returning a normalized value (#421)
+  - Dates before 1582-10-15 are read as Julian dates; `date`/`datetime` parameters are bound as raw HANA values, so `date(1,1,1)` is stored as raw 3 (shown as `0001-01-03`); `datetime` for `DAYDATE` keeps the date, for `SECONDDATE`/`SECONDTIME` drops the fraction (#422)
   - The `benchmark` extra is renamed to `bench` (adds maturin and pytest-asyncio) (#413)
+- **`hdbconnect-mcp`**
+  - `JwtConfig.issuer` is an exact-string `Issuer` (a trailing slash is significant), `JwtConfig` gains the public field `signature_policy`, and `AuthError::{MissingKeyComponent, InvalidKey}` are removed (#422)
 
 ### Added
 
 - **`formal/`**: Lean 4 proofs (no Mathlib) of DECIMAL rescaling and rounding and of date/time conversion in `hdbconnect-arrow`, a JSON-lines oracle with `hdbconnect-formal-tests` differential tests, `mise run formal` and a `formal` CI job (#421)
+- **`hdbconnect-arrow`**: `HanaDate`, `TemporalError` and `HanaDate::from_datetime_label` for HANA day numbers and labels; Lean proofs and oracle tests for the DECIMAL parameter fit checks (D5-D7) (#422)
+- **`hdbconnect-mcp`**: `SignaturePolicy::QuantumResistantOnly` refuses classical JWT signatures (opt-in, default unchanged); an unknown `kid` triggers a rate-limited JWKS refresh (#422)
+- **CI**: per-feature clippy for `hdbconnect-mcp`, ruff/mypy/nbqa on `examples/`, formal-verify isolation checker (#422)
+- Benchmark group `temporal_text_parsing` in `hdbconnect-arrow` (#422)
 
 ### Changed
 
 - **CI**
   - Tool versions and local tasks come from mise (`.config/mise/`, `mise run ci`); workflows drop `setup-python`/`setup-uv` and unpinned `pip install`, CodSpeed installs from `uv.lock`, actionlint joins workflow linting (#413)
+
+### Fixed
+
+- **`hdbconnect-arrow`**: `shortened` overflowed the scale for huge exponents and rejected long texts with a sign after the leading point that `BigDecimal` accepts (found by the D5 proof) (#422)
+- **`hdbconnect-mcp`**: one malformed RSA/EC/OKP JWK no longer fails the whole JWKS refresh; refresh after the TTL is single-flight and rate-limited and serves stale keys on failure; `auth` without `http` passes clippy on test targets (#422)
+- **`pyhdb-rs`**: `__arrow_c_stream__` stub signature takes `requested_schema: object | None`; `datetime` examples fixed after type checking (#422)
+- **CI**: `release.yml` shellcheck findings fixed and the actionlint ignore removed; run a release dry run before the next release (#422)
 
 ## [0.6.0] - 2026-12-08
 

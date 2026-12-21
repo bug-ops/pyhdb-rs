@@ -13,7 +13,7 @@ use url::Url;
 
 use super::*;
 use crate::auth::jwks::JwksCache;
-use crate::auth::{JwtConfig, JwtValidator};
+use crate::auth::{JwtConfig, JwtValidator, SignaturePolicy};
 
 const ISSUER: &str = "https://auth.example.com";
 const SECRET: &str = "test-secret-key-at-least-32-bytes-long";
@@ -72,14 +72,12 @@ fn claims() -> Value {
 
 fn cache(keys: &[Value]) -> Arc<JwksCache> {
     let cache = JwksCache::new(Url::parse(ISSUER).unwrap(), Duration::from_hours(1));
-    cache
-        .load(serde_json::from_value(json!({ "keys": keys })).unwrap())
-        .unwrap();
+    cache.load(serde_json::from_value(json!({ "keys": keys })).unwrap());
     Arc::new(cache)
 }
 
 fn validator(keys: &[Value], audience: &[&str]) -> JwtValidator {
-    let config = JwtConfig::new(Url::parse(ISSUER).unwrap())
+    let config = JwtConfig::new(ISSUER.parse().unwrap())
         .with_audience(audience.iter().map(ToString::to_string).collect())
         .with_hs_secret(SECRET.to_string());
     JwtValidator::new(config, Some(cache(keys))).unwrap()
@@ -102,6 +100,18 @@ async fn every_variant_verifies() {
         let without_kid = signer.sign(&json!({"alg": signer.alg}), &self::claims());
         assert!(validator.validate(&without_kid).await.is_ok());
     }
+}
+
+#[tokio::test]
+async fn quantum_resistant_policy_accepts_ml_dsa_and_hmac() {
+    let signer = Signer::new(VARIANTS[0]);
+    let config = JwtConfig::new(ISSUER.parse().unwrap())
+        .with_hs_secret(SECRET.to_string())
+        .with_signature_policy(SignaturePolicy::QuantumResistantOnly);
+    let validator = JwtValidator::new(config, Some(cache(&[signer.jwk()]))).unwrap();
+
+    assert!(validator.validate(&signer.token()).await.is_ok());
+    assert!(validator.validate(&hs256(&claims())).await.is_ok());
 }
 
 #[tokio::test]

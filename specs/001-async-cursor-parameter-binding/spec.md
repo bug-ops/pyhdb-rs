@@ -113,7 +113,7 @@ WHEN `execute_arrow` on `AsyncConnection` or `PooledConnection` receives keyword
 
 ### FR-005
 
-THE SYSTEM SHALL convert Python values with one converter shared by sync and async: `None`, `bool`, `int`, `float`, `str`, `bytes`, `Decimal`, `date`, `time`, `datetime`. Other types SHALL raise `DataError`.
+THE SYSTEM SHALL convert Python values with one converter shared by sync and async: `None`, `bool`, `int`, `float`, `str`, `bytes`, `Decimal`, `date`, `time`, `datetime`. Other types SHALL raise `DataError`. A `date` or `datetime` is bound by the day it denotes on HANA's hybrid calendar, on every parameter type that holds a date: [[005-python-dbapi/spec|005]] FR-017.
 
 **Priority**: must
 

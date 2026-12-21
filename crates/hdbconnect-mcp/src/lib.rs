@@ -25,9 +25,9 @@ pub mod types;
 
 #[cfg(feature = "auth")]
 pub use auth::{
-    AuthConfig, AuthError, AuthMode, AuthenticatedUser, CachedOidcClient, IdTokenClaims, JwksCache,
-    JwtConfig, JwtValidator, OidcClient, OidcConfig, Permission, RbacConfig, RbacEnforcer,
-    TenantClaims, TenantConfig, TenantResolver,
+    AuthConfig, AuthError, AuthMode, AuthenticatedUser, CachedOidcClient, IdTokenClaims, Issuer,
+    JwksCache, JwtConfig, JwtValidator, OidcClient, OidcConfig, Permission, RbacConfig,
+    RbacEnforcer, SignaturePolicy, TenantClaims, TenantConfig, TenantResolver,
 };
 #[cfg(all(feature = "auth", feature = "http"))]
 pub use auth::{AuthState, jwt_auth_middleware};

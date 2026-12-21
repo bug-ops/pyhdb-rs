@@ -92,4 +92,37 @@ def daysFromCivil (d : CivilDate) : Option Int :=
     some ((eraDays + doe : Nat) - 719468 : Int)
   else none
 
+/-- Julian leap-year rule, used by HANA's labels before 1582-10-15. -/
+def isJulianLeap (year : Nat) : Bool := year % 4 = 0
+
+/-- Number of days of `month` (1 to 12) in `year` of the Julian calendar. -/
+def julianMonthLen (year month : Nat) : Nat :=
+  match month with
+  | 2 => if isJulianLeap year then 29 else 28
+  | 4 | 6 | 9 | 11 => 30
+  | _ => 31
+
+/-- The label `(year, month, day)` is a Julian one: it is not after 1582-10-04, the last day before
+the calendar change. -/
+def isJulianLabel (year month day : Nat) : Bool :=
+  year < 1582 || (year = 1582 && (month < 10 || (month = 10 && day ≤ 4)))
+
+/-- The label lies in the ten days 1582-10-05 to 1582-10-14 that no day carries. -/
+def isGapLabel (year month day : Nat) : Bool :=
+  year = 1582 && month = 10 && 5 ≤ day && day ≤ 14
+
+/-- Days from 1970-01-01 to the Julian date `(year, month, day)`, by the Julian-day-number formula.
+Only called for a valid label before 1582-10-05, where every intermediate is below 10^7. -/
+def daysFromJulian (year month day : Nat) : Int :=
+  let a := (14 - month) / 12
+  let yy := year + 4800 - a
+  let mm := month + 12 * a - 3
+  ((day + (153 * mm + 2) / 5 + 365 * yy + yy / 4 : Nat) : Int) - 32083 - 2440588
+
+/-- The first day a date value can denote, 0001-01-01 of the proleptic Gregorian calendar. -/
+def minDay : Int := -719162
+
+/-- The last day a date value can denote, 9999-12-31. -/
+def maxDay : Int := 2932896
+
 end Hdb.Model

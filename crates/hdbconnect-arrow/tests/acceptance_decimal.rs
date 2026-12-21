@@ -22,7 +22,7 @@ fn convert(
     rounding: DecimalRounding,
     values: &[&str],
 ) -> Result<Vec<String>> {
-    let data_type = hana_type_to_arrow(TypeId::DECIMAL, Some(34), None, floating);
+    let data_type = hana_type_to_arrow(TypeId::DECIMAL, Some(34), None, floating)?;
     let schema = Arc::new(Schema::new(vec![Field::new("D", data_type.clone(), true)]));
     let config = BatchConfig::default().decimal_rounding(rounding);
     let mut processor = HanaBatchProcessor::new(schema, config)?;
@@ -72,15 +72,15 @@ fn test_floating_decimal_type_selects_the_arrow_type() {
 fn test_hana_type_to_arrow_floating_option_leaves_other_types_alone() {
     let floating = decimal128(4);
     assert_eq!(
-        hana_type_to_arrow(TypeId::DECIMAL, Some(34), None, floating),
+        hana_type_to_arrow(TypeId::DECIMAL, Some(34), None, floating).unwrap(),
         DataType::Decimal128(38, 4)
     );
     assert_eq!(
-        hana_type_to_arrow(TypeId::DECIMAL, Some(15), Some(2), floating),
+        hana_type_to_arrow(TypeId::DECIMAL, Some(15), Some(2), floating).unwrap(),
         DataType::Decimal128(15, 2)
     );
     assert_eq!(
-        hana_type_to_arrow(TypeId::INT, None, None, floating),
+        hana_type_to_arrow(TypeId::INT, None, None, floating).unwrap(),
         DataType::Int32
     );
 }

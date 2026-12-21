@@ -78,7 +78,7 @@ WHEN `executemany` receives a sequence of parameter rows THE SYSTEM SHALL execut
 
 ### FR-005
 
-WHEN parameters are bound THE SYSTEM SHALL preserve `None`, `bool`, `int`, `float`, `str`, `bytes`, `Decimal`, `date`, `time` and `datetime` values exactly, and raise `DataError` for unsupported types or values it cannot represent. `bytearray` is accepted and bound like `bytes`. A timezone-aware `datetime` is converted to UTC. A `time` with microseconds or a time zone raises `DataError`. `execute`, `executemany`, `callproc` and `execute_arrow` parameters, sync and async, are checked against the parameter types of the prepared statement: an `int` for a date, time or timestamp parameter raises `ProgrammingError`; an `int` for a `DOUBLE` parameter, or an `int` or `float` for a `REAL` parameter, that cannot be held exactly raises `DataError`. A `Decimal` or `str` number too large for a `DOUBLE` or `REAL` parameter raises `DataError`; otherwise the driver rounds it to the nearest float (underflow gives zero), and text spelling infinity or NaN is passed on unchanged. A `float` for a `DECIMAL` parameter is sent as the shortest text that reads back as the same float; NaN and infinity raise `DataError`, and a column with a fixed scale cuts off further digits, as for `Decimal` values. A number out of range for a `DECIMAL` or `FIXED` parameter raises `DataError`. A floating `DECIMAL` cannot receive every 34 or 35 digit number intact: such a number raises `DataError` if it would otherwise be sent exactly, and a longer one, which is cut off anyway, may lose one more digit. A row of `executemany` that is refused, or that the driver rejects while adding it to the batch, sends nothing, and the error names the row.
+WHEN parameters are bound THE SYSTEM SHALL preserve `None`, `bool`, `int`, `float`, `str`, `bytes`, `Decimal`, `date`, `time` and `datetime` values exactly, and raise `DataError` for unsupported types or values it cannot represent. `bytearray` is accepted and bound like `bytes`. A timezone-aware `datetime` is converted to UTC. A `time` with microseconds or a time zone raises `DataError`. `execute`, `executemany`, `callproc` and `execute_arrow` parameters, sync and async, are checked against the parameter types of the prepared statement: an `int` for a date, time or timestamp parameter raises `ProgrammingError`; an `int` for a `DOUBLE` parameter, or an `int` or `float` for a `REAL` parameter, that cannot be held exactly raises `DataError`. A `Decimal` or `str` number too large for a `DOUBLE` or `REAL` parameter raises `DataError`; otherwise the driver rounds it to the nearest float (underflow gives zero), and text spelling infinity or NaN is passed on unchanged. A `float` for a `DECIMAL` parameter is sent as the shortest text that reads back as the same float; NaN and infinity raise `DataError`, and a column with a fixed scale cuts off further digits, as for `Decimal` values. A number out of range for a `DECIMAL` or `FIXED` parameter raises `DataError`. A floating `DECIMAL` cannot receive every 34 or 35 digit number intact: such a number raises `DataError` if it would otherwise be sent exactly, and a longer one, which is cut off anyway, may lose one more digit. A `date` or `datetime` keeps its day on every parameter type that holds a date: see FR-017 for the encoding and the types that accept it. A row of `executemany` that is refused, or that the driver rejects while adding it to the batch, sends nothing, and the error names the row.
 
 **Priority**: must
 
@@ -165,9 +165,9 @@ WHEN `Cursor.executemany_arrow(sql, data)` is called with tabular Arrow data (`_
 | Utf8, LargeUtf8, Utf8View | string |
 | Binary, LargeBinary, BinaryView, FixedSizeBinary | bytes |
 | Decimal128, Decimal256 | decimal text |
-| Date32, Date64 | `YYYY-MM-DD`; a Date64 off midnight raises `DataError` |
+| Date32, Date64 | a date bound as in FR-017; a Date64 off midnight raises `DataError`; a day outside 0001-01-01..=9999-12-31 raises `DataError` |
 | Time32, Time64 | `HH:MM:SS`; a fraction raises `DataError` |
-| Timestamp, any unit or zone | UTC date and time with at most 7 fraction digits; finer raises `DataError` |
+| Timestamp, any unit or zone | a UTC datetime bound as in FR-017, at most 7 fraction digits (100 ns ticks); finer, or a day outside the range, raises `DataError` |
 
 | Condition | Result |
 |-----------|--------|
@@ -179,6 +179,24 @@ WHEN `Cursor.executemany_arrow(sql, data)` is called with tabular Arrow data (`_
 | Malformed Arrow array (each batch is validated before it is read; dictionary values unchanged from an earlier batch are validated once per ingestion, keys in every batch) | `DataError` naming the column |
 
 **Priority**: should
+
+### FR-017
+
+WHEN a DAYDATE, SECONDDATE, LONGDATE or SECONDTIME value is fetched or bound THE SYSTEM SHALL keep its day on HANA's hybrid calendar (assumption A2 of [[009-formal-numeric-kernels/spec|009]]). A value is the true instant: HANA shows Julian labels before 1582-10-15, so `date(1500, 3, 1)` is bound as the day HANA labels `1500-02-20`, and fetching that day returns `date(1500, 3, 1)`.
+
+- **Fetch**: the label is read by the kernel `parse_date` (`HanaDate::from_datetime_label` for SECONDDATE and LONGDATE). A DAYDATE of raw 0, 1 or 2 (the empty date and the labels `0001-01-01`, `0001-01-02`) returns `date(1, 1, 1)`; for SECONDDATE and LONGDATE the date part saturates the same way and the time is kept. No fallback value replaces a label that does not parse.
+- **Bind**: a DAYDATE parameter is bound as the integer `days + 719165` (days since 1970-01-01), a SECONDDATE parameter as `(days + 719164) * 86 400 + seconds of day + 1`, a LONGDATE parameter as `(days + 719164) * 864 000 000 000 + ticks of day + 1`, a SECONDTIME parameter as `seconds of day + 1`; no text is parsed by the server. `date(1, 1, 1)` is bound as raw 3, which HANA shows as `0001-01-03`.
+- **Typed values**: a `date` or `datetime` that has not been converted for the type of its parameter cannot be serialized (compile-time, a separate bound-value type); every `TypeId` is covered by a matrix test.
+- **Parameter types**:
+
+| Value | DAYDATE | SECONDDATE | LONGDATE | SECONDTIME | CHAR, VARCHAR, NCHAR, NVARCHAR, STRING, NSTRING, TEXT, SHORTTEXT, ALPHANUM, CLOB, NCLOB | any other type |
+|-------|---------|------------|----------|------------|------|------|
+| `date` | raw | raw (midnight) | raw (midnight) | `DataError` | ISO text | `DataError` |
+| `datetime` | raw of its date part | raw, truncated to whole seconds | raw | raw of its time part, truncated to whole seconds | ISO text | `DataError` |
+
+The truncation reproduces client-side what the server did with text; it is stated in the README. The `DataError` message names the value kind and the `TypeId`: "date cannot be bound to a <TypeId> parameter". ISO text is proleptic Gregorian (`str(date)`); the time part has no fraction when the fraction is zero, six digits for whole microseconds and seven only for a finer (Arrow) value.
+
+**Priority**: must
 
 ## 4. Non-Functional Requirements
 
@@ -202,6 +220,12 @@ See [[nfr]]; in particular NFR-REL-001, NFR-PERF-002 and NFR-SEC-001.
 | URL without user, password or host | `InterfaceError` |
 | `str` passed as parameter sequence | Treated as a sequence of characters, not rejected ([[001-async-cursor-parameter-binding/spec\|001]]) |
 | Unrecognized column value on row fetch | Error rather than debug text |
+| `date(1, 1, 1)` written, then queried with `WHERE d = '0001-01-01'` | Not matched: HANA shows the written value as `0001-01-03`; reading it back returns `date(1, 1, 1)`, and a read cannot tell it from the empty date |
+| `date(1500, 3, 1)` written, then queried with `WHERE d = '1500-03-01'` | Not matched: HANA shows `1500-02-20` |
+| Fetch of DAYDATE raw 0, 1, 2, 3 | `date(1, 1, 1)` |
+| Fetch of DAYDATE raw 547 560 | `date(1500, 3, 1)` |
+| `datetime(2023, 12, 30, 0, 0, 0, 123456)` bound to LONGDATE | Raw 638 396 640 001 234 561 |
+| `date` bound to a SECONDTIME parameter | `DataError` |
 
 ## 7. Current Gaps
 

@@ -118,6 +118,35 @@ checksum_source = "mise-versions"
 url = "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-x86_64-pc-windows-msvc.tar.gz"
 url_api = "https://api.github.com/repos/nextest-rs/nextest/releases/assets/882050556"
 
+[[tools."github:taiki-e/cargo-hack"]]
+version = "0.6.48"
+backend = "github:taiki-e/cargo-hack"
+specifiers = ["0.6"]
+
+[tools."github:taiki-e/cargo-hack"."platforms.linux-arm64"]
+checksum = "sha256:c8e0d91070b6abc5a408ede2ffbe79fcaf012034227a7278d66cf9dc4becd80f"
+url = "https://github.com/taiki-e/cargo-hack/releases/download/v0.6.48/cargo-hack-aarch64-unknown-linux-gnu.tar.gz"
+url_api = "https://api.github.com/repos/taiki-e/cargo-hack/releases/assets/856942363"
+provenance = "github-attestations"
+
+[tools."github:taiki-e/cargo-hack"."platforms.linux-x64"]
+checksum = "sha256:45c033a88668a4ed9b38505c8ac13c60797d4db7a82a9eee240b4fb57c556eb9"
+url = "https://github.com/taiki-e/cargo-hack/releases/download/v0.6.48/cargo-hack-x86_64-unknown-linux-gnu.tar.gz"
+url_api = "https://api.github.com/repos/taiki-e/cargo-hack/releases/assets/856941330"
+provenance = "github-attestations"
+
+[tools."github:taiki-e/cargo-hack"."platforms.macos-arm64"]
+checksum = "sha256:32c7c9665b2af54e178ed3bb9181ad09b442db359b90b3623671d187e4598955"
+url = "https://github.com/taiki-e/cargo-hack/releases/download/v0.6.48/cargo-hack-aarch64-apple-darwin.tar.gz"
+url_api = "https://api.github.com/repos/taiki-e/cargo-hack/releases/assets/856941598"
+provenance = "github-attestations"
+
+[tools."github:taiki-e/cargo-hack"."platforms.windows-x64"]
+checksum = "sha256:aefe11a88576377160e5d24caf55d9dc6d0e7514da138644d3c2f447a20a61f0"
+url = "https://github.com/taiki-e/cargo-hack/releases/download/v0.6.48/cargo-hack-x86_64-pc-windows-msvc.zip"
+url_api = "https://api.github.com/repos/taiki-e/cargo-hack/releases/assets/856944616"
+provenance = "github-attestations"
+
 [[tools.lean]]
 version = "4.36.0"
 backend = "github:leanprover/lean4"

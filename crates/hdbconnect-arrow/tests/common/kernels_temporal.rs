@@ -9,6 +9,33 @@ pub const JULIAN_ONLY_LEAP_YEARS: [u16; 12] = [
     100, 200, 300, 500, 600, 700, 900, 1000, 1100, 1300, 1400, 1500,
 ];
 
+/// Days since 1970-01-01 of a Julian calendar label, counted on the proleptic Gregorian
+/// calendar, by naive summation; Julian 0001-01-01 is day -719 164.
+pub fn ref_julian_days(year: u16, month: u8, day: u8) -> i64 {
+    let julian_len = |y: u16, m: u8| match m {
+        2 if y.is_multiple_of(4) => 29,
+        _ => i64::from(month_len(1, m)),
+    };
+    let mut days = 0_i64;
+    for y in 1..year {
+        days += if y.is_multiple_of(4) { 366 } else { 365 };
+    }
+    for m in 1..month {
+        days += julian_len(year, m);
+    }
+    days + i64::from(day) - 1 - 719_164
+}
+
+/// Expected `parse_date` days of a valid label: Julian before 1582-10-15, Gregorian from it,
+/// never below 0001-01-01.
+pub fn ref_hybrid_days(year: u16, month: u8, day: u8) -> i64 {
+    if (year, month, day) >= (1582, 10, 15) {
+        ref_days(year, month, day)
+    } else {
+        ref_julian_days(year, month, day).max(-719_162)
+    }
+}
+
 /// Nanoseconds per day.
 pub const NANOS_PER_DAY: i128 = 86_400_000_000_000;
 

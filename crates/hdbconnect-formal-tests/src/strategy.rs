@@ -14,8 +14,8 @@ use crate::upstream_render::{
     render_longdate, render_seconddate, render_secondtime,
 };
 use crate::wire::{
-    Column, ConvertInput, Request, RescaleInput, RescaleKernel, RoundInput, Rounding,
-    TemporalInput, TemporalKind,
+    Column, ConvertInput, DecimalInput, FitFixedInput, FixedWidth, Request, RescaleInput,
+    RescaleKernel, RoundInput, Rounding, TemporalInput, TemporalKind, TextInput,
 };
 
 /// Bit positions at which a binary power sits next to a type border.
@@ -240,6 +240,284 @@ pub fn convert_request() -> BoxedStrategy<Request> {
         .boxed()
 }
 
+/// Exponents of the leading digit around the borders of the floating `DECIMAL` wire format.
+const LEADING_EDGES: [i64; 12] = [
+    -6144, -6143, -6142, 0, 1, 6143, 6144, 6145, 6146, 6178, 6179, 6180,
+];
+/// Exponents of decimal text around the `i64` borders, where the shortened exponent clamps.
+const EXPONENT_EDGES: [i64; 8] = [
+    i64::MAX,
+    i64::MAX - 1,
+    i64::MAX - 40,
+    i64::MIN,
+    i64::MIN + 1,
+    i64::MIN + 40,
+    2_147_483_647,
+    -2_147_483_648,
+];
+
+/// Number of decimal digits of `mantissa`, at least 1.
+fn digit_count(mantissa: &BigInt) -> i64 {
+    i64::try_from(mantissa.magnitude().to_string().len()).unwrap_or(i64::MAX)
+}
+
+/// A decimal number whose leading digit sits at an edge of the wire exponent range, or
+/// whose scale is small or arbitrary.
+pub fn decimal_input() -> BoxedStrategy<DecimalInput> {
+    let at_edge = (mantissa(), select(LEADING_EDGES.to_vec())).prop_map(|(mantissa, leading)| {
+        let scale = digit_count(&mantissa) - 1 - leading;
+        DecimalInput {
+            mantissa: mantissa.into(),
+            scale: scale.into(),
+        }
+    });
+    let near = (mantissa(), -80_i64..=80).prop_map(|(mantissa, scale)| DecimalInput {
+        mantissa: mantissa.into(),
+        scale: scale.into(),
+    });
+    let wide = (mantissa(), -20_000_i64..=20_000).prop_map(|(mantissa, scale)| DecimalInput {
+        mantissa: mantissa.into(),
+        scale: scale.into(),
+    });
+    prop_oneof![4 => at_edge, 3 => near, 1 => wide].boxed()
+}
+
+/// A decimal text of one of the shapes the grammar knows, short or long.
+fn long_decimal_text() -> BoxedStrategy<String> {
+    (
+        any::<bool>(),
+        0_usize..=30,
+        30_usize..=110,
+        0_u8..=4,
+        prop::collection::vec(1_u8..=9, 110),
+        prop::collection::vec(0_u8..=9, 110),
+        prop_oneof![
+            3 => Just(None),
+            3 => (-7_000_i64..=7_000).prop_map(Some),
+            2 => select(EXPONENT_EDGES.to_vec()).prop_map(Some),
+        ],
+        0_usize..=140,
+        any::<bool>(),
+    )
+        .prop_map(
+            |(negative, zeros, total, last, nonzero, any_digit, exponent, point, underscore)| {
+                let last = match last {
+                    0 => total,
+                    1 => 39,
+                    2 => 40,
+                    3 => 41,
+                    _ => total - 1,
+                }
+                .clamp(1, total);
+                let mut digits = String::new();
+                for index in 0..total {
+                    let digit = if index == 0 || index + 1 == last {
+                        nonzero[index]
+                    } else if index < last {
+                        any_digit[index]
+                    } else {
+                        0
+                    };
+                    digits.push(char::from(b'0' + digit));
+                }
+                let mut text = String::from(if negative { "-" } else { "" });
+                text.push_str(&"0".repeat(zeros));
+                if point <= digits.len() {
+                    text.push_str(&digits[..point]);
+                    text.push('.');
+                    text.push_str(&digits[point..]);
+                } else {
+                    text.push_str(&digits);
+                }
+                if underscore {
+                    text.insert(text.len() / 2, '_');
+                }
+                if let Some(exponent) = exponent {
+                    text.push('e');
+                    text.push_str(&exponent.to_string());
+                }
+                text
+            },
+        )
+        .boxed()
+}
+
+/// Fixed decimal texts at the grammar borders of `BigDecimal` parsing and of shortening.
+#[must_use]
+pub fn decimal_text_edges() -> Vec<String> {
+    let at_limit = "7".repeat(64);
+    let over_limit = format!("{at_limit}7");
+    [
+        "",
+        "0",
+        "-0",
+        "+0",
+        ".",
+        "-",
+        "e5",
+        "1e",
+        "1e+",
+        "1.",
+        ".5",
+        "1.2.3",
+        "+-1",
+        "1__0",
+        "_1",
+        "1_",
+        "1e1_0",
+        "1E5",
+        "1e-0",
+        "0e6144",
+        "0e-6143",
+        "00.00",
+        "inf",
+        "NaN",
+        "1e99999999999999999999999999999999999999",
+        "1e999999999999999999999999999999999999999",
+        "1e-99999999999999999999999999999999999999",
+    ]
+    .map(str::to_owned)
+    .into_iter()
+    .chain([at_limit, over_limit])
+    .chain([
+        format!("1{}", "0".repeat(70)),
+        format!("0.{}1", "0".repeat(70)),
+        format!("1{}1", "0".repeat(39)),
+        format!("1{}1", "0".repeat(38)),
+        format!("1{}1", "0".repeat(40)),
+        format!("{}1e5", "0".repeat(70)),
+        format!("{}e5", "0".repeat(70)),
+        format!("1.{}", "0".repeat(70)),
+        format!("1{}e-5", "0".repeat(70)),
+        format!("_{}", "1".repeat(70)),
+        format!("{}_", "1".repeat(70)),
+        format!("{}__{}", "1".repeat(35), "1".repeat(35)),
+        format!("{}.{}.{}", "1".repeat(30), "2".repeat(20), "3".repeat(20)),
+        format!("{}..{}", "1".repeat(35), "2".repeat(35)),
+        format!(".{}", "1".repeat(70)),
+        format!("{}e1.5", "1".repeat(70)),
+        format!("{}e+5", "1".repeat(70)),
+        format!("+{}", "1".repeat(70)),
+        format!("-+{}", "1".repeat(70)),
+        format!(".+{}", "5".repeat(70)),
+        format!(".-{}", "5".repeat(70)),
+        format!(".+{}", "0".repeat(70)),
+        format!(".-{}", "0".repeat(70)),
+        "+.+".to_owned(),
+        ".++".to_owned(),
+        ".+_".to_owned(),
+        ".+5".to_owned(),
+        ".-5".to_owned(),
+    ])
+    .chain(EXPONENT_EDGES.iter().flat_map(|exponent| {
+        let digits = "123456789".repeat(5);
+        [
+            format!("{digits}e{exponent}"),
+            format!("-{digits}.5e{exponent}"),
+            format!("0.{}{digits}e{exponent}", "0".repeat(30)),
+            format!("{}1e{exponent}", "0".repeat(70)),
+        ]
+    }))
+    .collect()
+}
+
+/// Texts with signs around the point, a separator next to a sign, short and long bodies.
+fn signed_decimal_text() -> BoxedStrategy<String> {
+    let sign = select(vec!["", "+", "-", "++", "+-"]);
+    let body = select(vec![
+        "5".repeat(70),
+        "0".repeat(70),
+        format!("{}5", "0".repeat(69)),
+        "5".to_owned(),
+        "0".to_owned(),
+        "12.5".to_owned(),
+        String::new(),
+    ]);
+    (
+        sign.clone(),
+        sign,
+        select(vec!["", "_"]),
+        body.clone(),
+        body,
+        0_u8..4,
+    )
+        .prop_map(
+            |(first, second, separator, left, right, shape)| match shape {
+                0 => format!("{first}{separator}.{second}{left}"),
+                1 => format!("{first}{left}.{second}{right}"),
+                2 => format!("{first}{second}{separator}{left}"),
+                _ => format!("{first}.{second}{separator}{left}"),
+            },
+        )
+        .boxed()
+}
+
+/// Decimal text: edges, texts of 30 to 110 digits, renders of edge numbers and arbitrary text.
+pub fn decimal_text() -> BoxedStrategy<String> {
+    let rendered = (mantissa(), select(LEADING_EDGES.to_vec())).prop_map(|(mantissa, leading)| {
+        format!("{mantissa}e{}", leading - (digit_count(&mantissa) - 1))
+    });
+    prop_oneof![
+        3 => select(decimal_text_edges()),
+        4 => long_decimal_text(),
+        3 => signed_decimal_text(),
+        3 => rendered,
+        1 => "[-+0-9._eE]{0,24}",
+        1 => "\\PC{0,80}",
+    ]
+    .boxed()
+}
+
+/// Requests for `parse_decimal`.
+pub fn parse_decimal_request() -> BoxedStrategy<Request> {
+    decimal_text()
+        .prop_map(|text| Request::ParseDecimal(TextInput { text }))
+        .boxed()
+}
+
+/// Requests for `shortened`.
+pub fn shortened_request() -> BoxedStrategy<Request> {
+    decimal_text()
+        .prop_map(|text| Request::Shortened(TextInput { text }))
+        .boxed()
+}
+
+/// Requests for `fit_floating`.
+pub fn fit_floating_request() -> BoxedStrategy<Request> {
+    decimal_input().prop_map(Request::FitFloating).boxed()
+}
+
+/// Requests for `driver_encode`.
+pub fn driver_encode_request() -> BoxedStrategy<Request> {
+    decimal_input().prop_map(Request::DriverEncode).boxed()
+}
+
+/// Requests for `fit_fixed`: a layout and a number whose digit count sits at the 39-digit
+/// border and at the border of the layout.
+pub fn fit_fixed_request() -> BoxedStrategy<Request> {
+    let scale = prop_oneof![
+        4 => -2_i16..=40,
+        2 => select(vec![i16::MIN, -40, -39, 38, 39, 40, i16::MAX]),
+    ];
+    let width = prop_oneof![
+        Just(FixedWidth::Fixed8),
+        Just(FixedWidth::Fixed12),
+        Just(FixedWidth::Fixed16)
+    ];
+    (width, scale, mantissa(), -45_i64..=45)
+        .prop_map(|(width, param_scale, mantissa, shift)| {
+            Request::FitFixed(FitFixedInput {
+                number: DecimalInput {
+                    mantissa: mantissa.into(),
+                    scale: (i64::from(param_scale) + shift).into(),
+                },
+                width,
+                param_scale,
+            })
+        })
+        .boxed()
+}
+
 /// Fixed texts at the borders of each temporal grammar.
 #[must_use]
 pub fn temporal_edges(kind: TemporalKind) -> Vec<String> {
@@ -250,6 +528,13 @@ pub fn temporal_edges(kind: TemporalKind) -> Vec<String> {
             .chain(
                 [
                     "0001-01-01",
+                    "0001-01-02",
+                    "0001-01-03",
+                    "1582-10-04",
+                    "1582-10-05",
+                    "1582-10-14",
+                    "1582-10-15",
+                    "1500-03-01",
                     "9999-12-31",
                     "1970-01-01",
                     "0000-01-01",
@@ -380,7 +665,7 @@ mod tests {
 
     use super::*;
     use crate::rust_side::evaluate;
-    use crate::wire::{InexactKind, InvalidKind, Outcome};
+    use crate::wire::{InexactKind, InvalidKind, Number, Outcome};
 
     fn samples<T: std::fmt::Debug>(strategy: &BoxedStrategy<T>, count: usize) -> Vec<T> {
         let mut runner = TestRunner::deterministic();
@@ -395,10 +680,16 @@ mod tests {
             .iter()
             .filter_map(|request| evaluate(request).ok())
             .map(|outcome| match outcome {
-                Outcome::Value(_) => "value".to_owned(),
+                Outcome::Value(Number::Integer(_)) => "value".to_owned(),
+                Outcome::Value(Number::Decimal(_)) => "decimal".to_owned(),
                 Outcome::Inexact(InexactKind::ScaleLoss) => "scale_loss".to_owned(),
                 Outcome::Inexact(InexactKind::Overflow) => "overflow".to_owned(),
                 Outcome::Invalid(kind) => format!("invalid_{kind:?}"),
+                Outcome::Text(_) => "text".to_owned(),
+                Outcome::Shortened(_) => "shortened".to_owned(),
+                Outcome::Fit(fit) => format!("fit_{fit:?}"),
+                Outcome::BindError(kind) => format!("bind_{kind:?}"),
+                Outcome::Wire(_) => "wire".to_owned(),
             })
             .collect()
     }
@@ -484,12 +775,66 @@ mod tests {
     }
 
     #[test]
+    fn test_decimal_text_reaches_long_text_with_late_nonzero_digits() {
+        let late = |text: &String| {
+            let mantissa = text.split(['e', 'E']).next().unwrap_or_default();
+            let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+            digits
+                .trim_start_matches('0')
+                .chars()
+                .skip(40)
+                .any(|digit| digit != '0')
+        };
+        let texts = samples(&decimal_text(), 3_000);
+        assert!(texts.iter().any(|text| text.len() > 64 && late(text)));
+        assert!(texts.iter().any(|text| text.len() <= 64));
+    }
+
+    #[test]
+    fn test_parse_decimal_strategy_reaches_numbers_and_rejections() {
+        let classes = outcome_classes(&parse_decimal_request(), 3_000);
+        assert!(classes.contains("decimal"), "{classes:?}");
+        assert!(classes.contains("bind_NotANumber"), "{classes:?}");
+    }
+
+    #[test]
+    fn test_shortened_strategy_reaches_text_and_rejection() {
+        let classes = outcome_classes(&shortened_request(), 3_000);
+        assert!(classes.contains("text"), "{classes:?}");
+        assert!(classes.contains("bind_NotANumber"), "{classes:?}");
+    }
+
+    #[test]
+    fn test_fit_strategies_reach_every_outcome() {
+        let floating = outcome_classes(&fit_floating_request(), 6_000);
+        for expected in ["fit_AsIs", "shortened", "bind_OutOfRange", "bind_Corrupted"] {
+            assert!(floating.contains(expected), "{floating:?}");
+        }
+        let fixed = outcome_classes(&fit_fixed_request(), 6_000);
+        for expected in ["fit_AsIs", "fit_Zero", "bind_OutOfRange"] {
+            assert!(fixed.contains(expected), "{fixed:?}");
+        }
+    }
+
+    #[test]
+    fn test_driver_encode_strategy_reaches_wire_and_refusal() {
+        let classes = outcome_classes(&driver_encode_request(), 3_000);
+        assert!(classes.contains("wire"), "{classes:?}");
+        assert!(classes.contains("invalid_ExponentRange"), "{classes:?}");
+    }
+
+    #[test]
     fn test_every_request_satisfies_the_preconditions() {
         for strategy in [
             rescale_request(),
             round_request(),
             convert_request(),
             temporal_request(),
+            parse_decimal_request(),
+            driver_encode_request(),
+            shortened_request(),
+            fit_floating_request(),
+            fit_fixed_request(),
         ] {
             for request in samples(&strategy, 1_000) {
                 assert!(evaluate(&request).is_ok(), "{request:?}");

@@ -12,13 +12,13 @@ related:
   - "[[009-formal-numeric-kernels/plan|plan]]"
 ---
 
-# Implementation Tasks: Formal numeric kernels (#411, phase 1)
+# Implementation Tasks: Formal numeric kernels (#411 phase 1; #417 and #419 phase 2)
 
 > [!info] References
 > **Spec**: [[009-formal-numeric-kernels/spec|spec]]
 > **Plan**: [[009-formal-numeric-kernels/plan|plan]]
-> **Total tasks**: 15
-> Implemented and verified (gate at L2: 7 requirements, 51 checks proved, 0 `sorry`; reviewer approved). Scope: phase 1 only. D5-D7 (FR-009-005..007) is follow-up #417 and L3 is #418; neither has tasks here. Deviations: [[009-formal-numeric-kernels/plan#11. Deviations|plan section 11]].
+> **Total tasks**: 22
+> T001-T015 (phase 1, #411) are implemented and verified (gate at L2: 7 requirements, 51 checks proved, 0 `sorry`; reviewer approved). T016-T022 (phase 2, #417 and #419) are open. L3 is #418 and has no tasks here. Deviations: [[009-formal-numeric-kernels/plan#11. Deviations|plan section 11]].
 
 ## Progress
 
@@ -37,6 +37,13 @@ related:
 - [x] T013: gate, mise and CI wiring
 - [x] T014: statement approval and L2 proofs
 - [x] T015: CHANGELOG, CONTRIBUTING and spec sync
+- [x] T016: Formalize FR-009-005 (L2)
+- [x] T017: Formalize FR-009-006 (L2)
+- [x] T018: Formalize FR-009-007 (L2)
+- [x] T019: Formalize FR-009-008 and FR-009-009, hybrid calendar (L2)
+- [x] T020: kernel moves and date kernel in Rust, harness and port
+- [x] T021: statement approval and L2 proofs of phase 2
+- [x] T022: CHANGELOG, README and spec sync of phase 2
 
 ```mermaid
 graph TD
@@ -212,4 +219,85 @@ graph TD
 - [x] Spec sync: tasks ticked, [[004-arrow-conversion/changes/archive/2026-12-21-formal-numeric-kernels|004 delta]] applied and archived
 **Dependencies**: T014
 **Files**: `CHANGELOG.md`, `CONTRIBUTING.md`, `specs/009-formal-numeric-kernels/tasks.md`, `specs/004-arrow-conversion/**`
+**Complexity**: low
+
+### T016: Formalize FR-009-005 (L2)
+
+**Context**: D5, the shortening of long decimal text (#417).
+**Spec reference**: [[009-formal-numeric-kernels/spec#FR-009-005]]
+**Acceptance criteria**:
+- [x] `Model/DecimalParameter.lean` (`Dec`, `parseDec?`, `shortened`) mirrors `kernels/decimal_parameter.rs` one to one; the exponent cap is in both
+- [x] `shortenedPlain`, `shortenedIffParses`, `shortenedPreservesFit`, `shortenedIsShort`, `renderSciParses` with witnesses; `formal_statements_proposed` recorded
+- [x] Oracle ops `shortened` and `parse_decimal`; traced in `formal/trace.yaml`
+**Dependencies**: none
+**Files**: `formal/Hdb/{Model,Spec,Proofs}/DecimalParameter.lean`, `formal/Oracle.lean`, `formal/trace.yaml`
+**Complexity**: high
+
+### T017: Formalize FR-009-006 (L2)
+
+**Context**: D6, the floating `DECIMAL` fit against the driver encoder (#417).
+**Spec reference**: [[009-formal-numeric-kernels/spec#FR-009-006]]
+**Acceptance criteria**:
+- [x] `fitFloating` and the driver model `driverEncode` (`Wire`, `arrives`, `bytes`); statements are about the driver, never about `fitFloating`
+- [x] `fitFloatingAsIs`, `fitFloatingCorrupted`, `fitFloatingZero`, `fitFloatingShortenedSound`, `fitFloatingShortenedComplete`, `fitFloatingNeverNotANumber` with witnesses
+- [x] Oracle ops `fit_floating` and `driver_encode`; traced
+**Dependencies**: T016
+**Files**: as T016
+**Complexity**: high
+
+### T018: Formalize FR-009-007 (L2)
+
+**Context**: D7, the fixed `DECIMAL` fit (#417).
+**Spec reference**: [[009-formal-numeric-kernels/spec#FR-009-007]]
+**Acceptance criteria**:
+- [x] `fitFixed`; `fitFixedRange` over `TruncatesTo`, with a witness; oracle op `fit_fixed`; traced
+**Dependencies**: T016
+**Files**: as T016
+**Complexity**: medium
+
+### T019: Formalize FR-009-008 and FR-009-009, hybrid calendar (L2)
+
+**Context**: #419; the date kernel reads HANA labels on the hybrid calendar and saturates.
+**Spec reference**: [[009-formal-numeric-kernels/spec#FR-009-008]], [[009-formal-numeric-kernels/spec#FR-009-009]]
+**Acceptance criteria**:
+- [x] Model: `isJulianLabel`, `isGapLabel`, `daysFromJulian`, `parseDate` hybrid and saturating; `daysFromCivil`, `parseDatetime` unchanged
+- [x] Statements `civilFromDaysInverse`, `parseRenderIsoDate` (from 1582-10-15), `parseDateOnlyRendered`, `parseDateRange`, `parseDateSaturates`; witnesses `julianLeapAccepted_witness`, `gapRejected_witness`, `saturationWitness`, `parseDateRange_witness`
+- [x] `git diff 8f69b3a -- formal/Hdb/Spec/Decimal.lean formal/Hdb/Model/{Decimal,Rounding,Bounded}.lean` is empty
+**Dependencies**: none
+**Files**: `formal/Hdb/{Model,Spec,Proofs}/{Calendar,Temporal}.lean`, `formal/trace.yaml`
+**Complexity**: medium
+
+### T020: Kernel moves and date kernel in Rust, harness and port
+
+**Context**: the Rust side of T016-T019 and the tests that compare it with the model.
+**Spec reference**: [[009-formal-numeric-kernels/spec#FR-009-005]], [[009-formal-numeric-kernels/spec#FR-009-008]]
+**Acceptance criteria**:
+- [x] `kernels/decimal_parameter.rs` with the exponent cap; `parse_date` hybrid and saturating; `HanaDate`
+- [x] `upstream_wire_decimal.rs` and the `as_ymd` port in `hdbconnect-formal-tests`; generators at `2^112 +- 1`, `2^113`, `10^38 +- 1`, exponents `+-6143/6144/6178`, texts over 64 bytes with non-zero digits after position 40 and an exponent near `+-i64::MAX`; exhaustive `parse_date(upstream_render(r)) == r - 719165` over raw 3..=3 652 061
+- [x] 0 divergences at `PROPTEST_CASES=5000`
+**Dependencies**: T016, T019
+**Files**: `crates/hdbconnect-arrow/src/kernels/`, `crates/hdbconnect-arrow/src/types/`, `crates/hdbconnect-formal-tests/`
+**Complexity**: high
+
+### T021: Statement approval and L2 proofs of phase 2
+
+**Context**: the statements of T016-T019 are approved by the user, then proved.
+**Spec reference**: all of FR-009-005..009
+**Acceptance criteria**:
+- [x] `check-gate.sh --allow-unapproved --level L1` clean; critic `spec_strength` reviewed
+- [x] One approval over FR-009-001..010, recorded by the lead, not by an agent
+- [x] All ten requirements at L2, no `sorry`, no extra axioms, no `native_decide`; or the user lowers FR-009-005..007 to L1 and the proofs are filed as a follow-up
+**Dependencies**: T016-T020
+**Files**: `formal/Hdb/Proofs/`
+**Complexity**: high
+
+### T022: CHANGELOG, README and spec sync of phase 2
+
+**Context**: breaking changes and the docs of the date and decimal semantics.
+**Spec reference**: [[009-formal-numeric-kernels/spec#6. Edge Cases and Error Handling]]
+**Acceptance criteria**:
+- [x] CHANGELOG Breaking Changes: the hybrid calendar and the saturation, `date(1,1,1)` written as `0001-01-03`, the refusals of unsupported parameter types, the exponent cap; one-line entries with PR link
+- [x] READMEs by the tech writer; the 004 and 005 deltas applied and archived; tasks ticked
+**Dependencies**: T021
+**Files**: `CHANGELOG.md`, READMEs, `specs/`
 **Complexity**: low

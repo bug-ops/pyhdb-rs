@@ -158,9 +158,9 @@ jobs:
         id: binary
         run: |
           if [[ "${{ matrix.os }}" == "windows-latest" ]]; then
-            echo "name=hdbconnect-mcp.exe" >> $GITHUB_OUTPUT
+            echo "name=hdbconnect-mcp.exe" >> "$GITHUB_OUTPUT"
           else
-            echo "name=hdbconnect-mcp" >> $GITHUB_OUTPUT
+            echo "name=hdbconnect-mcp" >> "$GITHUB_OUTPUT"
           fi
         shell: bash
       - name: Build binary (cross)
@@ -251,7 +251,7 @@ jobs:
       - name: Verify version matches tag
         run: |
           TAG_VERSION="${GITHUB_REF#refs/tags/v}"
-          CARGO_VERSION=$(grep '^version' Cargo.toml | grep -m1 'version' | sed 's/.*version = "\(.*\)".*/\1/')
+          CARGO_VERSION=$(sed -n '/^version/{s/.*version = "\(.*\)".*/\1/p;q;}' Cargo.toml)
           if [ "$TAG_VERSION" != "$CARGO_VERSION" ]; then
             echo "Tag version ($TAG_VERSION) does not match Cargo.toml version ($CARGO_VERSION)"
             exit 1
@@ -305,7 +305,7 @@ jobs:
           persist-credentials: false
       - name: Get version
         id: version
-        run: echo "version=${GITHUB_REF#refs/tags/v}" >> $GITHUB_OUTPUT
+        run: echo "version=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
       - name: Update release with MCP installation instructions
         uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.5 # zizmor: ignore[superfluous-actions] SHA-pinned; a gh script can only be verified by a tag
         with:

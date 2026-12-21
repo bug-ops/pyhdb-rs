@@ -1677,7 +1677,7 @@ class RecordBatchReader:
         """
         ...
 
-    def __arrow_c_stream__(self, requested_schema: int | None = None) -> object:
+    def __arrow_c_stream__(self, requested_schema: object | None = None) -> object:
         """Export via Arrow PyCapsule interface (zero-copy).
 
         Implements the Arrow PyCapsule Interface for seamless integration

@@ -3,8 +3,10 @@ import Hdb.Model.Rounding
 import Hdb.Model.Decimal
 import Hdb.Model.Calendar
 import Hdb.Model.Temporal
+import Hdb.Model.DecimalParameter
 import Hdb.Spec.Decimal
 import Hdb.Spec.Temporal
+import Hdb.Spec.DecimalParameter
 import Hdb.Proofs.Basic
 import Hdb.Proofs.Rescale
 import Hdb.Proofs.Rounding
@@ -13,3 +15,4 @@ import Hdb.Proofs.Calendar
 import Hdb.Proofs.Digits
 import Hdb.Proofs.Scan
 import Hdb.Proofs.Temporal
+import Hdb.Proofs.DecimalParameter

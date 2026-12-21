@@ -8,7 +8,9 @@ mod kernels_temporal;
 use hdbconnect_arrow::formal::{
     CivilDate, TemporalError, TimeOfDay, days_from_civil, parse_date, parse_datetime, parse_time,
 };
-use kernels_temporal::{JULIAN_ONLY_LEAP_YEARS, civil_strategy, exact_nanos, ref_days};
+use kernels_temporal::{
+    JULIAN_ONLY_LEAP_YEARS, civil_strategy, exact_nanos, ref_days, ref_hybrid_days, ref_julian_days,
+};
 use proptest::prelude::*;
 
 const MALFORMED: TemporalError = TemporalError::Malformed;
@@ -164,11 +166,18 @@ fn test_parse_date_fields_outside_the_calendar_are_invalid_date() {
 }
 
 #[test]
-fn test_parse_date_julian_only_leap_day_1500_is_invalid_date() {
-    assert_eq!(parse_date("1500-02-29"), Err(INVALID_DATE));
+fn test_parse_date_julian_only_leap_day_1500_is_a_julian_label() {
+    assert_eq!(
+        parse_date("1500-02-29").map(i64::from),
+        Ok(ref_julian_days(1500, 2, 29))
+    );
+    assert_eq!(
+        parse_date("1500-03-01"),
+        parse_date("1500-02-29").map(|d| d + 1)
+    );
     assert_eq!(
         parse_date("1500-02-28").map(i64::from),
-        Ok(ref_days(1500, 2, 28))
+        Ok(ref_julian_days(1500, 2, 28))
     );
     assert_eq!(
         parse_date("1600-02-29").map(i64::from),
@@ -328,11 +337,15 @@ proptest! {
         (year, month, day) in civil_strategy(),
     ) {
         let text = format!("{year:04}-{month:02}-{day:02}");
-        prop_assert_eq!(parse_date(&text).map(i64::from), Ok(ref_days(year, month, day)));
         prop_assert_eq!(
             civil(year, month, day).map(days_from_civil).map(i64::from),
             Some(ref_days(year, month, day))
         );
+        if (1582, 10, 5) <= (year, month, day) && (year, month, day) <= (1582, 10, 14) {
+            prop_assert_eq!(parse_date(&text), Err(INVALID_DATE));
+        } else {
+            prop_assert_eq!(parse_date(&text).map(i64::from), Ok(ref_hybrid_days(year, month, day)));
+        }
     }
 
     #[test]

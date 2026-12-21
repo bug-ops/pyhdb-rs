@@ -4,7 +4,9 @@ import Hdb.Model.Calendar
 # Strict temporal parsers
 
 Mirror of `parse_date`, `parse_time` and `parse_datetime` in
-`hdbconnect-arrow/src/kernels/temporal.rs`. The grammar is the `Display` language of hdbconnect
+`hdbconnect-arrow/src/kernels/temporal.rs`. `parseDate` reads a label of HANA's hybrid calendar;
+`parseDatetime` stays proleptic Gregorian (every pre-1582 timestamp is out of `i64` nanoseconds
+anyway). The grammar is the `Display` language of hdbconnect
 0.33: `DDDD-DD-DD`, `DD:DD:DD`, `<date>T<time>` and `<date>T<time>.DDDDDDD` with ASCII digits
 only. The check order is: whole shape (`malformed`), date (`invalidDate`), time (`invalidTime`),
 range (`outOfRange`). Parsers read a `List Char` and are structurally recursive, so the kernel
@@ -73,15 +75,24 @@ def scanDatetime (cs : List Char) : Option ((Nat × Nat × Nat) × (Nat × Nat �
 /-- Nanoseconds per second. -/
 def nanosPerSecond : Int := 1000000000
 
-/-- Parses a date into days since 1970-01-01. -/
+/-- Parses a date label of HANA's hybrid calendar into days since 1970-01-01 of the proleptic
+Gregorian calendar: Julian up to 1582-10-04, Gregorian from 1582-10-15, the ten days between are
+`invalidDate`. A label before 0001-01-01 of that calendar (0001-01-01 and 0001-01-02) reads as
+`minDay`, so an accepted result lies in `minDay` to `maxDay`. -/
 def parseDate (cs : List Char) : Except TemporalError Int :=
   match scanDate cs with
   | some ((y, m, d), []) =>
-    match CivilDate.ofNat? y m d with
-    | none => .error .invalidDate
-    | some date => match daysFromCivil date with
-      | some days => .ok days
-      | none => .error .outOfRange
+    if isJulianLabel y m d then
+      if 1 ≤ y ∧ 1 ≤ m ∧ m ≤ 12 ∧ 1 ≤ d ∧ d ≤ julianMonthLen y m then
+        .ok (max minDay (daysFromJulian y m d))
+      else .error .invalidDate
+    else if isGapLabel y m d then .error .invalidDate
+    else
+      match CivilDate.ofNat? y m d with
+      | none => .error .invalidDate
+      | some date => match daysFromCivil date with
+        | some days => .ok days
+        | none => .error .outOfRange
   | _ => .error .malformed
 
 /-- Parses a time into nanoseconds since midnight. -/

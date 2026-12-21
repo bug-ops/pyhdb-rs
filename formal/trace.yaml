@@ -1,7 +1,8 @@
 version: 1
 package: Hdb
-# Assumptions A1-A4 (hdbconnect Display format, pre-1582 labels, 24:00:00, empty values) are
-# recorded in specs/009-formal-numeric-kernels/spec.md section 7: trace.yaml has no assumption key.
+# Assumptions A1-A7 (hdbconnect Display format, hybrid calendar labels, 24:00:00, empty values,
+# mantissa size, BigDecimal grammar, driver wire format) are recorded in
+# specs/009-formal-numeric-kernels/spec.md section 7: trace.yaml has no assumption key.
 requirements:
   FR-009-001:
     source: specs/009-formal-numeric-kernels/spec.md
@@ -61,6 +62,54 @@ requirements:
       - prop: Hdb.Spec.convert256HalfEven
         theorem: Hdb.Proofs.convert256HalfEven
     witnesses: [Hdb.Spec.smallMantissa_witness, Hdb.Spec.convert128Exact_witness, Hdb.Spec.convert256Exact_witness, Hdb.Spec.convert128HalfEven_witness, Hdb.Spec.convert256HalfEven_witness]
+  FR-009-005:
+    source: specs/009-formal-numeric-kernels/spec.md
+    kind: algorithm
+    target: L2
+    modules: [crates/hdbconnect-arrow/src/kernels/decimal_parameter.rs]
+    oracle_ops: [shortened, parse_decimal]
+    statements:
+      - prop: Hdb.Spec.shortenedPlain
+        theorem: Hdb.Proofs.shortenedPlain
+      - prop: Hdb.Spec.shortenedIffParses
+        theorem: Hdb.Proofs.shortenedIffParses
+      - prop: Hdb.Spec.shortenedPreservesFit
+        theorem: Hdb.Proofs.shortenedPreservesFit
+      - prop: Hdb.Spec.shortenedIsShort
+        theorem: Hdb.Proofs.shortenedIsShort
+      - prop: Hdb.Spec.renderSciParses
+        theorem: Hdb.Proofs.renderSciParses
+    witnesses: [Hdb.Spec.shortenedPlain_witness, Hdb.Spec.shortenedIffParses_witness, Hdb.Spec.shortenedPreservesFit_witness, Hdb.Spec.shortenedIsShort_witness, Hdb.Spec.renderSciParses_witness]
+  FR-009-006:
+    source: specs/009-formal-numeric-kernels/spec.md
+    kind: algorithm
+    target: L2
+    modules: [crates/hdbconnect-arrow/src/kernels/decimal_parameter.rs]
+    oracle_ops: [fit_floating, driver_encode]
+    statements:
+      - prop: Hdb.Spec.fitFloatingAsIs
+        theorem: Hdb.Proofs.fitFloatingAsIs
+      - prop: Hdb.Spec.fitFloatingCorrupted
+        theorem: Hdb.Proofs.fitFloatingCorrupted
+      - prop: Hdb.Spec.fitFloatingZero
+        theorem: Hdb.Proofs.fitFloatingZero
+      - prop: Hdb.Spec.fitFloatingShortenedSound
+        theorem: Hdb.Proofs.fitFloatingShortenedSound
+      - prop: Hdb.Spec.fitFloatingShortenedComplete
+        theorem: Hdb.Proofs.fitFloatingShortenedComplete
+      - prop: Hdb.Spec.fitFloatingNeverNotANumber
+        theorem: Hdb.Proofs.fitFloatingNeverNotANumber
+    witnesses: [Hdb.Spec.fitFloatingAsIs_witness, Hdb.Spec.fitFloatingCorrupted_witness, Hdb.Spec.fitFloatingZero_witness, Hdb.Spec.fitFloatingShortenedSound_witness, Hdb.Spec.fitFloatingShortenedComplete_witness, Hdb.Spec.fitFloatingNeverNotANumber_witness]
+  FR-009-007:
+    source: specs/009-formal-numeric-kernels/spec.md
+    kind: algorithm
+    target: L2
+    modules: [crates/hdbconnect-arrow/src/kernels/decimal_parameter.rs]
+    oracle_ops: [fit_fixed]
+    statements:
+      - prop: Hdb.Spec.fitFixedRange
+        theorem: Hdb.Proofs.fitFixedRange
+    witnesses: [Hdb.Spec.fitFixedRange_witness]
   FR-009-008:
     source: specs/009-formal-numeric-kernels/spec.md
     kind: algorithm
@@ -70,7 +119,9 @@ requirements:
     statements:
       - prop: Hdb.Spec.daysFromCivilCorrect
         theorem: Hdb.Proofs.daysFromCivilCorrect
-    witnesses: [Hdb.Spec.daysFromCivilCorrect_witness]
+      - prop: Hdb.Spec.civilFromDaysInverse
+        theorem: Hdb.Proofs.civilFromDaysInverse
+    witnesses: [Hdb.Spec.daysFromCivilCorrect_witness, Hdb.Spec.civilFromDaysInverse_witness]
   FR-009-009:
     source: specs/009-formal-numeric-kernels/spec.md
     kind: algorithm
@@ -88,11 +139,17 @@ requirements:
         theorem: Hdb.Proofs.parseRenderIsoLongDate
       - prop: Hdb.Spec.parseDateOnlyRendered
         theorem: Hdb.Proofs.parseDateOnlyRendered
+      - prop: Hdb.Spec.parseDateRange
+        theorem: Hdb.Proofs.parseDateRange
+      - prop: Hdb.Spec.parseDateSaturates
+        theorem: Hdb.Proofs.parseDateSaturates
+      - prop: Hdb.Spec.parseDateInvalid
+        theorem: Hdb.Proofs.parseDateInvalid
       - prop: Hdb.Spec.parseTimeOnlyRendered
         theorem: Hdb.Proofs.parseTimeOnlyRendered
       - prop: Hdb.Spec.parseDatetimeOnlyRendered
         theorem: Hdb.Proofs.parseDatetimeOnlyRendered
-    witnesses: [Hdb.Spec.parseRenderIsoDate_witness, Hdb.Spec.parseRenderIsoTime_witness, Hdb.Spec.parseRenderIsoSecondDate_witness, Hdb.Spec.parseRenderIsoLongDate_witness, Hdb.Spec.parseDateOnlyRendered_witness, Hdb.Spec.parseTimeOnlyRendered_witness, Hdb.Spec.parseDatetimeOnlyRendered_witness, Hdb.Spec.julianLeapRejected_witness, Hdb.Spec.hour24Rejected_witness, Hdb.Spec.fractionNonDigitRejected_witness, Hdb.Spec.fractionSixDigitsRejected_witness]
+    witnesses: [Hdb.Spec.parseRenderIsoDate_witness, Hdb.Spec.parseRenderIsoTime_witness, Hdb.Spec.parseRenderIsoSecondDate_witness, Hdb.Spec.parseRenderIsoLongDate_witness, Hdb.Spec.parseDateOnlyRendered_witness, Hdb.Spec.parseTimeOnlyRendered_witness, Hdb.Spec.parseDatetimeOnlyRendered_witness, Hdb.Spec.julianLeapAccepted_witness, Hdb.Spec.gapRejected_witness, Hdb.Spec.saturationWitness, Hdb.Spec.parseDateSaturates_witness, Hdb.Spec.parseDateInvalid_witness, Hdb.Spec.parseDateRange_witness, Hdb.Spec.hour24Rejected_witness, Hdb.Spec.fractionNonDigitRejected_witness, Hdb.Spec.fractionSixDigitsRejected_witness]
   FR-009-010:
     source: specs/009-formal-numeric-kernels/spec.md
     kind: algorithm

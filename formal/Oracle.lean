@@ -1,6 +1,7 @@
 import Lean.Data.Json
 import Hdb.Model.Decimal
 import Hdb.Model.Temporal
+import Hdb.Model.DecimalParameter
 
 /-!
 # Differential-testing oracle
@@ -9,7 +10,7 @@ JSON Lines server over `Hdb.Model`. A request is `{"op": ..., "input": ...}`; th
 `{"ok": ...}` or `{"error": ...}` (a protocol or precondition failure, which fails the test).
 Integers cross the wire as JSON strings `-?[0-9]+` because `i128` and big mantissas exceed JSON
 numbers; precisions and scales are JSON numbers. Ops: `rescale`, `round_half_even`, `convert`,
-`parse_temporal`.
+`parse_temporal`, `parse_decimal`, `shortened`, `fit_floating`, `fit_fixed`, `driver_encode`.
 -/
 
 open Lean Hdb.Model
@@ -95,12 +96,76 @@ def temporalOp (input : Json) : Except String Json := do
   | "datetime" => pure (temporalJson (parseDatetime text))
   | other => throw s!"unknown temporal kind: {other}"
 
+/-- Reads the field `key` of `obj` as a number that fits `bits` signed bits. -/
+def smallField (bits : Nat) (obj : Json) (key : String) : Except String (Bounded bits) := do
+  let n ← obj.getObjValAs? Int key
+  match Bounded.ofInt? bits n with
+  | some b => pure b
+  | none => throw s!"{key}: does not fit {bits} bits"
+
+/-- Reads a decimal number `{"int": "<integer>", "scale": "<i64>"}` from `obj`. -/
+def decField (obj : Json) : Except String Dec := do
+  pure ⟨← intField obj "int", ← boundedField 64 obj "scale"⟩
+
+/-- The wire form of a bind error. -/
+def bindErrorJson : BindError → Json
+  | .notANumber => Json.mkObj [("bind_error", Json.str "not_a_number")]
+  | .outOfRange => Json.mkObj [("bind_error", Json.str "out_of_range")]
+  | .corrupted => Json.mkObj [("bind_error", Json.str "corrupted")]
+
+/-- The wire form of the fit of a number to a parameter. -/
+def fitJson : Except BindError Fit → Json
+  | .ok .asIs => Json.mkObj [("fit", Json.str "as_is")]
+  | .ok .zero => Json.mkObj [("fit", Json.str "zero")]
+  | .ok (.shortened text) => Json.mkObj [("shortened", Json.str (String.ofList text))]
+  | .error e => bindErrorJson e
+
+/-- `parse_decimal`: `BigDecimal::from_str` on any text. -/
+def parseDecimalOp (input : Json) : Except String Json := do
+  let text := (← input.getObjValAs? String "text").toList
+  match parseDec? text with
+  | some n =>
+    pure (Json.mkObj [("value", Json.mkObj [("int", Json.str (toString n.int)),
+      ("scale", Json.str (toString n.scale.val))])])
+  | none => pure (bindErrorJson .notANumber)
+
+/-- `shortened`: the short text of a decimal text, which may be any string. -/
+def shortenedOp (input : Json) : Except String Json := do
+  let text := (← input.getObjValAs? String "text").toList
+  match shortened text with
+  | some short => pure (Json.mkObj [("text", Json.str (String.ofList short))])
+  | none => pure (bindErrorJson .notANumber)
+
+/-- `fit_floating`: the fit of a number to a floating `DECIMAL`. -/
+def fitFloatingOp (input : Json) : Except String Json := do
+  pure (fitJson (fitFloating (← decField input)))
+
+/-- `fit_fixed`: the fit of a number to a `FIXED8`, `FIXED12` or `FIXED16` parameter. -/
+def fitFixedOp (input : Json) : Except String Json := do
+  let width ← match ← input.getObjValAs? String "width" with
+    | "fixed8" => pure FixedWidth.fixed8
+    | "fixed12" => pure FixedWidth.fixed12
+    | "fixed16" => pure FixedWidth.fixed16
+    | other => throw s!"unknown fixed width: {other}"
+  pure (fitJson (fitFixed (← decField input) width (← smallField 16 input "param_scale")))
+
+/-- `driver_encode`: the 16 bytes the driver writes for a number, or why it refuses. -/
+def driverEncodeOp (input : Json) : Except String Json := do
+  match driverEncode (← decField input) with
+  | .ok w => pure (Json.mkObj [("wire", Json.arr (w.bytes.map fun (b : Nat) => (Json.num (b : JsonNumber))).toArray)])
+  | .error .exponentOutOfRange => pure (Json.mkObj [("invalid", Json.str "exponent_range")])
+
 /-- Runs one model operation on its JSON input. Every op the trace lists is a case here. -/
 def handle : String → Json → Except String Json
   | "rescale", input => rescaleOp input
   | "round_half_even", input => roundOp input
   | "convert", input => convertOp input
   | "parse_temporal", input => temporalOp input
+  | "parse_decimal", input => parseDecimalOp input
+  | "shortened", input => shortenedOp input
+  | "fit_floating", input => fitFloatingOp input
+  | "fit_fixed", input => fitFixedOp input
+  | "driver_encode", input => driverEncodeOp input
   | op, _ => throw s!"unknown op: {op}"
 
 /-- Answers one request line `{"op": ..., "input": ...}` with `{"ok": ...}` or `{"error": ...}`. -/

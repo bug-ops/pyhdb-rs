@@ -12,7 +12,7 @@ related:
   - "[[004-arrow-conversion/plan|004 plan]]"
 ---
 
-# Technical Plan: Formal numeric kernels (#411, phase 1)
+# Technical Plan: Formal numeric kernels (#411 phase 1; #417 and #419 phase 2)
 
 ## 1. Approach
 
@@ -81,10 +81,15 @@ All kernel functions are total over their argument types. Postconditions hold on
 | `divide_half_even` (i128, k <= 38) | k <= 38 | equals `round_half_even`, fits `i128` | none |
 | `scale_parts(m, e, s, rounding)` | none | FR-009-004 | none |
 | `days_from_civil(CivilDate) -> i32` | valid `CivilDate` by type | `refDays d` | none |
-| `parse_date(&str) -> Result<i32, _>` | none | ok implies ISO date of a valid value, else the first failing check in the NFR-REL order | none |
+| `parse_date(&str) -> Result<i32, _>` | none | ok implies the text of a valid hybrid-calendar label (Julian up to 1582-10-04, Gregorian from 1582-10-15), the result is its proleptic Gregorian day raised to `MIN_DATE_DAYS` (-719 162), so it lies in `-719162..=2932896`; the gap 1582-10-05..14, year 0 and a non-existent Julian date are `InvalidDate`; else the first failing check in the NFR-REL order | none |
 | `parse_time/parse_datetime(&str) -> Result<i64, _>` | none | ok implies ISO render of a valid value with exact ns fitting `i64` | none |
 
-Oracle (JSON lines; `{"op","input"}` answered by `{"ok": out}` or `{"error": msg}`; `error` is a protocol failure and fails the test). Integers are JSON strings; precision and scale are numbers. Ops: `rescale` (kernel, `m`, `d`), `round_half_even` (`m`, `k`), `convert` (column, rounding, `m`, `e`), `parse_temporal` (kind, text). Preconditions on op inputs are checked once by the oracle (ranges), never re-checked in the Model.
+| `shortened(&str) -> Option<Cow<str>>` | none | text of at most 64 bytes unchanged; longer text: `None` iff `BigDecimal::from_str` refuses it, else a text of at most 64 bytes with the same fit for every layout; output exponent capped at `i64::MAX` | none |
+| `fit_floating(&BigDecimal)` | none | FR-009-006: `AsIs` iff the driver sends it intact, `Zero`, `Corrupted`, `Shortened`, `OutOfRange`; never `NotANumber` | none |
+| `fit_fixed(&BigDecimal, max, scale)` | none | FR-009-007 | none |
+| `check(layout, &str)` | none | `shortened`, then `BigDecimal::from_str`, then the fit; `AsIs` becomes `Shortened` for longer text | none |
+
+Oracle (JSON lines; `{"op","input"}` answered by `{"ok": out}` or `{"error": msg}`; `error` is a protocol failure and fails the test). Integers are JSON strings (a `Dec` is `{"int", "scale"}`, scale an `i64`); precision and scales of a column or parameter are numbers. Ops: `rescale` (kernel, `m`, `d`), `round_half_even` (`m`, `k`), `convert` (column, rounding, `m`, `e`), `parse_temporal` (kind, text), `parse_decimal` (text; `BigDecimal::from_str`), `shortened` (text), `fit_floating` (`int`, `scale`), `fit_fixed` (`int`, `scale`, `width` of `fixed8`, `fixed12`, `fixed16`, `param_scale`), `driver_encode` (`int`, `scale`; the 16 bytes of the vendored driver encoder or `exponent_range`). A bind error is answered as `{"bind_error": ...}`, not `error`. Preconditions on op inputs are checked once by the oracle (ranges), never re-checked in the Model.
 
 Statements are Spec props with a theorem of the same name in Proofs; witnesses are `<name>_witness`. Traceability: `formal/trace.yaml` ids equal the spec ids; `parseDatetimeOnlyRendered` is traced by both FR-009-009 and FR-009-010.
 
@@ -119,9 +124,8 @@ Single PR; Rust behaviour change first. Statements go to the user for approval a
 
 ## 10. Follow-ups (not in this change)
 
-- Day-preserving pre-1582 DAYDATE conversion (needs a live HANA check and a user decision): enhancement, P3.
 - The upstream isolation check of the verify job is not parameterized for a consumer repository; fix upstream: tech-debt, P3.
-- D5-D7 (FR-009-005..007): #417. L3: #418. Pre-1582 DAYDATE semantics: #419.
+- L3: #418. Live verification of the hybrid calendar (A2) and of the 112-bit wire behaviour (A7) needs a HANA server (#354).
 
 ## 11. Deviations
 
@@ -139,7 +143,20 @@ Approved deviations from the plan as written, recorded at spec sync.
 | DV-8 | The formal gate is fetched from the upstream repository at a pinned commit (ancestor of its `main`), not vendored | plan, user-approved |
 | DV-9 | One PR instead of two stacked PRs, committed in a fixed order so it can be cut at commit boundaries | plan M7 |
 
-## 12. See Also
+## 12. Phase 2 (#417, #419)
+
+| Decision | Choice |
+|----------|--------|
+| D5-D7 | Pure core `kernels/decimal_parameter.rs` (`shortened`, `fit_floating`, `fit_fixed`, `check`, `Layout`); `types/decimal_parameter.rs` keeps `DecimalParameter`. Model `Model/DecimalParameter.lean` mirrors it, over `Dec` for `BigDecimal` and a driver model `driverEncode` for the wire encoder |
+| Driver check | The encoder is ported into `hdbconnect-formal-tests/src/upstream_wire_decimal.rs` and compared with `driverEncode` (`driver_encode` op) |
+| Dates | `parse_date` reads the hybrid label and saturates; `days_from_civil` and `parse_datetime` stay byte-identical, so the datetime statements and proofs need no re-check. `HanaDate` is the only public crossing between labels and days; the Julian formula is private to `parse_date` |
+| Spec-side inverse | `labelOfDay` and `renderHybrid` exist only in Lean (no Rust, no op); the differential test draws a raw day `r` and feeds `upstream_render(r)` to `parse_date` |
+| Unchanged | The statements and models of FR-009-001..004 are byte-identical to commit 8f69b3a (`git diff 8f69b3a -- formal/Hdb/Spec/Decimal.lean formal/Hdb/Model/{Decimal,Rounding,Bounded}.lean` is empty) |
+| Ownership | Until `statements_approved` the sdd agent owns every `sorry` stub in `formal/Hdb/Proofs/`; afterwards the developer proves them, and the sdd agent alone inserts proof bodies into `Proofs/DecimalParameter.lean` |
+
+Risk R6: the proofs of D5 (a string grammar) and D6 (the driver model) may take long; if they still hold `sorry` once everything else is validated, the user chooses to wait or to lower FR-009-005..007 to `target: L1` and file the proofs as a follow-up.
+
+## 13. See Also
 
 - [[009-formal-numeric-kernels/spec|spec]]
 - [[009-formal-numeric-kernels/tasks|tasks]]

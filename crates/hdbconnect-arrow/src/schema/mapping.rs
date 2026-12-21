@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use arrow_schema::{Field, Schema, SchemaRef};
 
+use crate::error::Result;
 use crate::types::arrow::FieldMetadataExt;
 use crate::types::hana::FloatingDecimalType;
 
@@ -18,7 +19,7 @@ use crate::types::hana::FloatingDecimalType;
 /// ```rust,ignore
 /// use hdbconnect_arrow::schema::SchemaMapper;
 ///
-/// let schema = SchemaMapper::from_result_set(&result_set, FloatingDecimalType::default());
+/// let schema = SchemaMapper::from_result_set(&result_set, FloatingDecimalType::default())?;
 /// let fields = schema.fields();
 /// ```
 #[derive(Debug, Clone, Default)]
@@ -37,11 +38,15 @@ impl SchemaMapper {
     ///
     /// * `result_set` - The HANA `ResultSet` to extract metadata from
     /// * `floating` - Arrow type of floating-point DECIMAL columns
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// [`crate::ArrowConversionError`] for a column of a type that has no Arrow mapping
+    /// (`BLOCATOR`).
     pub fn from_result_set(
         result_set: &hdbconnect_async::ResultSet,
         floating: FloatingDecimalType,
-    ) -> Schema {
+    ) -> Result<Schema> {
         // ResultSetMetadata derefs to Vec<FieldMetadata>
         Self::from_field_metadata(&result_set.metadata(), floating)
     }
@@ -52,56 +57,69 @@ impl SchemaMapper {
     ///
     /// * `metadata` - Slice of HANA field metadata
     /// * `floating` - Arrow type of floating-point DECIMAL columns
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::from_result_set`].
     pub fn from_field_metadata(
         metadata: &[hdbconnect_async::FieldMetadata],
         floating: FloatingDecimalType,
-    ) -> Schema {
+    ) -> Result<Schema> {
         let fields: Vec<Field> = metadata
             .iter()
             .map(|field| field.to_arrow_field(floating))
-            .collect();
+            .collect::<Result<_>>()?;
 
-        Schema::new(fields)
+        Ok(Schema::new(fields))
     }
 
     /// Build an Arrow `SchemaRef` from HANA `ResultSet` metadata.
     ///
     /// Returns an `Arc<Schema>` for efficient sharing.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::from_result_set`].
     pub fn schema_ref_from_result_set(
         result_set: &hdbconnect_async::ResultSet,
         floating: FloatingDecimalType,
-    ) -> SchemaRef {
-        Arc::new(Self::from_result_set(result_set, floating))
+    ) -> Result<SchemaRef> {
+        Self::from_result_set(result_set, floating).map(Arc::new)
     }
 
     /// Build an Arrow `SchemaRef` from HANA field metadata.
     ///
     /// Returns an `Arc<Schema>` for efficient sharing.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::from_result_set`].
     pub fn schema_ref_from_field_metadata(
         metadata: &[hdbconnect_async::FieldMetadata],
         floating: FloatingDecimalType,
-    ) -> SchemaRef {
-        Arc::new(Self::from_field_metadata(metadata, floating))
+    ) -> Result<SchemaRef> {
+        Self::from_field_metadata(metadata, floating).map(Arc::new)
     }
 }
 
 /// Extension trait for building Arrow Schema from HANA metadata.
 pub trait SchemaFromHana {
     /// Build an Arrow schema from HANA field metadata.
+    ///
+    /// # Errors
+    ///
+    /// As [`SchemaMapper::from_result_set`].
     fn from_hana_metadata(
         metadata: &[hdbconnect_async::FieldMetadata],
         floating: FloatingDecimalType,
-    ) -> Schema;
+    ) -> Result<Schema>;
 }
 
 impl SchemaFromHana for Schema {
     fn from_hana_metadata(
         metadata: &[hdbconnect_async::FieldMetadata],
         floating: FloatingDecimalType,
-    ) -> Schema {
+    ) -> Result<Schema> {
         SchemaMapper::from_field_metadata(metadata, floating)
     }
 }
@@ -174,7 +192,8 @@ mod tests {
             None,
             None,
             FloatingDecimalType::default(),
-        );
+        )
+        .unwrap();
         assert_eq!(field.name(), "id");
         assert!(!field.is_nullable());
         assert_eq!(field.data_type(), &DataType::Int32);
@@ -194,7 +213,8 @@ mod tests {
             None,
             None,
             FloatingDecimalType::default(),
-        );
+        )
+        .unwrap();
         assert!(field.is_nullable());
         assert_eq!(field.data_type(), &DataType::Int32);
     }
@@ -213,7 +233,8 @@ mod tests {
             Some(18),
             Some(2),
             FloatingDecimalType::default(),
-        );
+        )
+        .unwrap();
         assert_eq!(field.data_type(), &DataType::Decimal128(18, 2));
     }
 
@@ -231,7 +252,8 @@ mod tests {
             None,
             None,
             FloatingDecimalType::default(),
-        );
+        )
+        .unwrap();
         assert_eq!(field.data_type(), &DataType::Utf8);
     }
 
@@ -249,7 +271,8 @@ mod tests {
             None,
             None,
             FloatingDecimalType::default(),
-        );
+        )
+        .unwrap();
         assert_eq!(field.data_type(), &DataType::LargeUtf8);
     }
 
@@ -267,7 +290,8 @@ mod tests {
             None,
             None,
             FloatingDecimalType::default(),
-        );
+        )
+        .unwrap();
         assert_eq!(field.data_type(), &DataType::LargeBinary);
     }
 
@@ -285,7 +309,8 @@ mod tests {
             None,
             None,
             FloatingDecimalType::default(),
-        );
+        )
+        .unwrap();
         assert_eq!(field.data_type(), &DataType::Date32);
     }
 
@@ -303,7 +328,8 @@ mod tests {
             None,
             None,
             FloatingDecimalType::default(),
-        );
+        )
+        .unwrap();
         assert_eq!(
             field.data_type(),
             &DataType::Timestamp(TimeUnit::Nanosecond, None)
@@ -324,7 +350,8 @@ mod tests {
             None,
             None,
             FloatingDecimalType::default(),
-        );
+        )
+        .unwrap();
         assert_eq!(field.data_type(), &DataType::Boolean);
     }
 
@@ -342,7 +369,8 @@ mod tests {
             None,
             None,
             FloatingDecimalType::default(),
-        );
+        )
+        .unwrap();
         assert_eq!(field.data_type(), &DataType::UInt8);
     }
 
@@ -360,7 +388,8 @@ mod tests {
             None,
             None,
             FloatingDecimalType::default(),
-        );
+        )
+        .unwrap();
         assert_eq!(field.data_type(), &DataType::Int16);
     }
 
@@ -378,7 +407,8 @@ mod tests {
             None,
             None,
             FloatingDecimalType::default(),
-        );
+        )
+        .unwrap();
         assert_eq!(field.data_type(), &DataType::Int64);
     }
 
@@ -396,7 +426,8 @@ mod tests {
             None,
             None,
             FloatingDecimalType::default(),
-        );
+        )
+        .unwrap();
         assert_eq!(field.data_type(), &DataType::Float32);
     }
 
@@ -414,7 +445,8 @@ mod tests {
             None,
             None,
             FloatingDecimalType::default(),
-        );
+        )
+        .unwrap();
         assert_eq!(field.data_type(), &DataType::Float64);
     }
 
@@ -432,7 +464,8 @@ mod tests {
             None,
             None,
             FloatingDecimalType::default(),
-        );
+        )
+        .unwrap();
         assert_eq!(field.data_type(), &DataType::Binary);
     }
 
@@ -450,7 +483,8 @@ mod tests {
             None,
             None,
             FloatingDecimalType::default(),
-        );
+        )
+        .unwrap();
         assert_eq!(field.data_type(), &DataType::Time64(TimeUnit::Nanosecond));
     }
 
@@ -468,7 +502,8 @@ mod tests {
             None,
             None,
             FloatingDecimalType::default(),
-        );
+        )
+        .unwrap();
         assert_eq!(field.data_type(), &DataType::Binary);
     }
 
@@ -486,7 +521,8 @@ mod tests {
             None,
             None,
             FloatingDecimalType::default(),
-        );
+        )
+        .unwrap();
         assert_eq!(field.data_type(), &DataType::Binary);
     }
 
@@ -507,7 +543,8 @@ mod tests {
             None,
             None,
             FloatingDecimalType::default(),
-        );
+        )
+        .unwrap();
         assert_eq!(field.name(), "");
     }
 
@@ -524,7 +561,8 @@ mod tests {
             None,
             None,
             FloatingDecimalType::default(),
-        );
+        )
+        .unwrap();
         assert_eq!(field.name(), "col-name_123");
     }
 
@@ -541,7 +579,8 @@ mod tests {
             None,
             None,
             FloatingDecimalType::default(),
-        );
+        )
+        .unwrap();
         assert_eq!(field.name(), "列名");
     }
 }

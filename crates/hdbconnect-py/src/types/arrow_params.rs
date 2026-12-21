@@ -6,7 +6,6 @@
 use std::iter::Fuse;
 
 use arrow_array::cast::AsArray;
-use arrow_array::temporal_conversions::timestamp_s_to_datetime;
 use arrow_array::types::{
     ByteArrayType, ByteViewType, Date32Type, Date64Type, Decimal128Type, Decimal256Type,
     Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, Time32MillisecondType,
@@ -20,6 +19,7 @@ use arrow_array::{
 };
 use arrow_buffer::ArrowNativeType;
 use arrow_schema::{ArrowError, DataType, TimeUnit};
+use hdbconnect_arrow::HanaDate;
 use hdbconnect_async::ParameterDescriptor;
 use pyo3::prelude::*;
 use pyo3::types::PyCapsule;
@@ -27,8 +27,9 @@ use pyo3_arrow::input::AnyRecordBatch;
 use pyo3_arrow::{PyRecordBatch, PyRecordBatchReader};
 use serde_db::ser::to_params;
 
-use super::params::{ParameterBatch, ParameterRow, SqlValue};
+use super::params::{BoundBatch, BoundRow, BoundValue, SqlValue};
 use super::target::{Binding, ParameterType, ValueClass};
+use super::temporal::DayTicks;
 use crate::error::PyHdbError;
 
 /// Most rows of one batch execution.
@@ -41,6 +42,7 @@ const MILLIS_PER_DAY: i64 = SECONDS_PER_DAY * 1000;
 const NANOS_PER_SECOND: i64 = 1_000_000_000;
 /// HANA timestamps resolve 100 ns.
 const NANOS_PER_TICK: i64 = 100;
+const TICKS_PER_SECOND: i64 = NANOS_PER_SECOND / NANOS_PER_TICK;
 
 /// How the values of one column are read; one variant per supported Arrow layout.
 #[derive(Debug, Clone, Copy)]
@@ -122,6 +124,8 @@ impl ColumnKind {
             | Self::UInt64 => ValueClass::Integer,
             Self::Float32 => ValueClass::Single,
             Self::Float64 => ValueClass::Float,
+            Self::Date32 | Self::Date64 => ValueClass::Date,
+            Self::Timestamp(_) => ValueClass::DateTime,
             _ => ValueClass::Other,
         }
     }
@@ -295,21 +299,17 @@ fn unsigned(value: u64) -> SqlValue {
     i64::try_from(value).map_or_else(|_| SqlValue::String(value.to_string()), SqlValue::Int)
 }
 
-/// `YYYY-MM-DD` and `HH:MM:SS` of a point `seconds` after the epoch.
-fn calendar(seconds: i64) -> Result<(String, String), &'static str> {
-    const OUT_OF_RANGE: &str = "date is outside the years 0000 to 9999";
-    let datetime = timestamp_s_to_datetime(seconds).ok_or(OUT_OF_RANGE)?;
-    let date = datetime.date().to_string();
-    // Years beyond four digits are written with a sign.
-    if date.len() != "YYYY-MM-DD".len() {
-        return Err(OUT_OF_RANGE);
-    }
-    Ok((date, datetime.time().to_string()))
-}
+const OUT_OF_RANGE: &str = "date is outside the years 0001 to 9999";
 
 fn date(days: i64) -> Result<SqlValue, &'static str> {
-    let (date, _) = calendar(days.saturating_mul(SECONDS_PER_DAY))?;
-    Ok(SqlValue::String(date))
+    day(days).map(SqlValue::Date)
+}
+
+fn day(days: i64) -> Result<HanaDate, &'static str> {
+    i32::try_from(days)
+        .ok()
+        .and_then(HanaDate::from_days)
+        .ok_or(OUT_OF_RANGE)
 }
 
 /// Whole seconds and the remaining nanoseconds of a value counted in `unit`.
@@ -334,8 +334,12 @@ fn time(value: i64, unit: TimeUnit) -> Result<SqlValue, &'static str> {
     if !(0..SECONDS_PER_DAY).contains(&seconds) {
         return Err("TIME value is outside one day");
     }
-    let (_, time) = calendar(seconds)?;
-    Ok(SqlValue::String(time))
+    Ok(SqlValue::String(format!(
+        "{:02}:{:02}:{:02}",
+        seconds / 3_600,
+        seconds % 3_600 / 60,
+        seconds % 60
+    )))
 }
 
 // ASSUMPTION: HANA timestamps carry no zone, so zoned values are stored as UTC.
@@ -344,26 +348,29 @@ fn timestamp(value: i64, unit: TimeUnit) -> Result<SqlValue, &'static str> {
     if nanos % NANOS_PER_TICK != 0 {
         return Err("timestamp is finer than 100 nanoseconds");
     }
-    let (date, time) = calendar(seconds)?;
-    let mut text = format!("{date}T{time}");
-    if nanos != 0 {
-        text = format!("{text}.{:07}", nanos / NANOS_PER_TICK);
-    }
-    Ok(SqlValue::String(text))
+    let date = day(seconds.div_euclid(SECONDS_PER_DAY))?;
+    let ticks = seconds.rem_euclid(SECONDS_PER_DAY) * TICKS_PER_SECOND + nanos / NANOS_PER_TICK;
+    // The ticks of a valid second and sub-second part are always within one day.
+    let time = DayTicks::new(ticks).ok_or(OUT_OF_RANGE)?;
+    Ok(SqlValue::DateTime { date, time })
 }
 
 /// Memory a converted value holds: the value itself and what it allocates.
-const fn held_size(value: &SqlValue) -> usize {
+const fn held_size(value: &BoundValue) -> usize {
     let allocated = match value {
-        SqlValue::Null
-        | SqlValue::Bool(_)
-        | SqlValue::Int(_)
-        | SqlValue::Float(_)
-        | SqlValue::Real(_) => 0,
-        SqlValue::String(text) => text.len(),
-        SqlValue::Bytes(bytes) => bytes.len(),
+        BoundValue::Null
+        | BoundValue::Bool(_)
+        | BoundValue::Int(_)
+        | BoundValue::Float(_)
+        | BoundValue::Real(_)
+        | BoundValue::DayDate(_)
+        | BoundValue::SecondDate(_)
+        | BoundValue::SecondTime(_)
+        | BoundValue::LongDate(_) => 0,
+        BoundValue::String(text) => text.len(),
+        BoundValue::Bytes(bytes) => bytes.len(),
     };
-    size_of::<SqlValue>() + allocated
+    size_of::<BoundValue>() + allocated
 }
 
 /// One column of the data and how its values are read and bound.
@@ -376,7 +383,7 @@ struct Column {
 }
 
 /// A converted row and its payload size.
-type SizedRow = (ParameterRow, usize);
+type SizedRow = (BoundRow, usize);
 
 /// Import the data of an object that has one of the Arrow capsule methods.
 ///
@@ -491,12 +498,16 @@ impl ArrowParameterStream {
             .iter()
             .zip(parameters)
             .map(|(column, parameter)| {
-                Binding::of(column.layout.kind().class(), parameter).ok_or_else(|| {
-                    PyHdbError::programming(format!(
-                        "column {:?}: integers cannot be bound to a {:?} \
-                         parameter; use an Arrow date, time or timestamp type",
-                        column.name, parameter.id
-                    ))
+                Binding::of(column.layout.kind().class(), parameter).map_err(|unbindable| {
+                    if unbindable.class == ValueClass::Integer {
+                        PyHdbError::programming(format!(
+                            "column {:?}: integers cannot be bound to a {:?} \
+                             parameter; use an Arrow date, time or timestamp type",
+                            column.name, parameter.id
+                        ))
+                    } else {
+                        unbindable.refusal(&format!("column {:?}", column.name))
+                    }
                 })
             })
             .collect::<Result<_, _>>()?;
@@ -540,7 +551,7 @@ impl BoundParameterStream {
     /// The driver does not say which value of a refused row it was.
     pub(crate) fn rejected_column<'a>(
         &self,
-        row: &ParameterRow,
+        row: &BoundRow,
         parameters: impl Iterator<Item = &'a ParameterDescriptor>,
     ) -> Option<&str> {
         row.values()
@@ -554,7 +565,7 @@ impl BoundParameterStream {
     }
 
     /// The next rows to execute together, `None` at the end of the data.
-    pub(crate) fn next_chunk(&mut self) -> Result<Option<ParameterBatch>, PyHdbError> {
+    pub(crate) fn next_chunk(&mut self) -> Result<Option<BoundBatch>, PyHdbError> {
         let mut rows = Vec::new();
         let mut bytes = 0_usize;
         while rows.len() < INGEST_CHUNK_ROWS {
@@ -570,7 +581,7 @@ impl BoundParameterStream {
             bytes = bytes.saturating_add(size);
             rows.push(row);
         }
-        Ok((!rows.is_empty()).then(|| ParameterBatch::from(rows)))
+        Ok((!rows.is_empty()).then(|| BoundBatch::from(rows)))
     }
 
     fn next_row(&mut self) -> Result<Option<SizedRow>, PyHdbError> {
@@ -661,18 +672,16 @@ fn convert_row(
     batch: &RecordBatch,
     row: usize,
 ) -> Result<SizedRow, PyHdbError> {
-    let mut size = size_of::<ParameterRow>();
+    let mut size = size_of::<BoundRow>();
     let values = columns
         .iter()
         .zip(bindings)
         .zip(batch.columns())
         .map(|((column, binding), array)| {
             let refused = |problem: &str| PyHdbError::data(problem).in_column(&column.name);
-            let mut value = column.layout.value(array.as_ref(), row).map_err(refused)?;
+            let value = column.layout.value(array.as_ref(), row).map_err(refused)?;
             // Converted before it is measured: the text of a float can be long.
-            if let Some(converted) = binding.apply(&value).map_err(refused)? {
-                value = converted;
-            }
+            let value = binding.bind(value).map_err(refused)?;
             size = size.saturating_add(held_size(&value));
             Ok(value)
         })
@@ -744,7 +753,7 @@ mod tests {
 
     #[test]
     fn the_byte_budget_is_16_mib() {
-        let overhead = size_of::<ParameterRow>() + size_of::<SqlValue>();
+        let overhead = size_of::<BoundRow>() + size_of::<BoundValue>();
         let half = vec![0_u8; INGEST_CHUNK_BYTES / 2 - overhead];
         let values: Vec<&[u8]> = vec![&half, &half, b"x"];
         let data = stream(vec![batch(Arc::new(BinaryArray::from(values)))]);
@@ -758,7 +767,7 @@ mod tests {
         let wide =
             RecordBatch::try_from_iter((0..columns).map(|i| (format!("c{i}"), flags.clone())))
                 .unwrap();
-        let row = size_of::<ParameterRow>() + columns * size_of::<SqlValue>();
+        let row = size_of::<BoundRow>() + columns * size_of::<BoundValue>();
         assert_eq!(chunk_sizes(stream(vec![wide]))[0], INGEST_CHUNK_BYTES / row);
     }
 
@@ -774,7 +783,7 @@ mod tests {
             .bind(std::iter::repeat_n(TypeId::DECIMAL, columns))
             .unwrap();
         let text = 1e60_f64.to_string().len();
-        let row = size_of::<ParameterRow>() + columns * (size_of::<SqlValue>() + text);
+        let row = size_of::<BoundRow>() + columns * (size_of::<BoundValue>() + text);
         assert_eq!(chunk_sizes(data)[0], INGEST_CHUNK_BYTES / row);
     }
 
@@ -792,7 +801,7 @@ mod tests {
             Arc::new(Float64Array::from(vec![1.5])),
         ];
         for exact in columns {
-            assert_matches!(bind(exact), Ok(SqlValue::Real(_)));
+            assert_matches!(bind(exact), Ok(BoundValue::Real(_)));
         }
         assert!(bind(Arc::new(Float64Array::from(vec![0.1]))).is_err());
     }
@@ -811,7 +820,7 @@ mod tests {
             Arc::new(Float64Array::from(vec![0.1])),
         ];
         for column in columns {
-            assert_matches!(bind(column), SqlValue::String(text) if text == "0.1");
+            assert_matches!(bind(column), BoundValue::String(text) if text == "0.1");
         }
     }
 
@@ -868,7 +877,7 @@ mod tests {
             .unwrap();
         assert_matches!(
             chunk.rows_mut()[1].values_mut(),
-            [SqlValue::String(z)] if z == "z"
+            [BoundValue::String(z)] if z == "z"
         );
     }
 
@@ -963,7 +972,7 @@ mod tests {
             .collect();
         assert_matches!(
             bound.as_slice(),
-            [SqlValue::String(b), SqlValue::Null, SqlValue::String(a), SqlValue::Null]
+            [BoundValue::String(b), BoundValue::Null, BoundValue::String(a), BoundValue::Null]
                 if b == "b" && a == "a"
         );
     }
@@ -983,7 +992,7 @@ mod tests {
         let array = Date64Array::from(vec![19_782 * MILLIS_PER_DAY]);
         assert_matches!(
             ColumnKind::Date64.value(&array, 0),
-            Ok(SqlValue::String(text)) if text == "2024-02-29"
+            Ok(SqlValue::Date(day)) if day.days() == 19_782
         );
     }
 
@@ -1059,37 +1068,33 @@ class Producer:
 
     #[test]
     fn numbers_reach_floating_parameters_only_exactly() {
-        let apply = |target: Target, value: SqlValue| {
-            target
-                .apply(&value)
-                .map(|converted| converted.unwrap_or(value))
-        };
+        let apply = |target: Target, value: SqlValue| target.apply(value);
         assert_matches!(
             apply(Target::Double, SqlValue::Int(1 << 53)),
-            Ok(SqlValue::Float(_))
+            Ok(BoundValue::Float(_))
         );
         assert!(apply(Target::Double, SqlValue::Int((1 << 53) + 1)).is_err());
         assert!(apply(Target::Double, unsigned(u64::MAX)).is_err());
         assert_matches!(
             apply(Target::Double, unsigned(1 << 63)),
-            Ok(SqlValue::Float(_))
+            Ok(BoundValue::Float(_))
         );
         assert_matches!(
             apply(Target::Real, SqlValue::Int(-16_777_216)),
-            Ok(SqlValue::Real(_))
+            Ok(BoundValue::Real(_))
         );
         assert!(apply(Target::Real, SqlValue::Int(16_777_217)).is_err());
         assert_matches!(
             apply(Target::Real, SqlValue::Float(1.5)),
-            Ok(SqlValue::Real(_))
+            Ok(BoundValue::Real(_))
         );
         assert_matches!(
             apply(Target::Real, SqlValue::Float(f64::NAN)),
-            Ok(SqlValue::Real(_))
+            Ok(BoundValue::Real(_))
         );
         assert!(apply(Target::Real, SqlValue::Float(0.1)).is_err());
         assert!(apply(Target::Real, SqlValue::Float(1e300)).is_err());
-        assert_matches!(apply(Target::Real, SqlValue::Null), Ok(SqlValue::Null));
+        assert_matches!(apply(Target::Real, SqlValue::Null), Ok(BoundValue::Null));
     }
 
     #[test]
@@ -1099,9 +1104,10 @@ class Producer:
     }
 
     #[test]
-    fn temporal_values_are_formatted_or_rejected() {
-        assert_matches!(date(-1), Ok(SqlValue::String(text)) if text == "1969-12-31");
+    fn temporal_values_are_typed_or_rejected() {
+        assert_matches!(date(-1), Ok(SqlValue::Date(day)) if day.days() == -1);
         assert!(date(i64::from(i32::MAX)).is_err());
+        assert!(date(-719_163).is_err());
         assert_matches!(
             time(3_661, TimeUnit::Second),
             Ok(SqlValue::String(text)) if text == "01:01:01"
@@ -1110,7 +1116,8 @@ class Producer:
         assert!(time(SECONDS_PER_DAY, TimeUnit::Second).is_err());
         assert_matches!(
             timestamp(-100, TimeUnit::Nanosecond),
-            Ok(SqlValue::String(text)) if text == "1969-12-31T23:59:59.9999999"
+            Ok(SqlValue::DateTime { date, time })
+                if date.days() == -1 && time.ticks() == 863_999_999_999
         );
         assert!(timestamp(1, TimeUnit::Nanosecond).is_err());
     }
@@ -1206,7 +1213,7 @@ class Producer:
             .unwrap();
         assert_matches!(
             chunk.rows_mut()[0].values_mut(),
-            [SqlValue::String(text)] if text == "0.1"
+            [BoundValue::String(text)] if text == "0.1"
         );
     }
 
@@ -1218,7 +1225,7 @@ class Producer:
             .unwrap();
         assert_eq!(chunk.rows().len(), 2);
         for row in chunk.rows_mut() {
-            assert_matches!(row.values_mut(), [SqlValue::Null]);
+            assert_matches!(row.values_mut(), [BoundValue::Null]);
         }
     }
 }

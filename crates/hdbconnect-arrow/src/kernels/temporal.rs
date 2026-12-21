@@ -5,6 +5,12 @@
 //! `YYYY-MM-DDTHH:MM:SS.FFFFFFF` with exactly seven fraction digits, ASCII digits only.
 //! Anything else is rejected instead of being normalized.
 //!
+//! A date label is read on HANA's hybrid calendar: Julian up to 1582-10-04, Gregorian from
+//! 1582-10-15, and a label in the gap is [`TemporalError::InvalidDate`]. The result of
+//! [`parse_date`] is a count of days of the proleptic Gregorian calendar, never below
+//! `MIN_DATE_DAYS`: the labels 0001-01-01 and 0001-01-02, which HANA shows for its empty
+//! date, read as 0001-01-01. Timestamps stay proleptic Gregorian.
+//!
 //! Checks run in a fixed order, the same as in the formal model: the whole text shape
 //! ([`TemporalError::Malformed`]), then the calendar date ([`TemporalError::InvalidDate`]),
 //! then the time of day ([`TemporalError::InvalidTime`]), then the `i64` nanosecond range
@@ -23,16 +29,28 @@ const SECONDS_PER_DAY: i128 = 86_400;
 const NANOS_PER_SECOND: i128 = 1_000_000_000;
 const NANOS_PER_FRACTION_UNIT: i128 = 100;
 
+/// Days from 1970-01-01 to the proleptic Gregorian 0001-01-01.
+pub const MIN_DATE_DAYS: i32 = -719_162;
+/// Days from 1970-01-01 to 9999-12-31.
+pub const MAX_DATE_DAYS: i32 = 2_932_896;
+const FIRST_GREGORIAN_LABEL: DateShape = (1582, 10, 15);
+const LAST_JULIAN_LABEL: DateShape = (1582, 10, 4);
+
 /// Why a temporal text was rejected.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum TemporalError {
     /// The text does not match the strict grammar.
+    #[error("text does not match the temporal grammar")]
     Malformed,
-    /// The date fields are not a valid proleptic Gregorian date.
+    /// The date fields are not a valid date of the calendar that applies to them.
+    #[error("date does not exist")]
     InvalidDate,
     /// The time fields are not a valid time of day.
+    #[error("time of day does not exist")]
     InvalidTime,
     /// The value does not fit the nanosecond `i64` range.
+    #[error("value is out of the nanosecond range")]
     OutOfRange,
 }
 
@@ -177,15 +195,78 @@ fn validated_time((hour, minute, second): TimeShape) -> Result<TimeOfDay, Tempor
     TimeOfDay::new(hour, minute, second).ok_or(TemporalError::InvalidTime)
 }
 
-/// Parses `YYYY-MM-DD` into days since 1970-01-01.
+const fn julian_month_length(year: i32, month: i32) -> i32 {
+    match month {
+        2 if year % 4 == 0 => 29,
+        2 => 28,
+        _ => month_length(1, month),
+    }
+}
+
+/// Days from 1970-01-01 of a Julian calendar label, counted on the proleptic Gregorian
+/// calendar; `None` when the year, month or day does not exist in the Julian calendar.
+fn days_from_julian((year, month, day): DateShape) -> Option<i32> {
+    let (year, month, day) = (i32::from(year), i32::from(month), i32::from(day));
+    if !(1..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=julian_month_length(year, month)).contains(&day)
+    {
+        return None;
+    }
+    let shifted_year = if month <= 2 { year - 1 } else { year };
+    let era = shifted_year / 4;
+    let year_of_era = shifted_year - era * 4;
+    let shifted_month = if month > 2 { month - 3 } else { month + 9 };
+    let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
+    Some(era * 1461 + year_of_era * 365 + day_of_year - 719_470)
+}
+
+/// Parses `YYYY-MM-DD` into days since 1970-01-01 of the proleptic Gregorian calendar.
+///
+/// The label is read on HANA's hybrid calendar (see the module docs). A label that denotes
+/// a day before 0001-01-01 reads as 0001-01-01, so the result lies in
+/// `MIN_DATE_DAYS`..=`MAX_DATE_DAYS`.
 ///
 /// # Errors
 ///
 /// [`TemporalError::Malformed`] for any text outside the grammar and
-/// [`TemporalError::InvalidDate`] for a date that does not exist.
+/// [`TemporalError::InvalidDate`] for a date that does not exist, including the labels
+/// 1582-10-05 to 1582-10-14.
 pub fn parse_date(text: &str) -> Result<i32, TemporalError> {
     let shape = date_shape(text.as_bytes()).ok_or(TemporalError::Malformed)?;
-    validated_date(shape).map(days_from_civil)
+    hybrid_days(shape)
+}
+
+/// Days of a date label on HANA's hybrid calendar, the Gregorian branch first.
+fn hybrid_days(shape: DateShape) -> Result<i32, TemporalError> {
+    if shape >= FIRST_GREGORIAN_LABEL {
+        return validated_date(shape).map(days_from_civil);
+    }
+    if shape > LAST_JULIAN_LABEL {
+        return Err(TemporalError::InvalidDate);
+    }
+    days_from_julian(shape)
+        .map(|days| days.max(MIN_DATE_DAYS))
+        .ok_or(TemporalError::InvalidDate)
+}
+
+/// Parses `YYYY-MM-DDTHH:MM:SS` or `YYYY-MM-DDTHH:MM:SS.FFFFFFF` into the days of the
+/// date label as [`parse_date`] reads it and the nanoseconds since midnight.
+///
+/// Unlike [`parse_datetime`] the date is read on HANA's hybrid calendar and the value is
+/// not limited to `i64` nanoseconds since 1970, so every label HANA prints for a
+/// `SECONDDATE` or `LONGDATE` is accepted.
+///
+/// # Errors
+///
+/// [`TemporalError::Malformed`], [`TemporalError::InvalidDate`] and
+/// [`TemporalError::InvalidTime`] as for the date and time parts.
+pub fn parse_datetime_label(text: &str) -> Result<(i32, i64), TemporalError> {
+    let (date, time, fraction) = datetime_shape(text.as_bytes()).ok_or(TemporalError::Malformed)?;
+    let days = hybrid_days(date)?;
+    let time = validated_time(time)?;
+    let nanos = time.seconds() * 1_000_000_000 + i64::from(fraction) * 100;
+    Ok((days, nanos))
 }
 
 /// Parses `HH:MM:SS` into nanoseconds since midnight.
@@ -245,11 +326,55 @@ mod tests {
 
     #[test]
     fn test_parse_date_rejects_what_the_old_parser_normalized() {
-        for text in ["2026-02-30", "1500-02-29", "0000-01-01", "2024-01-00"] {
+        for text in [
+            "2026-02-30",
+            "1501-02-29",
+            "0000-01-01",
+            "2024-01-00",
+            "1582-10-05",
+            "1582-10-14",
+        ] {
             assert_eq!(parse_date(text), Err(TemporalError::InvalidDate), "{text}");
         }
         assert_eq!(parse_date("0001-01-01"), Ok(-719_162));
         assert_eq!(parse_date("9999-12-31"), Ok(2_932_896));
+    }
+
+    #[test]
+    fn test_parse_date_reads_pre_gregorian_labels_as_julian() {
+        assert_eq!(parse_date("1500-02-29"), Ok(-171_596));
+        assert_eq!(parse_date("1500-02-20"), Ok(-171_605));
+        assert_eq!(parse_date("1582-10-04"), Ok(-141_428));
+        assert_eq!(parse_date("1582-10-15"), Ok(-141_427));
+    }
+
+    #[test]
+    fn test_parse_date_saturates_labels_before_the_first_gregorian_day() {
+        for text in ["0001-01-01", "0001-01-02", "0001-01-03"] {
+            assert_eq!(parse_date(text), Ok(MIN_DATE_DAYS), "{text}");
+        }
+        assert_eq!(parse_date("0001-01-04"), Ok(MIN_DATE_DAYS + 1));
+    }
+
+    #[test]
+    fn test_parse_date_julian_days_are_consecutive_up_to_the_gap() {
+        let mut previous = parse_date("0001-01-03").unwrap();
+        for year in 1..=1582_u16 {
+            for month in 1..=12_u8 {
+                for day in 1..=31_u8 {
+                    let text = format!("{year:04}-{month:02}-{day:02}");
+                    let Ok(days) = parse_date(&text) else {
+                        continue;
+                    };
+                    if text.as_str() <= "0001-01-03" || text.as_str() >= "1582-10-05" {
+                        continue;
+                    }
+                    assert_eq!(days, previous + 1, "{text}");
+                    previous = days;
+                }
+            }
+        }
+        assert_eq!(previous + 1, parse_date("1582-10-15").unwrap());
     }
 
     #[test]

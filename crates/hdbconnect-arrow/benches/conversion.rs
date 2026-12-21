@@ -29,6 +29,7 @@ use std::sync::Arc;
 
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use hdbconnect_arrow::formal::{parse_date, parse_datetime, parse_time};
 use hdbconnect_arrow::traits::row::MockRowBuilder;
 use hdbconnect_arrow::traits::streaming::BatchConfig;
 use hdbconnect_arrow::{
@@ -531,6 +532,108 @@ fn bench_decimal_large_values(c: &mut Criterion) {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
+// Temporal Text Parsing Benchmarks (kernels via `hdbconnect_arrow::formal`)
+// ═══════════════════════════════════════════════════════════════════════════════
+
+const TEMPORAL_SEED: u64 = 0x5EED_0416;
+
+/// Deterministic xorshift64 stream, so every run parses the same texts.
+const fn xorshift(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
+}
+
+const fn below(state: &mut u64, bound: u64) -> u64 {
+    xorshift(state) % bound
+}
+
+/// Valid `YYYY-MM-DD` texts, years 1700 to 2261 so the timestamps fit `i64` nanoseconds.
+fn date_texts(count: usize) -> Vec<String> {
+    let mut state = TEMPORAL_SEED;
+    (0..count)
+        .map(|_| {
+            let year = 1700 + below(&mut state, 562);
+            let month = 1 + below(&mut state, 12);
+            let day = 1 + below(&mut state, 28);
+            format!("{year:04}-{month:02}-{day:02}")
+        })
+        .collect()
+}
+
+fn time_texts(count: usize) -> Vec<String> {
+    let mut state = TEMPORAL_SEED;
+    (0..count)
+        .map(|_| {
+            let (hour, minute, second) = (
+                below(&mut state, 24),
+                below(&mut state, 60),
+                below(&mut state, 60),
+            );
+            format!("{hour:02}:{minute:02}:{second:02}")
+        })
+        .collect()
+}
+
+fn datetime_texts(count: usize, fraction: bool) -> Vec<String> {
+    let dates = date_texts(count);
+    let times = time_texts(count);
+    let mut state = TEMPORAL_SEED;
+    dates
+        .iter()
+        .zip(&times)
+        .map(|(date, time)| {
+            if fraction {
+                format!("{date}T{time}.{:07}", below(&mut state, 10_000_000))
+            } else {
+                format!("{date}T{time}")
+            }
+        })
+        .collect()
+}
+
+fn bench_temporal_text_parsing(c: &mut Criterion) {
+    let mut group = c.benchmark_group("temporal_text_parsing");
+    let size = 10_000;
+    group.throughput(Throughput::Elements(size as u64));
+
+    let dates = date_texts(size);
+    group.bench_function("parse_date", |b| {
+        b.iter(|| {
+            for text in &dates {
+                black_box(parse_date(black_box(text)).unwrap());
+            }
+        });
+    });
+
+    let times = time_texts(size);
+    group.bench_function("parse_time", |b| {
+        b.iter(|| {
+            for text in &times {
+                black_box(parse_time(black_box(text)).unwrap());
+            }
+        });
+    });
+
+    for (name, fraction) in [
+        ("parse_datetime_seconds", false),
+        ("parse_datetime_fraction", true),
+    ] {
+        let texts = datetime_texts(size, fraction);
+        group.bench_function(name, |b| {
+            b.iter(|| {
+                for text in &texts {
+                    black_box(parse_datetime(black_box(text)).unwrap());
+                }
+            });
+        });
+    }
+
+    group.finish();
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
 // Temporal Conversion Benchmarks (null path - measures builder overhead)
 // ═══════════════════════════════════════════════════════════════════════════════
 
@@ -965,6 +1068,7 @@ criterion_group!(
     bench_decimal_precision_scale,
     bench_decimal_large_values,
     bench_floating_decimal,
+    bench_temporal_text_parsing,
     bench_temporal_null_handling,
     bench_binary_conversion,
     bench_large_binary_lob,

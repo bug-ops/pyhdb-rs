@@ -75,6 +75,8 @@ fn process_results(result_set: hdbconnect::ResultSet) -> Result<()> {
 
 ### Schema mapping
 
+Schema functions return a `Result`: a column type with no Arrow mapping is refused when the schema is built. `BLOCATOR` is refused this way (`ArrowConversionError`, unsupported type 31).
+
 ```rust,ignore
 use hdbconnect_arrow::{FloatingDecimalType, SchemaMapper, hana_type_to_arrow};
 use hdbconnect::TypeId;
@@ -85,12 +87,14 @@ let arrow_type = hana_type_to_arrow(
     Some(18),
     Some(2),
     FloatingDecimalType::default(),
-);
+)?;
 // Returns: DataType::Decimal128(18, 2)
 
 // Map a whole result set
-let schema = SchemaMapper::from_result_set(&result_set, FloatingDecimalType::default());
+let schema = SchemaMapper::from_result_set(&result_set, FloatingDecimalType::default())?;
 ```
+
+The same applies to `hana_field_to_arrow`, `FieldMetadataExt::{to_arrow_field, arrow_data_type}` and the `SchemaMapper` constructors.
 
 ### Decimal options
 
@@ -100,7 +104,7 @@ Floating `DECIMAL` columns map to `Decimal256(76,38)` by default. To get `Decima
 use hdbconnect_arrow::{BatchConfig, DecimalRounding, FloatingDecimalType, SchemaMapper};
 
 let floating = FloatingDecimalType::decimal128(6)?;
-let schema = SchemaMapper::schema_ref_from_result_set(&result_set, floating);
+let schema = SchemaMapper::schema_ref_from_result_set(&result_set, floating)?;
 let config = BatchConfig::default().decimal_rounding(DecimalRounding::HalfEven);
 ```
 
@@ -293,15 +297,37 @@ hdbconnect-arrow = { version = "0.6", features = ["test-utils", "profiling"] }
 | BINARY, VARBINARY, BSTRING | Binary | |
 | CLOB, NCLOB | LargeUtf8 | Large text |
 | BLOB, BINTEXT | LargeBinary | Large binary |
-| DAYDATE | Date32 | Days since epoch |
+| DAYDATE | Date32 | Days since 1970-01-01; see [Dates before 1583](#dates-before-1583) |
 | SECONDTIME | Time64(Nanosecond) | |
 | SECONDDATE, LONGDATE | Timestamp(Nanosecond) | Out-of-range values are errors |
 | BOOLEAN | Boolean | |
 | GEOMETRY, POINT | Binary | WKB format |
+| BLOCATOR | not supported | Refused when the schema is built |
 
 By default, conversions are exact or fail: a decimal that does not fit the column's precision and scale, or a non-string value in a string column, returns an error.
 
 </details>
+
+### Dates before 1583
+
+HANA labels `DAYDATE`, `SECONDDATE` and `LONGDATE` values with a hybrid calendar, and `hdbconnect-arrow` reads them the same way:
+
+- Labels up to `1582-10-04` are Julian. Labels from `1582-10-15` are Gregorian.
+- Labels from `1582-10-05` to `1582-10-14` do not exist; parsing them fails with `TemporalError`.
+- The raw day numbers 0 to 2 (labels before `0001-01-03`) saturate to `0001-01-01`, which is `Date32` value `-719162`.
+- Day numbers are kept as HANA stores them, so `1500-02-20` (Julian) differs from the same label in the proleptic Gregorian calendar by the Julian offset.
+
+`HanaDate` is the public type for such a date. It parses a HANA label and converts to and from Arrow days:
+
+```rust
+use hdbconnect_arrow::HanaDate;
+
+let date: HanaDate = "2023-12-30".parse().expect("a valid label");
+assert_eq!(date.days(), 19_721);
+assert_eq!(HanaDate::from_days(19_721), Some(date));
+```
+
+These semantics follow the hdbconnect 0.33 source (assumptions A1, the label format, and A2, the calendar). They are not yet verified against a live SAP HANA (#354); dates after 1582 are unaffected.
 
 ## API overview
 
@@ -313,6 +339,7 @@ By default, conversions are exact or fail: a decimal that does not fit the colum
 - **`SchemaMapper`** — Maps HANA result set metadata to Arrow schemas
 - **`BuilderFactory`** — Creates appropriate Arrow array builders for HANA types
 - **`TypeCategory`** — Centralized HANA type classification enum
+- **`HanaDate`**, **`TemporalError`** — A date as HANA counts it (hybrid Julian/Gregorian calendar) and the error for a label that does not exist
 
 </details>
 

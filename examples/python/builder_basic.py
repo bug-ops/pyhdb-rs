@@ -7,7 +7,7 @@ for creating synchronous connections to SAP HANA.
 from pyhdb_rs import ConnectionBuilder
 
 
-def main():
+def main() -> None:
     # Build a connection using the builder pattern
     conn = (
         ConnectionBuilder()
