@@ -1,9 +1,15 @@
 //! Authentication configuration types
 
 use std::collections::HashMap;
+use std::fmt;
+use std::str::FromStr;
 use std::time::Duration;
 
+use openidconnect::IssuerUrl;
 use url::Url;
+
+use super::error::AuthError;
+use crate::Cause;
 
 /// Authentication mode
 #[derive(Debug, Clone, Default)]
@@ -17,11 +23,107 @@ pub enum AuthMode {
     Jwt(Box<JwtConfig>),
 }
 
+/// The issuer identifier of an identity provider, kept exactly as written.
+///
+/// A token is accepted only if its `iss` claim equals this string byte for byte, so
+/// `https://tenant.example.com` and `https://tenant.example.com/` are different issuers. A parsed
+/// [`Url`] cannot tell them apart, which is why the identifier is stored as text.
+///
+/// # Examples
+///
+/// ```
+/// use hdbconnect_mcp::Issuer;
+///
+/// let with_slash: Issuer = "https://tenant.example.com/".parse().unwrap();
+/// let without: Issuer = "https://tenant.example.com".parse().unwrap();
+/// assert_eq!(with_slash.as_str(), "https://tenant.example.com/");
+/// assert_ne!(with_slash, without);
+/// assert!("not a url".parse::<Issuer>().is_err());
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Issuer(String);
+
+impl Issuer {
+    /// The identifier as it is compared with the `iss` claim.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The identifier of a provider discovered through OIDC; `IssuerUrl` keeps its exact text.
+    pub(super) fn from_issuer_url(url: &IssuerUrl) -> Self {
+        Self(url.as_str().to_owned())
+    }
+}
+
+impl FromStr for Issuer {
+    type Err = AuthError;
+
+    /// # Errors
+    ///
+    /// Returns [`AuthError::InvalidSetting`] if `s` is not an absolute URL.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Url::parse(s).map_err(|e| AuthError::InvalidSetting {
+            setting: "issuer",
+            cause: Cause::new(e),
+        })?;
+        Ok(Self(s.to_owned()))
+    }
+}
+
+impl fmt::Display for Issuer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Which signature algorithms [`JwtValidator`](crate::JwtValidator) accepts.
+///
+/// # Examples
+///
+/// ```
+/// use hdbconnect_mcp::{Issuer, JwtConfig, SignaturePolicy};
+///
+/// let issuer: Issuer = "https://auth.example.com".parse().unwrap();
+/// let config =
+///     JwtConfig::new(issuer).with_signature_policy(SignaturePolicy::QuantumResistantOnly);
+/// assert_eq!(
+///     config.signature_policy,
+///     SignaturePolicy::QuantumResistantOnly
+/// );
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SignaturePolicy {
+    /// Every supported algorithm is accepted, as far as the published keys allow (default).
+    ///
+    /// RS*, PS*, ES* and `EdDSA` signatures are not post-quantum secure; this stays the default
+    /// because most identity providers do not issue ML-DSA tokens yet.
+    #[default]
+    AnySupported,
+    /// Only ML-DSA-44/65/87 and the symmetric HS256/384/512 are accepted.
+    ///
+    /// Tokens signed with RS*, PS*, ES* or `EdDSA` are refused with
+    /// [`AuthError::AlgorithmNotAllowed`] before any key is looked up.
+    QuantumResistantOnly,
+}
+
+impl SignaturePolicy {
+    /// Whether a token whose header names the classical algorithm `alg` may be verified.
+    pub(super) const fn allows(self, alg: jsonwebtoken::Algorithm) -> bool {
+        use jsonwebtoken::Algorithm::{HS256, HS384, HS512};
+        match self {
+            Self::AnySupported => true,
+            Self::QuantumResistantOnly => matches!(alg, HS256 | HS384 | HS512),
+        }
+    }
+}
+
 /// JWT/OIDC configuration
 #[derive(Clone)]
 pub struct JwtConfig {
-    /// OIDC issuer URL (used for discovery and `iss` validation)
-    pub issuer: Url,
+    /// Issuer identifier compared with the `iss` claim
+    pub issuer: Issuer,
     /// Expected audience claims (must contain at least one match)
     pub audience: Vec<String>,
     /// JWKS URI (if not using OIDC discovery)
@@ -30,15 +132,17 @@ pub struct JwtConfig {
     pub clock_skew: Duration,
     /// HS256/384/512 secret for symmetric signing (testing/dev only)
     pub hs_secret: Option<String>,
-    /// JWKS cache TTL
+    /// JWKS cache TTL; fetches are at least 60 s apart, so a shorter TTL acts as 60 s
     pub jwks_cache_ttl: Duration,
     /// JWKS refresh interval for background refresh
     pub jwks_refresh_interval: Duration,
+    /// Signature algorithms the validator accepts
+    pub signature_policy: SignaturePolicy,
 }
 
 // Custom Debug impl that redacts hs_secret for security
-impl std::fmt::Debug for JwtConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for JwtConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // Completely omit hs_secret from debug output to prevent data flow analysis false positives
         f.debug_struct("JwtConfig")
             .field("issuer", &self.issuer)
@@ -47,6 +151,7 @@ impl std::fmt::Debug for JwtConfig {
             .field("clock_skew", &self.clock_skew)
             .field("jwks_cache_ttl", &self.jwks_cache_ttl)
             .field("jwks_refresh_interval", &self.jwks_refresh_interval)
+            .field("signature_policy", &self.signature_policy)
             .finish_non_exhaustive()
     }
 }
@@ -55,13 +160,14 @@ impl Default for JwtConfig {
     #[expect(clippy::expect_used, reason = "a constant URL always parses")]
     fn default() -> Self {
         Self {
-            issuer: Url::parse("https://example.com").expect("valid default URL"),
+            issuer: "https://example.com".parse().expect("valid default URL"),
             audience: vec![],
             jwks_uri: None,
             clock_skew: Duration::from_mins(1),
             hs_secret: None,
             jwks_cache_ttl: Duration::from_hours(1),
             jwks_refresh_interval: Duration::from_mins(5),
+            signature_policy: SignaturePolicy::AnySupported,
         }
     }
 }
@@ -69,7 +175,7 @@ impl Default for JwtConfig {
 impl JwtConfig {
     /// Settings for `issuer` with default skew and key refresh intervals.
     #[must_use]
-    pub fn new(issuer: Url) -> Self {
+    pub fn new(issuer: Issuer) -> Self {
         Self {
             issuer,
             ..Default::default()
@@ -94,6 +200,13 @@ impl JwtConfig {
     #[must_use]
     pub fn with_hs_secret(mut self, secret: String) -> Self {
         self.hs_secret = Some(secret);
+        self
+    }
+
+    /// Restrict the accepted signature algorithms, for example to post-quantum ones.
+    #[must_use]
+    pub const fn with_signature_policy(mut self, policy: SignaturePolicy) -> Self {
+        self.signature_policy = policy;
         self
     }
 }
@@ -236,7 +349,7 @@ mod tests {
 
     #[test]
     fn test_jwt_config_new() {
-        let issuer = Url::parse("https://auth.example.com").unwrap();
+        let issuer: Issuer = "https://auth.example.com".parse().unwrap();
         let config = JwtConfig::new(issuer);
 
         assert_eq!(config.audience, [] as [String; 0]);
@@ -245,7 +358,7 @@ mod tests {
 
     #[test]
     fn test_jwt_config_builder() {
-        let issuer = Url::parse("https://auth.example.com").unwrap();
+        let issuer: Issuer = "https://auth.example.com".parse().unwrap();
         let jwks_uri = Url::parse("https://auth.example.com/.well-known/jwks.json").unwrap();
 
         let config = JwtConfig::new(issuer)
@@ -275,7 +388,7 @@ mod tests {
         let config = AuthConfig::default();
         assert!(!config.is_jwt_mode());
 
-        let issuer = Url::parse("https://auth.example.com").unwrap();
+        let issuer: Issuer = "https://auth.example.com".parse().unwrap();
         let config = AuthConfig {
             mode: AuthMode::Jwt(Box::new(JwtConfig::new(issuer))),
             ..Default::default()
@@ -321,7 +434,7 @@ mod tests {
 
     #[test]
     fn test_jwt_config_debug_redacts_secret() {
-        let issuer = Url::parse("https://auth.example.com").unwrap();
+        let issuer: Issuer = "https://auth.example.com".parse().unwrap();
         let config = JwtConfig::new(issuer).with_hs_secret("super_secret_key".to_string());
 
         let debug_str = format!("{config:?}");
@@ -341,6 +454,48 @@ mod tests {
     }
 
     #[test]
+    fn issuer_keeps_the_exact_text() {
+        let with_slash: Issuer = "https://auth.example.com/".parse().unwrap();
+        let without: Issuer = "https://auth.example.com".parse().unwrap();
+        assert_eq!(with_slash.as_str(), "https://auth.example.com/");
+        assert_eq!(without.to_string(), "https://auth.example.com");
+        assert_ne!(with_slash, without);
+    }
+
+    #[test]
+    fn issuer_rejects_text_that_is_not_a_url() {
+        assert_matches!(
+            "auth.example.com".parse::<Issuer>(),
+            Err(AuthError::InvalidSetting {
+                setting: "issuer",
+                ..
+            })
+        );
+    }
+
+    #[test]
+    fn signature_policy_defaults_to_any_and_filters_classical_algorithms() {
+        use jsonwebtoken::Algorithm;
+
+        assert_eq!(
+            JwtConfig::default().signature_policy,
+            SignaturePolicy::AnySupported
+        );
+        for alg in [
+            Algorithm::RS256,
+            Algorithm::PS384,
+            Algorithm::ES256,
+            Algorithm::EdDSA,
+        ] {
+            assert!(SignaturePolicy::AnySupported.allows(alg));
+            assert!(!SignaturePolicy::QuantumResistantOnly.allows(alg));
+        }
+        for alg in [Algorithm::HS256, Algorithm::HS384, Algorithm::HS512] {
+            assert!(SignaturePolicy::QuantumResistantOnly.allows(alg));
+        }
+    }
+
+    #[test]
     fn test_auth_config_new_const() {
         let config = AuthConfig::new();
         assert!(!config.is_enabled());
@@ -350,7 +505,7 @@ mod tests {
 
     #[test]
     fn test_auth_config_jwt_config_returns_some() {
-        let issuer = Url::parse("https://auth.example.com").unwrap();
+        let issuer: Issuer = "https://auth.example.com".parse().unwrap();
         let jwt_config = JwtConfig::new(issuer.clone());
         let config = AuthConfig {
             mode: AuthMode::Jwt(Box::new(jwt_config)),

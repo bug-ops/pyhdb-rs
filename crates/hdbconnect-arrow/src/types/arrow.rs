@@ -27,12 +27,14 @@
 //! | LONGDATE/SECONDDATE | Timestamp(Nanosecond, None) | |
 //! | BOOLEAN | Boolean | |
 //! | GEOMETRY/POINT | Binary | WKB format |
+//! | BLOCATOR | - | Rejected: no driver value exists for it |
 
 use std::collections::HashMap;
 
 use arrow_schema::{DataType, Field, TimeUnit};
 use hdbconnect_async::TypeId;
 
+use crate::error::{ArrowConversionError, Result};
 use crate::types::hana::FloatingDecimalType;
 
 /// Convert HANA `TypeId` to Arrow `DataType`.
@@ -50,10 +52,10 @@ use crate::types::hana::FloatingDecimalType;
 /// * `scale` - Scale for DECIMAL types; `None` means floating-point
 /// * `floating` - Arrow type of floating-point DECIMAL columns
 ///
-/// # Returns
+/// # Errors
 ///
-/// The corresponding Arrow `DataType`.
-#[must_use]
+/// [`ArrowConversionError::unsupported_type`] for a type no driver value exists for
+/// (`BLOCATOR`), so that the schema is rejected instead of its first value.
 #[expect(
     clippy::match_same_arms,
     reason = "arms are grouped by HANA type family"
@@ -63,8 +65,8 @@ pub fn hana_type_to_arrow(
     precision: Option<u8>,
     scale: Option<i8>,
     floating: FloatingDecimalType,
-) -> DataType {
-    match type_id {
+) -> Result<DataType> {
+    let data_type = match type_id {
         // Integer types
         TypeId::TINYINT => DataType::UInt8, // HANA TINYINT is unsigned
         TypeId::SMALLINT => DataType::Int16,
@@ -113,9 +115,13 @@ pub fn hana_type_to_arrow(
         // Spatial types - serialize as WKB binary
         TypeId::GEOMETRY | TypeId::POINT => DataType::Binary,
 
-        // No driver value exists for it, so the column errors on its first value
-        TypeId::BLOCATOR => DataType::Utf8,
-    }
+        TypeId::BLOCATOR => {
+            return Err(ArrowConversionError::unsupported_type(i16::from(
+                type_id as u8,
+            )));
+        }
+    };
+    Ok(data_type)
 }
 
 /// Create an Arrow Field from HANA column metadata.
@@ -128,7 +134,10 @@ pub fn hana_type_to_arrow(
 /// * `precision` - Optional precision for DECIMAL types
 /// * `scale` - Optional scale for DECIMAL types
 /// * `floating` - Arrow type of floating-point DECIMAL columns
-#[must_use]
+///
+/// # Errors
+///
+/// As [`hana_type_to_arrow`].
 pub fn hana_field_to_arrow(
     name: &str,
     type_id: TypeId,
@@ -136,12 +145,12 @@ pub fn hana_field_to_arrow(
     precision: Option<u8>,
     scale: Option<i8>,
     floating: FloatingDecimalType,
-) -> Field {
-    Field::new(
+) -> Result<Field> {
+    Ok(Field::new(
         name,
-        hana_type_to_arrow(type_id, precision, scale, floating),
+        hana_type_to_arrow(type_id, precision, scale, floating)?,
         nullable,
-    )
+    ))
 }
 
 /// Extension trait for `FieldMetadata`.
@@ -149,10 +158,18 @@ pub fn hana_field_to_arrow(
 /// Provides convenient conversion methods for HANA metadata to Arrow types.
 pub trait FieldMetadataExt {
     /// Convert to Arrow Field.
-    fn to_arrow_field(&self, floating: FloatingDecimalType) -> Field;
+    ///
+    /// # Errors
+    ///
+    /// As [`hana_type_to_arrow`].
+    fn to_arrow_field(&self, floating: FloatingDecimalType) -> Result<Field>;
 
     /// Get the Arrow `DataType` for this field.
-    fn arrow_data_type(&self, floating: FloatingDecimalType) -> DataType;
+    ///
+    /// # Errors
+    ///
+    /// As [`hana_type_to_arrow`].
+    fn arrow_data_type(&self, floating: FloatingDecimalType) -> Result<DataType>;
 }
 
 /// Internal macro to implement `FieldMetadataExt` for different `FieldMetadata` types.
@@ -162,7 +179,7 @@ pub trait FieldMetadataExt {
 macro_rules! impl_field_metadata_ext {
     ($trait_name:ident for $type:ty) => {
         impl $trait_name for $type {
-            fn to_arrow_field(&self, floating: FloatingDecimalType) -> Field {
+            fn to_arrow_field(&self, floating: FloatingDecimalType) -> Result<Field> {
                 let name = {
                     let display = self.displayname();
                     if display.is_empty() {
@@ -197,16 +214,16 @@ macro_rules! impl_field_metadata_ext {
                     precision_u8,
                     scale_i8,
                     floating,
-                );
+                )?;
 
-                if metadata.is_empty() {
+                Ok(if metadata.is_empty() {
                     field
                 } else {
                     field.with_metadata(metadata)
-                }
+                })
             }
 
-            fn arrow_data_type(&self, floating: FloatingDecimalType) -> DataType {
+            fn arrow_data_type(&self, floating: FloatingDecimalType) -> Result<DataType> {
                 let precision = self.precision();
                 let scale = self.scale();
 
@@ -224,7 +241,37 @@ impl_field_metadata_ext!(FieldMetadataExt for hdbconnect_async::FieldMetadata);
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{FloatingDecimalType, TypeId, *};
+
+    fn hana_type_to_arrow(
+        type_id: TypeId,
+        precision: Option<u8>,
+        scale: Option<i8>,
+        floating: FloatingDecimalType,
+    ) -> DataType {
+        super::hana_type_to_arrow(type_id, precision, scale, floating).unwrap()
+    }
+
+    fn hana_field_to_arrow(
+        name: &str,
+        type_id: TypeId,
+        nullable: bool,
+        precision: Option<u8>,
+        scale: Option<i8>,
+        floating: FloatingDecimalType,
+    ) -> Field {
+        super::hana_field_to_arrow(name, type_id, nullable, precision, scale, floating).unwrap()
+    }
+
+    #[test]
+    fn test_blocator_is_rejected_when_the_type_is_mapped() {
+        let floating = FloatingDecimalType::default();
+        let error = super::hana_type_to_arrow(TypeId::BLOCATOR, None, None, floating).unwrap_err();
+        assert!(error.is_unsupported_type());
+        let error = super::hana_field_to_arrow("b", TypeId::BLOCATOR, true, None, None, floating)
+            .unwrap_err();
+        assert!(error.is_unsupported_type());
+    }
 
     // ═══════════════════════════════════════════════════════════════════════════
     // Integer Type Mappings

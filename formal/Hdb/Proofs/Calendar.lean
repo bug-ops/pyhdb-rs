@@ -128,4 +128,42 @@ theorem daysFromCivilCorrect : Hdb.Spec.daysFromCivilCorrect := by
         repeat' apply And.intro
         all_goals omega
 
+/-- Days in the Julian years `1` to `n` in closed form. -/
+theorem daysThroughJulianYear_closed (n : Nat) : daysThroughJulianYear n = 365 * n + n / 4 := by
+  induction n with
+  | zero => rfl
+  | succ n ih =>
+    unfold daysThroughJulianYear julianYearLen isJulianLeap
+    rw [ih]
+    by_cases h : (n + 1) % 4 = 0
+    · simp only [h, decide_true, ↓reduceIte]
+      omega
+    · simp only [h, decide_false, Bool.false_eq_true, ↓reduceIte]
+      omega
+
+/-- A Julian month has at most 31 days. -/
+theorem julianMonthLen_le (y m : Nat) : julianMonthLen y m ≤ 31 := by
+  unfold julianMonthLen
+  split <;> first | omega | (split <;> omega)
+
+/-- Days before month `m` of a Julian year, in closed form; the leap day counts from March. -/
+theorem daysThroughJulianMonth_closed (y m : Nat) (h1 : 1 ≤ m) (h2 : m ≤ 12) :
+    daysThroughJulianMonth y (m - 1) =
+      (if m ≤ 2 then 31 * (m - 1) else 59 + (153 * (m - 3) + 2) / 5) +
+        (if y % 4 = 0 ∧ 3 ≤ m then 1 else 0) := by
+  have hm : m = 1 ∨ m = 2 ∨ m = 3 ∨ m = 4 ∨ m = 5 ∨ m = 6 ∨ m = 7 ∨ m = 8 ∨ m = 9 ∨ m = 10 ∨
+      m = 11 ∨ m = 12 := by omega
+  by_cases hb : y % 4 = 0 <;>
+  rcases hm with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+    simp [daysThroughJulianMonth, julianMonthLen, isJulianLeap, hb]
+
+/-- The Julian-day-number formula equals the naive reference on the Julian calendar. -/
+theorem daysFromJulian_correct (y m d : Nat) (h1 : 1 ≤ y) (hm1 : 1 ≤ m) (hm2 : m ≤ 12) :
+    daysFromJulian y m d = refJulianDays y m d := by
+  unfold daysFromJulian refJulianDays
+  rw [daysThroughJulianMonth_closed y m hm1 hm2, daysThroughJulianYear_closed]
+  obtain ⟨y', rfl⟩ : ∃ y', y = y' + 1 := ⟨y - 1, by omega⟩
+  dsimp only
+  split <;> split <;> omega
+
 end Hdb.Proofs

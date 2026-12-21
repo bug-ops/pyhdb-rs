@@ -73,7 +73,15 @@ pub struct JwksCache {
     client: reqwest::Client,
     ttl: Duration,
     last_refresh: RwLock<Option<Instant>>,
+    /// Start of the latest fetch, successful or not; rate-limits refreshes for unknown `kid`s.
+    last_fetch_attempt: RwLock<Option<Instant>>,
+    /// Lets one caller at a time decide whether an unknown `kid` justifies a fetch.
+    refresh_gate: tokio::sync::Mutex<()>,
+    min_refresh_interval: Duration,
 }
+
+/// At most one fetch per this interval is caused by tokens with an unknown `kid`.
+const MIN_REFRESH_INTERVAL: Duration = Duration::from_mins(1);
 
 impl std::fmt::Debug for JwksCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -102,7 +110,16 @@ impl JwksCache {
                 .expect("valid client"),
             ttl,
             last_refresh: RwLock::new(None),
+            last_fetch_attempt: RwLock::new(None),
+            refresh_gate: tokio::sync::Mutex::new(()),
+            min_refresh_interval: MIN_REFRESH_INTERVAL,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) const fn with_min_refresh_interval(mut self, interval: Duration) -> Self {
+        self.min_refresh_interval = interval;
+        self
     }
 
     /// The classical key for `alg`, selected by `kid` when the token names one.
@@ -131,39 +148,84 @@ impl JwksCache {
         .await
     }
 
+    /// Looks `kid` up in the cache.
+    ///
+    /// After the TTL the keys are fetched again, and a failed fetch leaves the stale keys in use
+    /// (an empty cache returns the error instead). Every fetch caused here, TTL or unknown `kid`,
+    /// passes the same gate: at most one per minute across all callers, failures included, so an
+    /// unreachable identity provider is not hit by every request.
+    ///
+    /// A `kid` the cache does not hold (or holds only for another algorithm) triggers one refresh,
+    /// at most once per minute across all callers, and a second lookup. A token without `kid`
+    /// never does: it cannot name a rotated key, so the TTL refresh is the only one for it.
     async fn find_key<T>(
         &self,
         kid: Option<&str>,
         select: impl Fn(&VerifyingKey) -> Option<T> + Send,
     ) -> Result<T> {
         if self.needs_refresh() {
-            self.refresh().await?;
+            match self.refresh_if_due().await {
+                Ok(()) => {}
+                Err(error) if self.keys_count() == 0 => return Err(error),
+                Err(error) => {
+                    tracing::warn!(%error, "JWKS refresh failed, serving the cached keys");
+                }
+            }
         }
 
+        match self.lookup(kid, &select) {
+            Err(AuthError::KeyNotFound(_)) => {
+                self.refresh_if_due().await?;
+                self.lookup(kid, &select)
+            }
+            found => found,
+        }
+    }
+
+    fn lookup<T>(
+        &self,
+        kid: Option<&str>,
+        select: &impl Fn(&VerifyingKey) -> Option<T>,
+    ) -> Result<T> {
         if let Some(kid) = kid {
             return self
                 .keys
                 .read()
                 .get(kid)
-                .and_then(|keys| keys.iter().rev().find_map(&select))
+                .and_then(|keys| keys.iter().rev().find_map(select))
                 .ok_or_else(|| AuthError::KeyNotFound(kid.to_string()));
         }
 
         // Unnamed keys take precedence over named ones.
-        let unnamed = self.unnamed_keys.read().iter().find_map(&select);
+        let unnamed = self.unnamed_keys.read().iter().find_map(select);
         unnamed
             .or_else(|| {
                 self.keys
                     .read()
                     .values()
-                    .find_map(|keys| keys.iter().rev().find_map(&select))
+                    .find_map(|keys| keys.iter().rev().find_map(select))
             })
             .ok_or(AuthError::NoMatchingKey)
+    }
+
+    /// Fetches unless a fetch started within the minimum interval; concurrent callers share one.
+    /// Only the caller that fetches sees a fetch error.
+    async fn refresh_if_due(&self) -> Result<()> {
+        let _gate = self.refresh_gate.lock().await;
+        let recent = self
+            .last_fetch_attempt
+            .read()
+            .is_some_and(|t| t.elapsed() < self.min_refresh_interval);
+        if recent {
+            return Ok(());
+        }
+        self.refresh().await
     }
 
     /// Refresh JWKS from remote
     pub async fn refresh(&self) -> Result<()> {
         tracing::debug!(jwks_uri = %self.jwks_uri, "Refreshing JWKS");
+        *self.last_fetch_attempt.write() = Some(Instant::now());
 
         let response = self
             .client
@@ -177,16 +239,17 @@ impl JwksCache {
             .await
             .map_err(|e| AuthError::JwksParse(Cause::new(e)))?;
 
-        self.load(jwks)
+        self.load(jwks);
+        Ok(())
     }
 
-    /// Replaces the cached keys with the usable keys of `jwks`.
-    pub(super) fn load(&self, jwks: JwkSet) -> Result<()> {
+    /// Replaces the cached keys with the usable keys of `jwks`; an unusable key is skipped.
+    pub(super) fn load(&self, jwks: JwkSet) {
         let mut keys: HashMap<String, Vec<VerifyingKey>> = HashMap::new();
         let mut unnamed = Vec::new();
 
         for jwk in jwks.keys {
-            if let Some(key) = decode_jwk(&jwk)? {
+            if let Some(key) = decode_jwk(&jwk) {
                 if let Some(kid) = jwk.kid {
                     keys.entry(kid).or_default().push(key);
                 } else {
@@ -197,14 +260,14 @@ impl JwksCache {
 
         *self.keys.write() = keys;
         *self.unnamed_keys.write() = unnamed;
-        *self.last_refresh.write() = Some(Instant::now());
+        let now = Instant::now();
+        *self.last_refresh.write() = Some(now);
+        *self.last_fetch_attempt.write() = Some(now);
 
         tracing::info!(
             keys_count = self.keys_count(),
             "JWKS refreshed successfully"
         );
-
-        Ok(())
     }
 
     fn needs_refresh(&self) -> bool {
@@ -222,7 +285,7 @@ impl JwksCache {
 /// An unusable `AKP` key is skipped rather than failing the refresh.
 fn decode_akp(jwk: &Jwk) -> Option<VerifyingKey> {
     if jwk.r#priv.is_some() {
-        return skipped(jwk);
+        return skipped(jwk, "published key carries a private member");
     }
     jwk.alg
         .as_deref()
@@ -230,103 +293,106 @@ fn decode_akp(jwk: &Jwk) -> Option<VerifyingKey> {
         .zip(jwk.r#pub.as_deref())
         .and_then(|(variant, public)| MlDsaPublicKey::from_base64url(variant, public))
         .map(VerifyingKey::MlDsa)
-        .or_else(|| skipped(jwk))
+        .or_else(|| skipped(jwk, "unsupported algorithm or invalid public key"))
 }
 
-fn decode_jwk(jwk: &Jwk) -> Result<Option<VerifyingKey>> {
+fn decode_jwk(jwk: &Jwk) -> Option<VerifyingKey> {
     if jwk.r#use.as_deref().is_some_and(|usage| usage != "sig") {
-        return Ok(skipped(jwk));
+        return skipped(jwk, "key is not a signature key");
     }
     if jwk.kty == "AKP" {
-        return Ok(decode_akp(jwk));
+        return decode_akp(jwk);
     }
 
-    let alg = match jwk.alg.as_deref() {
-        Some("RS256") => jsonwebtoken::Algorithm::RS256,
-        Some("RS384") => jsonwebtoken::Algorithm::RS384,
-        Some("RS512") => jsonwebtoken::Algorithm::RS512,
-        Some("ES256") => jsonwebtoken::Algorithm::ES256,
-        Some("ES384") => jsonwebtoken::Algorithm::ES384,
-        Some("PS256") => jsonwebtoken::Algorithm::PS256,
-        Some("PS384") => jsonwebtoken::Algorithm::PS384,
-        Some("PS512") => jsonwebtoken::Algorithm::PS512,
-        Some("EdDSA") => jsonwebtoken::Algorithm::EdDSA,
-        None => {
-            // Infer from key type
-            match jwk.kty.as_str() {
-                "RSA" => jsonwebtoken::Algorithm::RS256,
-                "EC" => match jwk.crv.as_deref() {
-                    Some("P-256") => jsonwebtoken::Algorithm::ES256,
-                    Some("P-384") => jsonwebtoken::Algorithm::ES384,
-                    _ => return Ok(skipped(jwk)),
-                },
-                "OKP" => jsonwebtoken::Algorithm::EdDSA,
-                _ => return Ok(skipped(jwk)),
-            }
-        }
-        _ => return Ok(skipped(jwk)),
+    let Some(algorithm) = classical_algorithm(jwk) else {
+        return skipped(jwk, "unsupported algorithm or curve");
     };
-
     let key = match jwk.kty.as_str() {
-        "RSA" => {
-            let n = jwk.n.as_ref().ok_or(AuthError::MissingKeyComponent {
-                kind: "RSA",
-                component: "n",
-            })?;
-            let e = jwk.e.as_ref().ok_or(AuthError::MissingKeyComponent {
-                kind: "RSA",
-                component: "e",
-            })?;
-            jsonwebtoken::DecodingKey::from_rsa_components(n, e).map_err(|e| {
-                AuthError::InvalidKey {
-                    kind: "RSA",
-                    cause: Cause::new(e),
-                }
-            })?
-        }
-        "EC" => {
-            let x = jwk.x.as_ref().ok_or(AuthError::MissingKeyComponent {
-                kind: "EC",
-                component: "x",
-            })?;
-            let y = jwk.y.as_ref().ok_or(AuthError::MissingKeyComponent {
-                kind: "EC",
-                component: "y",
-            })?;
-            jsonwebtoken::DecodingKey::from_ec_components(x, y).map_err(|e| {
-                AuthError::InvalidKey {
-                    kind: "EC",
-                    cause: Cause::new(e),
-                }
-            })?
-        }
-        "OKP" if jwk.crv.as_deref() == Some("Ed25519") => {
-            let x = jwk.x.as_ref().ok_or(AuthError::MissingKeyComponent {
-                kind: "OKP",
-                component: "x",
-            })?;
-            jsonwebtoken::DecodingKey::from_ed_components(x).map_err(|e| AuthError::InvalidKey {
-                kind: "OKP",
-                cause: Cause::new(e),
-            })?
-        }
-        _ => return Ok(skipped(jwk)),
+        "RSA" => rsa_key(jwk),
+        "EC" => ec_key(jwk),
+        "OKP" if jwk.crv.as_deref() == Some("Ed25519") => ed_key(jwk),
+        _ => return skipped(jwk, "unsupported key type"),
     };
+    match key {
+        Ok(key) => Some(VerifyingKey::Classical { key, algorithm }),
+        Err(fault) => skipped(jwk, fault),
+    }
+}
 
-    Ok(Some(VerifyingKey::Classical {
-        key,
-        algorithm: alg,
-    }))
+/// The algorithm a classical key verifies: the declared `alg`, else the one its type implies.
+fn classical_algorithm(jwk: &Jwk) -> Option<jsonwebtoken::Algorithm> {
+    use jsonwebtoken::Algorithm;
+
+    match jwk.alg.as_deref() {
+        Some("RS256") => Some(Algorithm::RS256),
+        Some("RS384") => Some(Algorithm::RS384),
+        Some("RS512") => Some(Algorithm::RS512),
+        Some("ES256") => Some(Algorithm::ES256),
+        Some("ES384") => Some(Algorithm::ES384),
+        Some("PS256") => Some(Algorithm::PS256),
+        Some("PS384") => Some(Algorithm::PS384),
+        Some("PS512") => Some(Algorithm::PS512),
+        Some("EdDSA") => Some(Algorithm::EdDSA),
+        None => match jwk.kty.as_str() {
+            "RSA" => Some(Algorithm::RS256),
+            "EC" => match jwk.crv.as_deref() {
+                Some("P-256") => Some(Algorithm::ES256),
+                Some("P-384") => Some(Algorithm::ES384),
+                _ => None,
+            },
+            "OKP" => Some(Algorithm::EdDSA),
+            _ => None,
+        },
+        Some(_) => None,
+    }
+}
+
+/// Why the components of a classical key do not form a key.
+#[derive(Debug, thiserror::Error)]
+enum KeyFault {
+    #[error("missing '{0}' member")]
+    Missing(&'static str),
+    #[error("invalid components: {0}")]
+    Invalid(#[from] jsonwebtoken::errors::Error),
+}
+
+fn component<'a>(
+    member: Option<&'a str>,
+    name: &'static str,
+) -> std::result::Result<&'a str, KeyFault> {
+    member.ok_or(KeyFault::Missing(name))
+}
+
+fn rsa_key(jwk: &Jwk) -> std::result::Result<jsonwebtoken::DecodingKey, KeyFault> {
+    let key = jsonwebtoken::DecodingKey::from_rsa_components(
+        component(jwk.n.as_deref(), "n")?,
+        component(jwk.e.as_deref(), "e")?,
+    )?;
+    Ok(key)
+}
+
+fn ec_key(jwk: &Jwk) -> std::result::Result<jsonwebtoken::DecodingKey, KeyFault> {
+    let key = jsonwebtoken::DecodingKey::from_ec_components(
+        component(jwk.x.as_deref(), "x")?,
+        component(jwk.y.as_deref(), "y")?,
+    )?;
+    Ok(key)
+}
+
+fn ed_key(jwk: &Jwk) -> std::result::Result<jsonwebtoken::DecodingKey, KeyFault> {
+    let key = jsonwebtoken::DecodingKey::from_ed_components(component(jwk.x.as_deref(), "x")?)?;
+    Ok(key)
 }
 
 /// Report a key that cannot be used, so that failing logins can be explained.
-fn skipped<T>(jwk: &Jwk) -> Option<T> {
+fn skipped<T>(jwk: &Jwk, reason: impl std::fmt::Display) -> Option<T> {
     tracing::warn!(
         kid = ?jwk.kid,
         kty = %jwk.kty,
         alg = ?jwk.alg,
         crv = ?jwk.crv,
-        "Skipping unsupported JWKS key"
+        %reason,
+        "Skipping unusable JWKS key"
     );
     None
 }
@@ -381,7 +447,177 @@ impl JwksRefreshTask {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use aws_lc_rs::rand::SystemRandom;
+    use aws_lc_rs::signature::{
+        ECDSA_P256_SHA256_FIXED_SIGNING, ECDSA_P384_SHA384_FIXED_SIGNING, EcdsaKeyPair,
+        EcdsaSigningAlgorithm, KeyPair as _,
+    };
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use jsonwebtoken::Algorithm;
+    use serde_json::{Value, json};
+
     use super::*;
+    use crate::auth::{JwtConfig, JwtValidator};
+
+    const ISSUER: &str = "https://auth.example.com";
+    const ED25519_X: &str = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo";
+
+    fn b64(bytes: &[u8]) -> String {
+        URL_SAFE_NO_PAD.encode(bytes)
+    }
+
+    /// An ECDSA key pair that publishes itself as a JWK and signs JWS compact tokens.
+    struct EcSigner {
+        pair: EcdsaKeyPair,
+        alg: &'static str,
+        crv: &'static str,
+        coordinate_len: usize,
+        kid: &'static str,
+    }
+
+    impl EcSigner {
+        fn p256(kid: &'static str) -> Self {
+            Self::new(kid, "ES256", "P-256", 32, &ECDSA_P256_SHA256_FIXED_SIGNING)
+        }
+
+        fn p384(kid: &'static str) -> Self {
+            Self::new(kid, "ES384", "P-384", 48, &ECDSA_P384_SHA384_FIXED_SIGNING)
+        }
+
+        fn new(
+            kid: &'static str,
+            alg: &'static str,
+            crv: &'static str,
+            coordinate_len: usize,
+            signing: &'static EcdsaSigningAlgorithm,
+        ) -> Self {
+            Self {
+                pair: EcdsaKeyPair::generate(signing).unwrap(),
+                alg,
+                crv,
+                coordinate_len,
+                kid,
+            }
+        }
+
+        fn jwk_with(&self, extra: &Value) -> Value {
+            let public = self.pair.public_key().as_ref();
+            let (x, y) = public[1..].split_at(self.coordinate_len);
+            let mut jwk = json!({"kty": "EC", "crv": self.crv, "x": b64(x), "y": b64(y)});
+            for (name, value) in extra.as_object().unwrap() {
+                jwk[name] = value.clone();
+            }
+            jwk
+        }
+
+        fn jwk(&self) -> Value {
+            self.jwk_with(&json!({"kid": self.kid, "alg": self.alg, "use": "sig"}))
+        }
+
+        fn sign(&self, header: &Value) -> String {
+            let exp = jsonwebtoken::get_current_timestamp() + 3600;
+            let claims = json!({"sub": "user123", "iss": ISSUER, "exp": exp});
+            let message = format!(
+                "{}.{}",
+                b64(header.to_string().as_bytes()),
+                b64(claims.to_string().as_bytes())
+            );
+            let signature = self
+                .pair
+                .sign(&SystemRandom::new(), message.as_bytes())
+                .unwrap();
+            format!("{message}.{}", b64(signature.as_ref()))
+        }
+
+        fn token(&self) -> String {
+            self.sign(&json!({"alg": self.alg, "kid": self.kid}))
+        }
+    }
+
+    fn jwk_set(keys: &[Value]) -> JwkSet {
+        serde_json::from_value(json!({ "keys": keys })).unwrap()
+    }
+
+    fn decoded_algorithm(jwk: &Value) -> Option<Algorithm> {
+        let jwk: Jwk = serde_json::from_value(jwk.clone()).unwrap();
+        decode_jwk(&jwk).map(|key| match key {
+            VerifyingKey::Classical { algorithm, .. } => algorithm,
+            VerifyingKey::MlDsa(_) => panic!("not a classical key"),
+        })
+    }
+
+    fn cache_with(keys: &[Value]) -> JwksCache {
+        let cache = JwksCache::new(Url::parse(ISSUER).unwrap(), Duration::from_hours(1));
+        cache.load(jwk_set(keys));
+        cache
+    }
+
+    fn validator(cache: JwksCache) -> JwtValidator {
+        JwtValidator::new(
+            JwtConfig::new(ISSUER.parse().unwrap()),
+            Some(Arc::new(cache)),
+        )
+        .unwrap()
+    }
+
+    /// A local JWKS endpoint that counts the requests it receives.
+    struct JwksServer {
+        uri: Url,
+        body: Arc<parking_lot::Mutex<String>>,
+        hits: Arc<AtomicUsize>,
+    }
+
+    impl JwksServer {
+        fn start(keys: &[Value]) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let uri = Url::parse(&format!(
+                "http://{}/jwks.json",
+                listener.local_addr().unwrap()
+            ))
+            .unwrap();
+            let body = Arc::new(parking_lot::Mutex::new(json!({ "keys": keys }).to_string()));
+            let hits = Arc::new(AtomicUsize::new(0));
+            let (served, counter) = (Arc::clone(&body), Arc::clone(&hits));
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let mut stream = stream.unwrap();
+                    let mut request = [0_u8; 2048];
+                    let _ = stream.read(&mut request).unwrap();
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let body = served.lock().clone();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(response.as_bytes()).unwrap();
+                }
+            });
+            Self { uri, body, hits }
+        }
+
+        fn publish(&self, keys: &[Value]) {
+            *self.body.lock() = json!({ "keys": keys }).to_string();
+        }
+
+        fn requests(&self) -> usize {
+            self.hits.load(Ordering::SeqCst)
+        }
+
+        fn cache(&self) -> JwksCache {
+            JwksCache::new(self.uri.clone(), Duration::from_hours(1))
+        }
+    }
+
+    /// Pretends the latest fetch started `age` ago.
+    fn age_last_fetch(cache: &JwksCache, age: Duration) {
+        *cache.last_fetch_attempt.write() = Instant::now().checked_sub(age);
+    }
 
     #[test]
     fn test_jwk_set_deserialize() {
@@ -400,34 +636,6 @@ mod tests {
         assert_eq!(jwks.keys.len(), 1);
         assert_eq!(jwks.keys[0].kid, Some("key1".to_string()));
         assert_eq!(jwks.keys[0].kty, "RSA");
-    }
-
-    #[test]
-    fn pss_and_eddsa_keys_are_decoded() {
-        use jsonwebtoken::Algorithm;
-
-        let decode = |json: serde_json::Value| {
-            let jwk: Jwk = serde_json::from_value(json).unwrap();
-            decode_jwk(&jwk).unwrap().map(|key| match key {
-                VerifyingKey::Classical { algorithm, .. } => algorithm,
-                VerifyingKey::MlDsa(_) => panic!("not a classical key"),
-            })
-        };
-        for (name, alg) in [
-            ("PS256", Algorithm::PS256),
-            ("PS384", Algorithm::PS384),
-            ("PS512", Algorithm::PS512),
-        ] {
-            let key = serde_json::json!({"kty": "RSA", "alg": name, "n": "AQAB", "e": "AQAB"});
-            assert_eq!(decode(key), Some(alg));
-        }
-        let x = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo";
-        for alg in [Some("EdDSA"), None] {
-            let key = serde_json::json!({"kty": "OKP", "crv": "Ed25519", "alg": alg, "x": x});
-            assert_eq!(decode(key), Some(Algorithm::EdDSA));
-        }
-        let unsupported = serde_json::json!({"kty": "OKP", "crv": "X25519", "x": x});
-        assert_eq!(decode(unsupported), None);
     }
 
     #[test]
@@ -456,5 +664,243 @@ mod tests {
             Duration::from_hours(1),
         );
         assert!(cache.needs_refresh());
+    }
+
+    #[test]
+    fn every_classical_algorithm_and_key_type_is_mapped() {
+        let p256 = EcSigner::p256("p256");
+        let p384 = EcSigner::p384("p384");
+        let rsa = |alg: Value| json!({"kty": "RSA", "alg": alg, "n": "AQAB", "e": "AQAB"});
+        let okp = |alg: Value| json!({"kty": "OKP", "crv": "Ed25519", "alg": alg, "x": ED25519_X});
+        let table = [
+            (rsa(json!("RS256")), Some(Algorithm::RS256)),
+            (rsa(json!("RS384")), Some(Algorithm::RS384)),
+            (rsa(json!("RS512")), Some(Algorithm::RS512)),
+            (rsa(json!("PS256")), Some(Algorithm::PS256)),
+            (rsa(json!("PS384")), Some(Algorithm::PS384)),
+            (rsa(json!("PS512")), Some(Algorithm::PS512)),
+            (rsa(Value::Null), Some(Algorithm::RS256)),
+            (
+                p256.jwk_with(&json!({"alg": "ES256"})),
+                Some(Algorithm::ES256),
+            ),
+            (
+                p384.jwk_with(&json!({"alg": "ES384"})),
+                Some(Algorithm::ES384),
+            ),
+            (p256.jwk_with(&json!({})), Some(Algorithm::ES256)),
+            (p384.jwk_with(&json!({})), Some(Algorithm::ES384)),
+            (p256.jwk_with(&json!({"crv": "P-521"})), None),
+            (okp(json!("EdDSA")), Some(Algorithm::EdDSA)),
+            (okp(Value::Null), Some(Algorithm::EdDSA)),
+            (json!({"kty": "OKP", "crv": "X25519", "x": ED25519_X}), None),
+            (rsa(json!("HS256")), None),
+            (json!({"kty": "oct", "k": "AQAB"}), None),
+            (
+                json!({"kty": "RSA", "use": "enc", "n": "AQAB", "e": "AQAB"}),
+                None,
+            ),
+        ];
+        for (jwk, expected) in table {
+            assert_eq!(decoded_algorithm(&jwk), expected, "{jwk}");
+        }
+    }
+
+    #[tokio::test]
+    async fn es256_token_validates_end_to_end() {
+        let signer = EcSigner::p256("ec-key");
+        let validator = validator(cache_with(&[signer.jwk()]));
+
+        let claims = validator.validate(&signer.token()).await.unwrap();
+        assert_eq!(claims.standard.sub, "user123");
+
+        let unnamed = signer.sign(&json!({"alg": "ES256"}));
+        assert!(validator.validate(&unnamed).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn es384_token_validates_end_to_end() {
+        let signer = EcSigner::p384("ec-key");
+        let validator = validator(cache_with(&[signer.jwk()]));
+        assert!(validator.validate(&signer.token()).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn malformed_keys_are_skipped_and_valid_keys_work() {
+        let signer = EcSigner::p256("good");
+        let bad_keys = [
+            json!({"kty": "RSA", "kid": "no-components", "alg": "RS256"}),
+            json!({"kty": "RSA", "kid": "bad-base64", "alg": "RS256", "n": "!!", "e": "AQAB"}),
+            json!({"kty": "EC", "kid": "no-y", "alg": "ES256", "crv": "P-256", "x": "AQAB"}),
+            json!({"kty": "OKP", "kid": "no-x", "crv": "Ed25519"}),
+        ];
+        for bad in &bad_keys {
+            assert!(decoded_algorithm(bad).is_none(), "{bad}");
+        }
+
+        let mut keys = bad_keys.to_vec();
+        keys.push(signer.jwk());
+        let cache = cache_with(&keys);
+        assert_eq!(cache.keys_count(), 1);
+        assert!(validator(cache).validate(&signer.token()).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn unknown_kid_refreshes_and_finds_the_rotated_key() {
+        let (old, new) = (EcSigner::p256("old"), EcSigner::p256("new"));
+        let server = JwksServer::start(&[old.jwk()]);
+        let validator = validator(server.cache().with_min_refresh_interval(Duration::ZERO));
+
+        assert!(validator.validate(&old.token()).await.is_ok());
+        assert_eq!(server.requests(), 1);
+
+        server.publish(&[old.jwk(), new.jwk()]);
+        assert!(validator.validate(&new.token()).await.is_ok());
+        assert_eq!(server.requests(), 2);
+    }
+
+    #[tokio::test]
+    async fn refresh_for_unknown_kids_is_limited_to_once_per_interval() {
+        let signer = EcSigner::p256("known");
+        let server = JwksServer::start(&[signer.jwk()]);
+        let cache = Arc::new(server.cache());
+
+        cache
+            .decoding_key(Some("known"), Algorithm::ES256)
+            .await
+            .unwrap();
+        assert_eq!(server.requests(), 1);
+
+        let missing = |cache: &Arc<JwksCache>| {
+            let cache = Arc::clone(cache);
+            async move { cache.decoding_key(Some("rotated"), Algorithm::ES256).await }
+        };
+        assert_matches!(missing(&cache).await, Err(AuthError::KeyNotFound(_)));
+        assert_eq!(
+            server.requests(),
+            1,
+            "the interval has not passed since the first fetch"
+        );
+
+        age_last_fetch(&cache, Duration::from_mins(2));
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            tasks.spawn(missing(&cache));
+        }
+        while let Some(result) = tasks.join_next().await {
+            assert_matches!(result.unwrap(), Err(AuthError::KeyNotFound(_)));
+        }
+        assert_eq!(server.requests(), 2, "concurrent callers share one fetch");
+
+        assert_matches!(missing(&cache).await, Err(AuthError::KeyNotFound(_)));
+        assert_eq!(server.requests(), 2);
+    }
+
+    #[tokio::test]
+    async fn known_kid_with_another_algorithm_refreshes() {
+        let signer = EcSigner::p256("shared");
+        let server = JwksServer::start(&[signer.jwk()]);
+        let cache = server.cache();
+        cache
+            .decoding_key(Some("shared"), Algorithm::ES256)
+            .await
+            .unwrap();
+        age_last_fetch(&cache, Duration::from_mins(2));
+
+        let result = cache.decoding_key(Some("shared"), Algorithm::ES384).await;
+        assert_matches!(result, Err(AuthError::KeyNotFound(_)));
+        assert_eq!(server.requests(), 2);
+    }
+
+    #[tokio::test]
+    async fn token_without_kid_does_not_refresh() {
+        let signer = EcSigner::p256("known");
+        let server = JwksServer::start(&[signer.jwk()]);
+        let cache = server.cache();
+        cache
+            .decoding_key(Some("known"), Algorithm::ES256)
+            .await
+            .unwrap();
+        age_last_fetch(&cache, Duration::from_mins(2));
+
+        let result = cache.decoding_key(None, Algorithm::RS256).await;
+        assert_matches!(result, Err(AuthError::NoMatchingKey));
+        assert_eq!(server.requests(), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_refresh_for_unknown_kid_propagates_and_counts_as_an_attempt() {
+        let server = JwksServer::start(&[]);
+        *server.body.lock() = "not json".to_owned();
+        let cache = Arc::new(
+            server
+                .cache()
+                .with_min_refresh_interval(Duration::from_mins(1)),
+        );
+        cache.load(jwk_set(&[]));
+        age_last_fetch(&cache, Duration::from_mins(2));
+
+        let first = cache.decoding_key(Some("rotated"), Algorithm::ES256).await;
+        assert_matches!(first, Err(AuthError::JwksParse(_)));
+        let second = cache.decoding_key(Some("rotated"), Algorithm::ES256).await;
+        assert_matches!(second, Err(AuthError::KeyNotFound(_)));
+        assert_eq!(server.requests(), 1);
+    }
+
+    #[tokio::test]
+    async fn expired_ttl_with_failing_server_is_fetched_once_and_serves_stale_keys() {
+        let signer = EcSigner::p256("known");
+        let server = JwksServer::start(&[signer.jwk()]);
+        let cache = Arc::new(server.cache());
+        cache
+            .decoding_key(Some("known"), Algorithm::ES256)
+            .await
+            .unwrap();
+        *server.body.lock() = "not json".to_owned();
+        *cache.last_refresh.write() = Instant::now().checked_sub(Duration::from_hours(2));
+        age_last_fetch(&cache, Duration::from_mins(2));
+
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            let cache = Arc::clone(&cache);
+            tasks.spawn(async move { cache.decoding_key(Some("known"), Algorithm::ES256).await });
+        }
+        while let Some(result) = tasks.join_next().await {
+            assert!(result.unwrap().is_ok());
+        }
+        assert_eq!(server.requests(), 2, "one failed fetch for all callers");
+
+        cache
+            .decoding_key(Some("known"), Algorithm::ES256)
+            .await
+            .unwrap();
+        assert_eq!(
+            server.requests(),
+            2,
+            "the failure counts toward the interval"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_cache_with_failing_server_is_fetched_once() {
+        let server = JwksServer::start(&[]);
+        *server.body.lock() = "not json".to_owned();
+        let cache = Arc::new(server.cache());
+
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            let cache = Arc::clone(&cache);
+            tasks.spawn(async move { cache.decoding_key(Some("k"), Algorithm::ES256).await });
+        }
+        let mut parse_errors = 0;
+        while let Some(result) = tasks.join_next().await {
+            match result.unwrap() {
+                Err(AuthError::JwksParse(_)) => parse_errors += 1,
+                Err(AuthError::KeyNotFound(_)) => {}
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(parse_errors, 1);
+        assert_eq!(server.requests(), 1);
     }
 }

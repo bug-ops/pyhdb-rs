@@ -19,6 +19,13 @@ use crate::constants::CACHE_SYSTEM_USER;
 /// Returns `CACHE_SYSTEM_USER` when:
 /// - No HTTP Parts in extensions (stdio transport)
 /// - No `AuthenticatedUser` in Parts (auth disabled)
+#[cfg_attr(
+    not(feature = "http"),
+    expect(
+        clippy::missing_const_for_fn,
+        reason = "const only without the http feature; the http branch reads request extensions at runtime"
+    )
+)]
 pub fn extract_user_id<R: ServiceRole>(context: &RequestContext<R>) -> &str {
     #[cfg(feature = "http")]
     {
@@ -202,7 +209,7 @@ mod tests {
     mod non_http_tests {
         use rmcp::model::Extensions;
 
-        use super::*;
+        use crate::constants::CACHE_SYSTEM_USER;
 
         #[test]
         fn test_fallback_returns_system_user() {
@@ -210,7 +217,7 @@ mod tests {
 
             let extracted = extensions
                 .get::<()>()
-                .map_or(CACHE_SYSTEM_USER, |_| "never");
+                .map_or(CACHE_SYSTEM_USER, |()| "never");
 
             assert_eq!(extracted, CACHE_SYSTEM_USER);
         }

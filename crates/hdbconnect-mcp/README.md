@@ -458,6 +458,28 @@ hdbconnect-mcp = { version = "0.6", features = ["auth", "http", "cache"] }
 - When an audience is configured, a token must carry an `aud` claim that matches it
 - A token whose `nbf` (not before) time is further ahead than the allowed clock skew (60 seconds by default) is rejected
 
+**Issuer:** `JwtConfig::new` takes an `Issuer`, not a `Url`. The `iss` claim must equal the configured text exactly, byte for byte. A trailing slash is significant: `https://idp.example.com` and `https://idp.example.com/` are different issuers. Configure the exact string your identity provider puts in its tokens (OIDC discovery keeps the text it publishes).
+
+```rust,ignore
+use hdbconnect_mcp::auth::{Issuer, JwtConfig};
+
+let issuer: Issuer = "https://idp.example.com/".parse()?; // must be a valid URL
+let config = JwtConfig::new(issuer);
+```
+
+**Signature policy:** `SignaturePolicy` controls which algorithms a token may use. The default, `AnySupported`, accepts every supported algorithm. `QuantumResistantOnly` accepts ML-DSA and the HMAC algorithms (HS256, HS384, HS512) and rejects RSA, RSA-PSS, ECDSA and EdDSA tokens with `AuthError::AlgorithmNotAllowed`, before any JWKS lookup.
+
+```rust,ignore
+use hdbconnect_mcp::auth::SignaturePolicy;
+
+let config = config.with_signature_policy(SignaturePolicy::QuantumResistantOnly);
+```
+
+**Signing keys (JWKS):**
+- A malformed RSA, EC or OKP key is skipped with a warning that names the reason; the other keys still load.
+- A token with an unknown `kid` (or a known `kid` under another algorithm) triggers one JWKS refresh, at most once every 60 seconds, then one more lookup. Concurrent requests share the single fetch.
+- A token without a `kid` never triggers a refresh.
+
 **ML-DSA keys:** publish them in the JWKS with `"kty": "AKP"`, `alg` set to `ML-DSA-44`, `ML-DSA-65` or `ML-DSA-87`, and the public key in `pub`. `JwksCache` skips an `AKP` key that is unusable, for example one that includes private key material (`priv`). It also ignores any key, of any type, whose `use` is present and is not `sig`. ML-DSA tokens longer than 16 KiB are rejected. Your identity provider chooses the signing algorithm; choose ML-DSA there if it offers it.
 
 ### `metrics`

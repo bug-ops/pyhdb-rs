@@ -30,6 +30,9 @@ Statements are answered by the case-insensitive markers they contain:
 ``REALPARAM``       placeholders are described as REAL instead of INTEGER
 ``FIXEDPARAM``      placeholders are described, in turn, as FIXED8, FIXED12 and FIXED16
                     with scale 2
+``DATEPARAM``       placeholders are described, in turn, as DAYDATE, SECONDDATE and LONGDATE;
+                    bound values are decoded from the raw integers as the proleptic
+                    Gregorian instant they count
 ``MIXPARAM``        placeholders are described, in turn, as NVARCHAR, DOUBLE, DECIMAL,
                     BOOLEAN, DAYDATE, LONGDATE, VARBINARY, NCLOB and BLOB
 ``FAILCOMMIT``      the next COMMIT of this session is a server error
@@ -399,6 +402,22 @@ def _read_decimal(data: bytes, offset: int) -> str:
     return format(decimal.Decimal((bits >> 127, digits, exponent)), "f")
 
 
+# A raw DAYDATE counts days from Julian 0001-01-01 as 1, which is proleptic Gregorian ordinal -1.
+_DAYDATE_ORDINAL_SHIFT = 2
+
+
+def _decode_instant(raw: int, units_per_day: int, units_per_microsecond: int | None) -> str:
+    """Decode a raw SECONDDATE or LONGDATE as a continuous count from Julian 0001-01-01."""
+    index, units = divmod(raw - 1, units_per_day)
+    day = datetime.date.fromordinal(index - 1)
+    if units_per_microsecond is None:
+        seconds, microseconds = units, 0
+    else:
+        seconds, microseconds = divmod(units // units_per_microsecond, 1_000_000)
+    time = datetime.time(seconds // 3600, seconds % 3600 // 60, seconds % 60, microseconds)
+    return datetime.datetime.combine(day, time).isoformat()
+
+
 def _decode_parameters(data: bytes) -> Parameters:
     """Decode bound parameters; binary values as hex, timestamps in ISO 8601."""
     values: Parameters = []
@@ -413,9 +432,12 @@ def _decode_parameters(data: bytes) -> Parameters:
             values.append(struct.unpack_from(fmt, data, offset)[0])
             offset += struct.calcsize(fmt)
         elif type_code == TypeId.LONGDATE:
-            ticks = struct.unpack_from("<q", data, offset)[0] - 1
-            since_year_one = datetime.timedelta(microseconds=ticks // 10)
-            values.append((datetime.datetime.min + since_year_one).isoformat())
+            raw = struct.unpack_from("<q", data, offset)[0]
+            values.append(_decode_instant(raw, 864_000_000_000, 10))
+            offset += 8
+        elif type_code == TypeId.SECONDDATE:
+            raw = struct.unpack_from("<q", data, offset)[0]
+            values.append(_decode_instant(raw, 86_400, None))
             offset += 8
         elif type_code in _FIXED_WIDTHS:
             width = _FIXED_WIDTHS[TypeId(type_code)]
@@ -435,8 +457,8 @@ def _decode_parameters(data: bytes) -> Parameters:
             values.append(data[offset] == 2)
             offset += 1
         elif type_code == TypeId.DAYDATE:
-            days = struct.unpack_from("<i", data, offset)[0] - 1
-            values.append(datetime.date.fromordinal(days + 1).isoformat())
+            raw = struct.unpack_from("<i", data, offset)[0]
+            values.append(datetime.date.fromordinal(raw - _DAYDATE_ORDINAL_SHIFT).isoformat())
             offset += 4
         elif type_code in (12, TypeId.VARBINARY):
             raw, offset = _read_length_prefixed(data, offset)
@@ -630,6 +652,7 @@ def _parameter_metadata(sql: str) -> bytes:
         type_id = TypeId.REAL
     elif "SYS." in upper:
         type_id = TypeId.NVARCHAR
+    dates = (TypeId.DAYDATE, TypeId.SECONDDATE, TypeId.LONGDATE)
     mixed = (
         TypeId.NVARCHAR,
         TypeId.DOUBLE,
@@ -646,7 +669,9 @@ def _parameter_metadata(sql: str) -> bytes:
     for index in range(sql.count("?")):
         name = named[index].encode() if index < len(named) else None
         direction = 4 if name == b"TOTAL" else 1
-        if "MIXPARAM" in upper:
+        if "DATEPARAM" in upper:
+            type_id = dates[index % len(dates)]
+        elif "MIXPARAM" in upper:
             type_id = mixed[index % len(mixed)]
         elif name == b"ENABLED":
             type_id = TypeId.BOOLEAN

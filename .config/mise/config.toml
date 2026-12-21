@@ -9,6 +9,7 @@ uv = "0.13"
 cargo-nextest = "0.9"
 cargo-deny = "0.22"
 "aqua:taiki-e/cargo-llvm-cov" = "0.9"
+"github:taiki-e/cargo-hack" = "0.6"
 zizmor = "1.32"
 actionlint = "1.7"
 lean = "4.36.0"
@@ -33,21 +34,33 @@ run = "cargo +nightly fmt --check"
 description = "Clippy over the whole workspace"
 run = "cargo clippy --workspace --all-features --all-targets -- -D warnings"
 
+[tasks."lint:clippy-features"]
+description = "Clippy for each hdbconnect-mcp feature on its own (the features are additive and must build alone)"
+run = "cargo hack clippy -p hdbconnect-mcp --each-feature --all-targets -- -D warnings"
+
 [tasks."lint:python"]
-description = "ruff check, ruff format --check and mypy"
+description = "ruff check, ruff format --check and mypy (package, examples and notebooks)"
 run = [
   "uv sync --locked --inexact --extra dev --no-install-project",
-  "uv run --no-sync ruff check --config python/ruff.toml python/ tests/",
-  "uv run --no-sync ruff format --config python/ruff.toml --check python/ tests/",
-  "uv run --no-sync --directory python mypy pyhdb_rs",
+  "uv run --no-sync ruff check --config python/ruff.toml python/ tests/ examples/ .github/scripts/",
+  "uv run --no-sync ruff format --config python/ruff.toml --check python/ tests/ .github/scripts/",
+  "uv run --no-sync ruff format --config python/ruff.toml --check --exclude '*.md' examples/",
+  "uv run --no-sync --directory python mypy pyhdb_rs ../examples/python",
+  "uv run --no-sync --directory python nbqa mypy ../examples/notebooks --disable-error-code top-level-await",
 ]
 
 [tasks."lint:workflows"]
-description = "Lint workflows with actionlint, audit workflows and Dependabot config with zizmor"
+description = "Lint workflows with actionlint, audit workflows and Dependabot config with zizmor, check formal-verify isolation"
 run = [
   "actionlint",
   "zizmor --offline .github",
+  { task = "lint:formal-isolation" },
 ]
+
+[tasks."lint:formal-isolation"]
+description = "Check that the formal-verify jobs build from a tree without proofs, without cache or secrets (spec 009)"
+depends = ["formal:venv"]
+run = ".local/formal-venv/bin/python .github/scripts/check-formal-isolation.py"
 
 [tasks."test:rust"]
 description = "Rust tests without hdbconnect-py (PyO3 abi3 cannot link standalone)"
@@ -180,15 +193,18 @@ git checkout -q FETCH_HEAD
 test "$(git rev-parse HEAD)" = "$FORMAL_GATE_REV"
 '''
 
-[tasks."formal:gate"]
-description = "Run the lean-verify gate (extra args after --, e.g. build|verify --formal-dir formal; none runs both halves)"
-depends = ["formal:fetch-gate"]
+[tasks."formal:venv"]
+description = "Create .local/formal-venv with the hash-pinned requirements of the gate scripts"
 run = '''
 set -eu
 uv venv --clear .local/formal-venv
 uv pip install --python .local/formal-venv --require-hashes --only-binary :all: -r formal/gate-requirements.txt
-PATH="$PWD/.local/formal-venv/bin:$PATH" bash .local/formal-gate/formal/scripts/check-gate.sh
 '''
+
+[tasks."formal:gate"]
+description = "Run the lean-verify gate (extra args after --, e.g. build|verify --formal-dir formal; none runs both halves)"
+depends = ["formal:fetch-gate", "formal:venv"]
+run = 'PATH="$PWD/.local/formal-venv/bin:$PATH" bash .local/formal-gate/formal/scripts/check-gate.sh'
 
 [tasks.formal]
 description = "Build the Lean package, run the differential tests and the gate"
@@ -205,6 +221,7 @@ description = "Run the CI Gate checks locally, in order"
 run = [
   { task = "fmt:check" },
   { task = "lint:clippy" },
+  { task = "lint:clippy-features" },
   { task = "lint:python" },
   { task = "lint:workflows" },
   { task = "test:rust" },

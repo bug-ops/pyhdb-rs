@@ -5,4 +5,5 @@
 //! in `formal/` mirrors and the differential tests compare against.
 
 pub mod decimal;
+pub mod decimal_parameter;
 pub mod temporal;

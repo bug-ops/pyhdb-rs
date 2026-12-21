@@ -139,10 +139,73 @@ pub struct TemporalInput {
     pub text: String,
 }
 
+/// A decimal number `int * 10^-scale`, as `BigDecimal::new(m, s)` builds it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecimalInput {
+    /// Unscaled mantissa.
+    #[serde(rename = "int")]
+    pub mantissa: WireInt,
+    /// Scale, an `i64`; the value is `int * 10^-scale`.
+    pub scale: WireInt,
+}
+
+/// Input of an operation on decimal text; any string is allowed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextInput {
+    /// Text to parse or shorten.
+    pub text: String,
+}
+
+/// Layout of a fixed `DECIMAL` parameter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FixedWidth {
+    /// `FIXED8`, an `i64` of units.
+    Fixed8,
+    /// `FIXED12`, 96 bits of units.
+    Fixed12,
+    /// `FIXED16`, an `i128` of units.
+    Fixed16,
+}
+
+impl FixedWidth {
+    /// The largest unit count of the layout; the smallest is `-max - 1`.
+    #[must_use]
+    pub const fn max_units(self) -> i128 {
+        match self {
+            Self::Fixed8 => i64::MAX as i128,
+            Self::Fixed12 => (1_i128 << 95) - 1,
+            Self::Fixed16 => i128::MAX,
+        }
+    }
+}
+
+/// Input of `fit_fixed`: a number and the fixed layout of the parameter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FitFixedInput {
+    /// The number to fit.
+    #[serde(flatten)]
+    pub number: DecimalInput,
+    /// Layout of the parameter.
+    pub width: FixedWidth,
+    /// Fractional digits of the parameter.
+    pub param_scale: i16,
+}
+
 /// One oracle operation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", content = "input", rename_all = "snake_case")]
 pub enum Request {
+    /// `BigDecimal` parsing of decimal text.
+    ParseDecimal(TextInput),
+    /// One-pass shortening of long decimal text.
+    Shortened(TextInput),
+    /// Fit of a number to the floating `DECIMAL` layout.
+    FitFloating(DecimalInput),
+    /// Fit of a number to a fixed `DECIMAL` layout.
+    FitFixed(FitFixedInput),
+    /// What the driver sends, and the server reads, for a floating `DECIMAL`.
+    DriverEncode(DecimalInput),
     /// Exact rescale of a mantissa.
     Rescale(RescaleInput),
     /// Half-even rounding of a mantissa.
@@ -175,18 +238,68 @@ pub enum InvalidKind {
     Time,
     /// Outside the `i64` nanosecond range.
     Range,
+    /// The exponent of a floating `DECIMAL` is outside the wire range.
+    ExponentRange,
+}
+
+/// How an accepted number is bound, short of a shorter text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Fit {
+    /// The text itself.
+    AsIs,
+    /// `"0"`.
+    Zero,
+}
+
+/// Why a number must not be bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Refusal {
+    /// The text is not a finite number.
+    NotANumber,
+    /// The number does not fit the wire format.
+    OutOfRange,
+    /// The driver would send another number.
+    Corrupted,
+}
+
+/// An integer or a decimal number, as the answer of an operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Number {
+    /// A computed integer.
+    Integer(WireInt),
+    /// A parsed decimal number.
+    Decimal(DecimalInput),
+}
+
+impl<T: Into<BigInt>> From<T> for Number {
+    fn from(value: T) -> Self {
+        Self::Integer(value.into().into())
+    }
 }
 
 /// Result of one operation, identical on the Rust and the Lean side.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
-    /// The computed integer.
-    Value(WireInt),
+    /// The computed integer or the parsed decimal.
+    Value(Number),
     /// No exact representation.
     Inexact(InexactKind),
-    /// Rejected temporal text.
+    /// Rejected temporal text or number.
     Invalid(InvalidKind),
+    /// The short text of a decimal text.
+    Text(String),
+    /// The number is bound as it is or as zero.
+    Fit(Fit),
+    /// The number is bound as this shorter text.
+    Shortened(String),
+    /// The number must not be bound.
+    BindError(Refusal),
+    /// The 16 bytes the driver writes.
+    Wire([u8; 16]),
 }
 
 /// Answer line of the oracle.
@@ -251,6 +364,60 @@ mod tests {
         assert_eq!(invalid, Reply::Ok(Outcome::Invalid(InvalidKind::Range)));
         let error: Reply = serde_json::from_str(r#"{"error":"bad"}"#).unwrap();
         assert_eq!(error, Reply::Error("bad".to_owned()));
+    }
+
+    #[test]
+    fn test_decimal_request_and_reply_lines() {
+        let request = Request::FitFixed(FitFixedInput {
+            number: DecimalInput {
+                mantissa: 15_i32.into(),
+                scale: 1_i32.into(),
+            },
+            width: FixedWidth::Fixed12,
+            param_scale: 2,
+        });
+        assert_eq!(
+            serde_json::to_string(&request).unwrap(),
+            r#"{"op":"fit_fixed","input":{"int":"15","scale":"1","width":"fixed12","param_scale":2}}"#
+        );
+        let lines = [
+            (r#"{"ok":{"fit":"as_is"}}"#, Outcome::Fit(Fit::AsIs)),
+            (r#"{"ok":{"fit":"zero"}}"#, Outcome::Fit(Fit::Zero)),
+            (
+                r#"{"ok":{"shortened":"1e3"}}"#,
+                Outcome::Shortened("1e3".to_owned()),
+            ),
+            (
+                r#"{"ok":{"bind_error":"out_of_range"}}"#,
+                Outcome::BindError(Refusal::OutOfRange),
+            ),
+            (
+                r#"{"ok":{"text":"12e1"}}"#,
+                Outcome::Text("12e1".to_owned()),
+            ),
+            (
+                r#"{"ok":{"value":{"int":"-5","scale":"2"}}}"#,
+                Outcome::Value(Number::Decimal(DecimalInput {
+                    mantissa: (-5_i32).into(),
+                    scale: 2_i32.into(),
+                })),
+            ),
+            (
+                r#"{"ok":{"wire":[1,0,0,0,0,0,0,0,0,0,0,0,0,0,2,3]}}"#,
+                Outcome::Wire([1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 3]),
+            ),
+            (
+                r#"{"ok":{"invalid":"exponent_range"}}"#,
+                Outcome::Invalid(InvalidKind::ExponentRange),
+            ),
+        ];
+        for (line, outcome) in lines {
+            assert_eq!(
+                serde_json::from_str::<Reply>(line).unwrap(),
+                Reply::Ok(outcome),
+                "{line}"
+            );
+        }
     }
 
     #[test]

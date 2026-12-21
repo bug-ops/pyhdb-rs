@@ -126,7 +126,7 @@ WHEN a request holds a JSON number that cannot be parsed without changing its va
 
 ### FR-015
 
-WHERE feature `auth` is enabled THE SYSTEM SHALL verify JWT signatures with ML-DSA-44, ML-DSA-65 and ML-DSA-87 (JWK `kty: AKP`) in addition to the classical algorithms, applying the same claim rules to both: matching issuer, unexpired `exp`, `nbf` not further ahead than the clock skew, and, when an audience is configured, a matching `aud` that must be present. A JWKS key whose `use` is present and is not `sig` is ignored, as is an unusable `AKP` key, including one carrying private key material. An ML-DSA token longer than 16 KiB is rejected.
+WHERE feature `auth` is enabled THE SYSTEM SHALL verify JWT signatures with ML-DSA-44, ML-DSA-65 and ML-DSA-87 (JWK `kty: AKP`) in addition to the classical algorithms, applying the same claim rules to both: matching issuer, unexpired `exp`, `nbf` not further ahead than the clock skew, and, when an audience is configured, a matching `aud` that must be present. A JWKS key whose `use` is present and is not `sig` is ignored, as is an unusable `AKP` key, including one carrying private key material. An ML-DSA token longer than 16 KiB is rejected. A key that cannot be used (malformed RSA or EC key, unsupported algorithm or curve) is skipped and never fails the refresh. The JWKS is fetched again after its lifetime, and once for a token whose `kid` the cache does not hold, so a rotated key is accepted without waiting; every fetch, whichever its cause, passes one gate that allows at most one fetch per 60 seconds across all callers, failures included, so an unreachable identity provider is not hit by every request. A token without `kid` never causes a fetch. When the fetch after the lifetime fails, the stale keys stay in use (an empty cache returns the error).
 
 **Priority**: must
 
@@ -165,8 +165,6 @@ Features: `auth`, `cache`, `http`, `metrics`, `telemetry`; all off by default.
 | Post-quantum key exchange with HANA is unverified | FR-013 | no live HANA | #353 |
 | Token validation cannot be restricted to post-quantum signatures | FR-015, [[constitution]] V | code reading | #398 |
 | Tokens of an issuer whose identifier ends in a slash are rejected | FR-015 | code reading | #399 |
-| One malformed RSA or EC key fails the whole JWKS refresh | FR-015 | code reading | #400 |
-| A rotated key is rejected until the JWKS cache lifetime passes | FR-015 | code reading | #403 |
 | The classical JWK algorithm mapping is largely untested | FR-015 | test coverage | #401 |
 | Test targets fail clippy with `auth` enabled and `http` disabled | [[nfr]] NFR-MNT-001 | per issue | #402 |
 | The raw message number check is a local workaround for the protocol library | FR-014 (workaround) | library behavior | #404 |

@@ -63,7 +63,7 @@ WHEN rows are appended THE SYSTEM SHALL emit a batch each time the batch size is
 
 ### FR-003
 
-IF a value cannot be represented in its target type (overflow, range, unexpected variant) THEN THE SYSTEM SHALL return a typed `ArrowConversionError` and SHALL NOT wrap, truncate or format it as debug text, unless the caller opted into `DecimalRounding::HalfEven`, which rounds half to even at the column scale. Conversion errors name the kind of value and the failing part, never the value. A temporal value whose text is not a valid ISO rendering (`24:00:00`, an impossible date, a fraction that is not seven digits) is such a value.
+IF a value cannot be represented in its target type (overflow, range, unexpected variant) THEN THE SYSTEM SHALL return a typed `ArrowConversionError` and SHALL NOT wrap, truncate or format it as debug text, unless the caller opted into `DecimalRounding::HalfEven`, which rounds half to even at the column scale. Conversion errors name the kind of value and the failing part, never the value. A temporal value whose text is not a valid ISO rendering (`24:00:00`, an impossible date, a fraction that is not seven digits) is such a value. A DAYDATE, SECONDDATE or LONGDATE date label is read on HANA's hybrid calendar (Julian up to 1582-10-04, Gregorian from 1582-10-15): a label in the gap 1582-10-05..14, a year 0 and a Julian date that does not exist are such values; the labels `0001-01-01` and `0001-01-02` read as `0001-01-01`. `HanaDate::from_datetime_label` reads a SECONDDATE or LONGDATE label into the same date and its time of day. A datetime keeps the proleptic Gregorian reading.
 
 **Priority**: must
 
@@ -87,13 +87,13 @@ WHEN a LOB column is converted THE SYSTEM SHALL materialize its full content, an
 
 ### FR-007
 
-WHEN a column type has no mapping THE SYSTEM SHALL report the unsupported type rather than guess one.
+WHEN a column type has no mapping THE SYSTEM SHALL report the unsupported type rather than guess one. The schema mapping (`hana_type_to_arrow`, `SchemaMapper`, `SchemaFromHana`) returns a `Result`: a `BLOCATOR` column is rejected with `ArrowConversionError::unsupported_type` when the schema is built, not on its first value.
 
 **Priority**: should
 
 ### FR-008
 
-THE SYSTEM SHALL provide the range checks that parameter binding applies before the driver sees a value: `DecimalParameter` for `DECIMAL` and `FIXED` parameters (accept, replace with zero or a truncated text, or refuse) and `float_text_overflows` for `REAL` and `DOUBLE` text.
+THE SYSTEM SHALL provide the range checks that parameter binding applies before the driver sees a value: `DecimalParameter` for `DECIMAL` and `FIXED` parameters (accept, replace with zero or a truncated text, or refuse) and `float_text_overflows` for `REAL` and `DOUBLE` text. The checks of `DecimalParameter` are specified and proved in [[009-formal-numeric-kernels/spec|009]] FR-009-005..007; their pure core is `kernels/decimal_parameter.rs`.
 
 **Priority**: must
 
@@ -138,8 +138,11 @@ Conversion is testable offline through `RowLike` and `MockRow` (feature `test-ut
 | DECIMAL without a fixed scale | Exact in Decimal256(76, 38) by default; a value not representable there is an error. Polars 2.0 cannot read Decimal256: select Decimal128(38, s) or cast to `DECIMAL(p, s)` in SQL |
 | Value with more fraction digits than the column scale | Error, not truncation; with `DecimalRounding::HalfEven` rounded half to even. Overflow after rounding is an error |
 | `SECONDTIME` raw 86401 (`24:00:00`) | Conversion error; previously an invalid Time64 |
-| DAYDATE label `YYYY-02-29` for a centurial year 100..1500 that is Julian-only (12 values) | Conversion error; previously shifted to 1 March |
 | Temporal text that is not exactly the ISO rendering (non-digit or wrong-length fraction, sign, whitespace, non-ASCII) | Conversion error; no panic |
+| DAYDATE before 1582-10-15 | Converted to the day HANA counts, up to 10 days away from the proleptic reading of 0.6.0; HANA shows Julian labels, so the label `1500-02-20` is the Arrow `Date32` of the Gregorian 1500-03-01 |
+| DAYDATE labels `1582-10-05` to `1582-10-14` | `ArrowConversionError` (invalid date) |
+| DAYDATE raw 0, 1 and 2 (labels `0001-01-01`, `0001-01-02`) | `Date32` -719 162, the day `0001-01-01` (unchanged from 0.6.0) |
+| Julian leap day, `1500-02-29` | Converted (day -171 596); `1501-02-29` is an error |
 | One rejected temporal value | The whole batch call fails, not only the row (`conversion/batch.rs:50`) |
 | Unsupported Arrow type in a caller schema, or invalid decimal precision and scale | Constructor returns an error |
 
@@ -148,8 +151,6 @@ Conversion is testable offline through `RowLike` and `MockRow` (feature `test-ut
 | Gap | Requirement | Evidence | Reference |
 |-----|-------------|----------|-----------|
 | The floating `DECIMAL` digit limit in `DecimalParameter` is a workaround for the driver encoder | FR-008 (workaround) | driver code | #394 |
-| Pre-1582 DAYDATE is converted label-preserving (proleptic Gregorian), not day-preserving | FR-003 | code reading and offline port of `as_ymd`; HANA calendar unverified | #419 |
-| `BLOCATOR` columns map to `Utf8` in the schema and fail only on their first value | FR-007 | code reading | not filed |
 
 ## 8. Success Criteria
 

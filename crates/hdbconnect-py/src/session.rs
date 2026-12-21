@@ -489,7 +489,7 @@ impl Session {
                 return Err(error);
             }
         };
-        let response = checked_out.statement.execute(&*bound).await?;
+        let response = checked_out.statement.execute(&bound).await?;
         Ok(self.settle(response.into(), checked_out))
     }
 
@@ -514,7 +514,7 @@ impl Session {
                 .map_err(|error| error.in_row(index + 1))?;
             checked_out
                 .statement
-                .add_batch(&*bound)
+                .add_batch(&bound)
                 .map_err(|error| PyHdbError::from(error).in_row(index + 1))?;
         }
         let response = checked_out.statement.execute_batch().await?;

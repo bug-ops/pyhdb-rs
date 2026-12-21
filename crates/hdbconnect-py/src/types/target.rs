@@ -7,7 +7,11 @@ use std::fmt::Display;
 use hdbconnect_arrow::{DecimalBindError, DecimalParameter, float_text_overflows};
 use hdbconnect_async::{ParameterDescriptor, TypeId};
 
-use super::params::SqlValue;
+use super::params::{BoundValue, SqlValue};
+use super::temporal::{
+    DayTicks, daydate_raw, iso_date, iso_datetime, longdate_raw, seconddate_raw, secondtime_raw,
+};
+use crate::error::PyHdbError;
 
 /// What the binding rules need to know about a parameter of a prepared statement.
 #[derive(Debug, Clone, Copy)]
@@ -32,6 +36,28 @@ impl From<TypeId> for ParameterType {
     }
 }
 
+/// A value that must not be bound to a parameter of this type.
+#[derive(Debug, Clone, Copy)]
+pub struct Unbindable {
+    pub(crate) class: ValueClass,
+    parameter: TypeId,
+}
+
+impl Unbindable {
+    /// The error for a date or datetime, which names the type and never the value.
+    pub(crate) fn refusal(self, subject: &str) -> PyHdbError {
+        let noun = match self.class {
+            ValueClass::Date => "a date",
+            ValueClass::DateTime => "a datetime",
+            _ => "a value",
+        };
+        PyHdbError::data(format!(
+            "{subject}: {noun} cannot be bound to a {:?} parameter",
+            self.parameter
+        ))
+    }
+}
+
 /// The rules for binding one value or column to one parameter.
 #[derive(Debug, Clone, Copy)]
 pub struct Binding {
@@ -40,36 +66,39 @@ pub struct Binding {
 }
 
 impl Binding {
-    /// `None` if values of this class must not be bound to this parameter.
-    pub(crate) fn of(class: ValueClass, parameter: ParameterType) -> Option<Self> {
-        Some(Self {
-            target: Target::of(class, parameter.id)?,
+    /// `Err` if values of this class must not be bound to this parameter.
+    pub(crate) fn of(class: ValueClass, parameter: ParameterType) -> Result<Self, Unbindable> {
+        let target = Target::of(class, parameter.id).ok_or(Unbindable {
+            class,
+            parameter: parameter.id,
+        })?;
+        Ok(Self {
+            target,
             decimal: DecimalParameter::new(parameter.id, parameter.scale),
         })
     }
 
-    /// The value to bind instead of `value`, `None` to bind it as it is.
-    pub(crate) fn apply(self, value: &SqlValue) -> Result<Option<SqlValue>, &'static str> {
+    /// The value in the form the driver binds to the parameter.
+    pub(crate) fn bind(self, value: SqlValue) -> Result<BoundValue, &'static str> {
         let converted = self.target.apply(value)?;
         let Some(decimal) = self.decimal else {
             return Ok(converted);
         };
-        let fitted = fit_decimal(decimal, converted.as_ref().unwrap_or(value))?;
-        Ok(fitted.or(converted))
+        Ok(fit_decimal(decimal, &converted)?.unwrap_or(converted))
     }
 }
 
 /// The value to bind instead of `value`, `None` to bind it as it is.
 fn fit_decimal(
     parameter: DecimalParameter,
-    value: &SqlValue,
-) -> Result<Option<SqlValue>, &'static str> {
+    value: &BoundValue,
+) -> Result<Option<BoundValue>, &'static str> {
     let fit = match value {
-        SqlValue::Int(v) => parameter.check(&v.to_string()),
-        SqlValue::String(text) => parameter.check(text),
+        BoundValue::Int(v) => parameter.check(&v.to_string()),
+        BoundValue::String(text) => parameter.check(text),
         _ => return Ok(None),
     };
-    fit.map(|fit| fit.replacement().map(SqlValue::String))
+    fit.map(|fit| fit.replacement().map(BoundValue::String))
         .map_err(DecimalBindError::reason)
 }
 
@@ -80,6 +109,8 @@ pub enum ValueClass {
     /// A single precision column, widened to `f64` on conversion.
     Single,
     Float,
+    Date,
+    DateTime,
     Other,
 }
 
@@ -97,17 +128,21 @@ pub enum Target {
     /// Text for a float parameter, which the driver would parse to infinity when too large.
     TextDouble,
     TextReal,
+    /// The raw integer of a `DAYDATE`; a datetime keeps only its day.
+    DayDate,
+    /// The raw integer of a `SECONDDATE`; a datetime keeps whole seconds.
+    SecondDate,
+    LongDate,
+    /// The raw integer of a `SECONDTIME`, from the time part of a datetime.
+    SecondTime,
+    /// ISO text for a character parameter.
+    TemporalText,
 }
 
 impl Target {
     /// `None` if values of this class must not be bound to a parameter of this type.
     pub(crate) const fn of(class: ValueClass, parameter: TypeId) -> Option<Self> {
         match (class, parameter) {
-            // The driver would take an integer as the internal tick count of the type.
-            (
-                ValueClass::Integer,
-                TypeId::LONGDATE | TypeId::SECONDDATE | TypeId::DAYDATE | TypeId::SECONDTIME,
-            ) => None,
             (ValueClass::Integer, TypeId::DOUBLE) => Some(Self::Double),
             (ValueClass::Integer | ValueClass::Single | ValueClass::Float, TypeId::REAL) => {
                 Some(Self::Real)
@@ -125,56 +160,99 @@ impl Target {
                 ValueClass::Single,
                 TypeId::VARCHAR | TypeId::NVARCHAR | TypeId::TEXT | TypeId::SHORTTEXT,
             ) => Some(Self::SingleText),
+            (ValueClass::Date | ValueClass::DateTime, TypeId::DAYDATE) => Some(Self::DayDate),
+            (ValueClass::Date | ValueClass::DateTime, TypeId::SECONDDATE) => Some(Self::SecondDate),
+            (ValueClass::Date | ValueClass::DateTime, TypeId::LONGDATE) => Some(Self::LongDate),
+            (ValueClass::DateTime, TypeId::SECONDTIME) => Some(Self::SecondTime),
+            (
+                ValueClass::Date | ValueClass::DateTime,
+                TypeId::CHAR
+                | TypeId::VARCHAR
+                | TypeId::NCHAR
+                | TypeId::NVARCHAR
+                | TypeId::STRING
+                | TypeId::NSTRING
+                | TypeId::TEXT
+                | TypeId::SHORTTEXT
+                | TypeId::ALPHANUM
+                | TypeId::CLOB
+                | TypeId::NCLOB,
+            ) => Some(Self::TemporalText),
+            // The driver would take an integer as the internal tick count of the type.
+            (
+                ValueClass::Integer,
+                TypeId::LONGDATE | TypeId::SECONDDATE | TypeId::DAYDATE | TypeId::SECONDTIME,
+            )
+            | (ValueClass::Date | ValueClass::DateTime, _) => None,
             (ValueClass::Other, TypeId::DOUBLE) => Some(Self::TextDouble),
             (ValueClass::Other, TypeId::REAL) => Some(Self::TextReal),
             _ => Some(Self::AsConverted),
         }
     }
 
-    /// The value to bind instead of `value`, `None` to bind it as it is.
-    pub(crate) fn apply(self, value: &SqlValue) -> Result<Option<SqlValue>, &'static str> {
-        Ok(match (self, value) {
+    /// The value in the form the driver binds.
+    pub(crate) fn apply(self, value: SqlValue) -> Result<BoundValue, &'static str> {
+        match (self, value) {
             (Self::Double | Self::Real, SqlValue::Int(v)) => {
-                Some(self.float(exact_double(i128::from(*v))?)?)
+                self.float(exact_double(i128::from(v))?)
             }
             // An unsigned Arrow value above BIGINT.
             (Self::Double | Self::Real, SqlValue::String(v)) => match v.parse::<i128>() {
-                Ok(integer) => Some(self.float(exact_double(integer)?)?),
-                Err(_) => None,
+                Ok(integer) => self.float(exact_double(integer)?),
+                Err(_) => Ok(BoundValue::String(v)),
             },
-            (Self::Real, SqlValue::Float(v)) => Some(self.float(*v)?),
-            (Self::Decimal, SqlValue::Float(v)) => Some(decimal_text(v, v.is_finite())?),
-            (Self::SingleDecimal, SqlValue::Float(v)) => {
-                Some(decimal_text(single(*v), v.is_finite())?)
-            }
-            (Self::SingleText, SqlValue::Float(v)) => {
-                Some(SqlValue::String(single(*v).to_string()))
-            }
+            (Self::Real, SqlValue::Float(v)) => self.float(v),
+            (Self::Decimal, SqlValue::Float(v)) => decimal_text(v, v.is_finite()),
+            (Self::SingleDecimal, SqlValue::Float(v)) => decimal_text(single(v), v.is_finite()),
+            (Self::SingleText, SqlValue::Float(v)) => Ok(BoundValue::String(single(v).to_string())),
             (Self::TextDouble, SqlValue::String(v)) => {
-                in_range(TypeId::DOUBLE, v)?;
-                None
+                in_range(TypeId::DOUBLE, &v)?;
+                Ok(BoundValue::String(v))
             }
             (Self::TextReal, SqlValue::String(v)) => {
-                in_range(TypeId::REAL, v)?;
-                None
+                in_range(TypeId::REAL, &v)?;
+                Ok(BoundValue::String(v))
             }
-            _ => None,
-        })
+            (Self::DayDate, SqlValue::Date(date) | SqlValue::DateTime { date, .. }) => {
+                Ok(BoundValue::DayDate(daydate_raw(date)))
+            }
+            (Self::SecondDate, SqlValue::Date(date)) => Ok(BoundValue::SecondDate(seconddate_raw(
+                date,
+                DayTicks::MIDNIGHT,
+            ))),
+            (Self::SecondDate, SqlValue::DateTime { date, time }) => {
+                Ok(BoundValue::SecondDate(seconddate_raw(date, time)))
+            }
+            (Self::LongDate, SqlValue::Date(date)) => {
+                Ok(BoundValue::LongDate(longdate_raw(date, DayTicks::MIDNIGHT)))
+            }
+            (Self::LongDate, SqlValue::DateTime { date, time }) => {
+                Ok(BoundValue::LongDate(longdate_raw(date, time)))
+            }
+            (Self::SecondTime, SqlValue::DateTime { time, .. }) => {
+                Ok(BoundValue::SecondTime(secondtime_raw(time)))
+            }
+            (Self::TemporalText, SqlValue::Date(date)) => iso_date(date).map(BoundValue::String),
+            (Self::TemporalText, SqlValue::DateTime { date, time }) => {
+                iso_datetime(date, time).map(BoundValue::String)
+            }
+            (_, value) => value.into_bound(),
+        }
     }
 
-    fn float(self, double: f64) -> Result<SqlValue, &'static str> {
+    fn float(self, double: f64) -> Result<BoundValue, &'static str> {
         if self == Self::Real {
-            exact_real(double).map(SqlValue::Real)
+            exact_real(double).map(BoundValue::Real)
         } else {
-            Ok(SqlValue::Float(double))
+            Ok(BoundValue::Float(double))
         }
     }
 }
 
 /// The shortest text that reads back as the same float.
-fn decimal_text(value: impl Display, finite: bool) -> Result<SqlValue, &'static str> {
+fn decimal_text(value: impl Display, finite: bool) -> Result<BoundValue, &'static str> {
     if finite {
-        Ok(SqlValue::String(value.to_string()))
+        Ok(BoundValue::String(value.to_string()))
     } else {
         Err("NaN and infinity cannot be stored in a DECIMAL parameter")
     }
@@ -220,5 +298,167 @@ fn exact_real(value: f64) -> Result<f32, &'static str> {
         Ok(real)
     } else {
         Err("number cannot be stored exactly in a REAL parameter")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::assert_matches;
+
+    use hdbconnect_arrow::HanaDate;
+
+    use super::*;
+
+    /// Every variant of the driver's `TypeId`; `expected` is exhaustive, so a variant added
+    /// upstream stops the build here until its rule is decided.
+    const ALL_TYPE_IDS: [TypeId; 34] = [
+        TypeId::TINYINT,
+        TypeId::SMALLINT,
+        TypeId::INT,
+        TypeId::BIGINT,
+        TypeId::DECIMAL,
+        TypeId::REAL,
+        TypeId::DOUBLE,
+        TypeId::CHAR,
+        TypeId::VARCHAR,
+        TypeId::NCHAR,
+        TypeId::NVARCHAR,
+        TypeId::BINARY,
+        TypeId::VARBINARY,
+        TypeId::CLOB,
+        TypeId::NCLOB,
+        TypeId::BLOB,
+        TypeId::BOOLEAN,
+        TypeId::STRING,
+        TypeId::NSTRING,
+        TypeId::BLOCATOR,
+        TypeId::BSTRING,
+        TypeId::TEXT,
+        TypeId::SHORTTEXT,
+        TypeId::BINTEXT,
+        TypeId::ALPHANUM,
+        TypeId::LONGDATE,
+        TypeId::SECONDDATE,
+        TypeId::DAYDATE,
+        TypeId::SECONDTIME,
+        TypeId::GEOMETRY,
+        TypeId::POINT,
+        TypeId::FIXED8,
+        TypeId::FIXED12,
+        TypeId::FIXED16,
+    ];
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Rule {
+        DayDate,
+        SecondDate,
+        LongDate,
+        SecondTime,
+        Text,
+        Refused,
+    }
+
+    const fn expected(parameter: TypeId, datetime: bool) -> Rule {
+        match parameter {
+            TypeId::SECONDTIME if datetime => Rule::SecondTime,
+            TypeId::DAYDATE => Rule::DayDate,
+            TypeId::SECONDDATE => Rule::SecondDate,
+            TypeId::LONGDATE => Rule::LongDate,
+            TypeId::CHAR
+            | TypeId::VARCHAR
+            | TypeId::NCHAR
+            | TypeId::NVARCHAR
+            | TypeId::STRING
+            | TypeId::NSTRING
+            | TypeId::TEXT
+            | TypeId::SHORTTEXT
+            | TypeId::ALPHANUM
+            | TypeId::CLOB
+            | TypeId::NCLOB => Rule::Text,
+            TypeId::TINYINT
+            | TypeId::SMALLINT
+            | TypeId::INT
+            | TypeId::BIGINT
+            | TypeId::DECIMAL
+            | TypeId::REAL
+            | TypeId::DOUBLE
+            | TypeId::BINARY
+            | TypeId::VARBINARY
+            | TypeId::BLOB
+            | TypeId::BOOLEAN
+            | TypeId::BLOCATOR
+            | TypeId::BSTRING
+            | TypeId::BINTEXT
+            | TypeId::SECONDTIME
+            | TypeId::GEOMETRY
+            | TypeId::POINT
+            | TypeId::FIXED8
+            | TypeId::FIXED12
+            | TypeId::FIXED16 => Rule::Refused,
+        }
+    }
+
+    fn bind(value: &SqlValue, parameter: TypeId) -> Result<BoundValue, ValueClass> {
+        Binding::of(value.class(), parameter.into())
+            .map_err(|unbindable| unbindable.class)?
+            .bind(value.clone())
+            .map_err(|_| value.class())
+    }
+
+    #[test]
+    fn the_matrix_covers_every_type_id_once() {
+        let mut ids: Vec<i32> = ALL_TYPE_IDS.iter().map(|id| *id as i32).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 34);
+    }
+
+    #[test]
+    fn dates_and_datetimes_meet_every_parameter_type() {
+        // 1500-03-01 of the proleptic Gregorian calendar, which HANA labels 1500-02-20.
+        let day = HanaDate::from_days(-171_605).unwrap();
+        let time = DayTicks::from_clock(0, 0, 0, 123_456).unwrap();
+        let date = SqlValue::Date(day);
+        let datetime = SqlValue::DateTime { date: day, time };
+        let (daydate, index) = (547_560, 547_559_i64);
+        for parameter in ALL_TYPE_IDS {
+            for value in [&date, &datetime] {
+                let bound = bind(value, parameter);
+                match expected(parameter, matches!(value, SqlValue::DateTime { .. })) {
+                    Rule::DayDate => {
+                        assert_matches!(bound, Ok(BoundValue::DayDate(raw)) if raw == daydate);
+                    }
+                    Rule::SecondDate => {
+                        assert_matches!(
+                            bound,
+                            Ok(BoundValue::SecondDate(raw)) if raw == index * 86_400 + 1
+                        );
+                    }
+                    Rule::LongDate => {
+                        let ticks = if matches!(value, SqlValue::Date(_)) {
+                            0
+                        } else {
+                            1_234_560
+                        };
+                        assert_matches!(
+                            bound,
+                            Ok(BoundValue::LongDate(raw)) if raw == index * 864_000_000_000 + ticks + 1
+                        );
+                    }
+                    Rule::SecondTime => {
+                        assert_matches!(bound, Ok(BoundValue::SecondTime(1)));
+                    }
+                    Rule::Text => {
+                        let label = if matches!(value, SqlValue::Date(_)) {
+                            "1500-03-01"
+                        } else {
+                            "1500-03-01T00:00:00.123456"
+                        };
+                        assert_matches!(bound, Ok(BoundValue::String(text)) if text == label);
+                    }
+                    Rule::Refused => assert!(bound.is_err(), "{parameter:?}"),
+                }
+            }
+        }
     }
 }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import tomllib
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -95,6 +96,6 @@ def test_every_extra_has_the_same_pyarrow_floor() -> None:
         name: requirement
         for name, requirements in extras.items()
         for requirement in requirements
-        if requirement.startswith("pyarrow")
+        if re.match(r"pyarrow(?![\w-])", requirement)
     }
     assert floors and set(floors.values()) == {"pyarrow>=22.0"}, floors

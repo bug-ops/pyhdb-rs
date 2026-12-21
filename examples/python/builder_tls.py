@@ -10,7 +10,7 @@ from pathlib import Path
 from pyhdb_rs import ConnectionBuilder, TlsConfig
 
 
-def example_from_directory():
+def example_from_directory() -> None:
     """Load certificates from a directory."""
     print("1. TlsConfig.from_directory()")
     print("-" * 50)
@@ -35,7 +35,7 @@ def example_from_directory():
         conn.close()
 
 
-def example_from_environment():
+def example_from_environment() -> None:
     """Load certificate from environment variable."""
     print("\n2. TlsConfig.from_environment()")
     print("-" * 50)
@@ -64,7 +64,7 @@ MIIDdzCCAl+gAwIBAgIEAgAAuTANBgkqhkiG9w0BAQUFADBaMQswCQYDVQQGEwJJ
         conn.close()
 
 
-def example_from_certificate():
+def example_from_certificate() -> None:
     """Load certificate from PEM string."""
     print("\n3. TlsConfig.from_certificate()")
     print("-" * 50)
@@ -93,7 +93,7 @@ def example_from_certificate():
         print(f"Certificate file not found: {cert_path}")
 
 
-def example_with_system_roots():
+def example_with_system_roots() -> None:
     """Use Mozilla root certificates (bundled)."""
     print("\n4. TlsConfig.with_system_roots()")
     print("-" * 50)
@@ -117,7 +117,7 @@ def example_with_system_roots():
         conn.close()
 
 
-def example_insecure():
+def example_insecure() -> None:
     """Skip certificate verification (development only)."""
     print("\n5. TlsConfig.insecure() - DEVELOPMENT ONLY!")
     print("-" * 50)
@@ -142,7 +142,7 @@ def example_insecure():
         conn.close()
 
 
-def example_url_scheme():
+def example_url_scheme() -> None:
     """Use hdbsqls:// scheme for automatic TLS."""
     print("\n6. URL Scheme with TLS")
     print("-" * 50)
@@ -172,7 +172,7 @@ def example_url_scheme():
         conn.close()
 
 
-def main():
+def main() -> None:
     """Run all TLS configuration examples."""
     print("TLS Configuration Examples")
     print("=" * 50)

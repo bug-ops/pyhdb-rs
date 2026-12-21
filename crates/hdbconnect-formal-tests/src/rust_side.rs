@@ -4,23 +4,28 @@
 //! `hdbconnect-arrow`; the whole decimal conversion goes through the public builder API
 //! so that the comparison covers the shell around the kernels as well.
 
+use std::str::FromStr;
+
 use arrow_array::{Array, Decimal128Array, Decimal256Array};
 use bigdecimal::BigDecimal;
 use hdbconnect_arrow::builders::{
     Decimal128BuilderWrapper, Decimal256BuilderWrapper, DecimalConfig,
 };
 use hdbconnect_arrow::formal::{
-    Inexact, TemporalError, parse_date, parse_datetime, parse_time, rescale_i128, rescale_to_i128,
-    rescale_to_i256, round_half_even,
+    DecimalBindError, DecimalFit, Inexact, TemporalError, fit_fixed, fit_floating, parse_date,
+    parse_datetime, parse_time, rescale_i128, rescale_to_i128, rescale_to_i256, round_half_even,
+    shortened,
 };
 use hdbconnect_arrow::{ArrowConversionError, DecimalRounding, HanaCompatibleBuilder};
 use hdbconnect_async::HdbValue;
 use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 
+use crate::upstream_wire_decimal::big_decimal_to_wire_decimal;
 use crate::wire::{
-    Column, ConvertInput, InexactKind, InvalidKind, Outcome, Request, RescaleInput, RescaleKernel,
-    RoundInput, Rounding, TemporalInput, TemporalKind, WireInt,
+    Column, ConvertInput, DecimalInput, Fit, InexactKind, InvalidKind, Number, Outcome, Refusal,
+    Request, RescaleInput, RescaleKernel, RoundInput, Rounding, TemporalInput, TemporalKind,
+    TextInput, WireInt,
 };
 
 /// A request whose input violates the documented preconditions of an operation.
@@ -46,12 +51,58 @@ pub fn evaluate(request: &Request) -> Result<Outcome, Precondition> {
         Request::Rescale(input) => rescale(input),
         Request::RoundHalfEven(input) => round(input),
         Request::Convert(input) => convert(input),
-        Request::ParseTemporal(input) => Ok(parse_temporal(input)),
+        Request::ParseTemporal(input) => parse_temporal(input),
+        Request::ParseDecimal(input) => Ok(parse_decimal(input)),
+        Request::DriverEncode(input) => driver_encode(input),
+        Request::Shortened(input) => Ok(shortened(&input.text)
+            .map_or(Outcome::BindError(Refusal::NotANumber), |short| {
+                Outcome::Text(short.into_owned())
+            })),
+        Request::FitFloating(input) => fit_outcome(&fit_floating(&big_decimal(input)?)),
+        Request::FitFixed(input) => fit_outcome(&fit_fixed(
+            &big_decimal(&input.number)?,
+            input.width.max_units(),
+            input.param_scale,
+        )),
     }
 }
 
+fn fit_outcome(result: &Result<DecimalFit, DecimalBindError>) -> Result<Outcome, Precondition> {
+    Ok(match result {
+        Ok(DecimalFit::AsIs) => Outcome::Fit(Fit::AsIs),
+        Ok(DecimalFit::Zero) => Outcome::Fit(Fit::Zero),
+        Ok(DecimalFit::Shortened(text)) => Outcome::Shortened(text.clone()),
+        Err(DecimalBindError::NotANumber) => Outcome::BindError(Refusal::NotANumber),
+        Err(DecimalBindError::OutOfRange) => Outcome::BindError(Refusal::OutOfRange),
+        Err(DecimalBindError::Corrupted) => Outcome::BindError(Refusal::Corrupted),
+        Ok(_) | Err(_) => return Err(Precondition::new("unknown decimal fit variant")),
+    })
+}
+
+fn big_decimal(input: &DecimalInput) -> Result<BigDecimal, Precondition> {
+    Ok(BigDecimal::new(
+        input.mantissa.0.clone(),
+        as_i64("s", &input.scale)?,
+    ))
+}
+
+fn parse_decimal(input: &TextInput) -> Outcome {
+    BigDecimal::from_str(&input.text).map_or(Outcome::BindError(Refusal::NotANumber), |number| {
+        let (mantissa, scale) = number.into_bigint_and_exponent();
+        Outcome::Value(Number::Decimal(DecimalInput {
+            mantissa: mantissa.into(),
+            scale: scale.into(),
+        }))
+    })
+}
+
+fn driver_encode(input: &DecimalInput) -> Result<Outcome, Precondition> {
+    Ok(big_decimal_to_wire_decimal(&big_decimal(input)?)
+        .map_or(Outcome::Invalid(InvalidKind::ExponentRange), Outcome::Wire))
+}
+
 fn value(number: impl Into<BigInt>) -> Outcome {
-    Outcome::Value(WireInt(number.into()))
+    Outcome::Value(Number::Integer(WireInt(number.into())))
 }
 
 const fn inexact(error: Inexact) -> Outcome {
@@ -153,21 +204,24 @@ fn classify(error: &ArrowConversionError) -> Result<Outcome, Precondition> {
     }
 }
 
-const fn invalid(error: TemporalError) -> Outcome {
-    Outcome::Invalid(match error {
+fn invalid(error: TemporalError) -> Result<Outcome, Precondition> {
+    Ok(Outcome::Invalid(match error {
         TemporalError::Malformed => InvalidKind::Malformed,
         TemporalError::InvalidDate => InvalidKind::Date,
         TemporalError::InvalidTime => InvalidKind::Time,
         TemporalError::OutOfRange => InvalidKind::Range,
-    })
+        _ => return Err(Precondition::new("unknown temporal error variant")),
+    }))
 }
 
-fn parse_temporal(input: &TemporalInput) -> Outcome {
+fn parse_temporal(input: &TemporalInput) -> Result<Outcome, Precondition> {
     let text = input.text.as_str();
     match input.kind {
-        TemporalKind::Date => parse_date(text).map_or_else(invalid, value),
-        TemporalKind::Time => parse_time(text).map_or_else(invalid, value),
-        TemporalKind::Datetime => parse_datetime(text).map_or_else(invalid, value),
+        TemporalKind::Date => parse_date(text).map_or_else(invalid, |days| Ok(value(days))),
+        TemporalKind::Time => parse_time(text).map_or_else(invalid, |time| Ok(value(time))),
+        TemporalKind::Datetime => {
+            parse_datetime(text).map_or_else(invalid, |instant| Ok(value(instant)))
+        }
     }
 }
 
@@ -247,8 +301,9 @@ mod tests {
             }))
         };
         assert_eq!(parse(TemporalKind::Date, "1970-01-02"), Ok(value(1)));
+        assert_eq!(parse(TemporalKind::Date, "1500-02-29"), Ok(value(-171_596)));
         assert_eq!(
-            parse(TemporalKind::Date, "1500-02-29"),
+            parse(TemporalKind::Date, "1582-10-10"),
             Ok(Outcome::Invalid(InvalidKind::Date))
         );
         assert_eq!(

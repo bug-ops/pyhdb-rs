@@ -7,12 +7,11 @@ using the builder pattern.
 import asyncio
 
 import polars as pl
-
 from pyhdb_rs import TlsConfig
 from pyhdb_rs.aio import AsyncConnectionBuilder
 
 
-async def basic_async_connection():
+async def basic_async_connection() -> None:
     """Basic async connection with builder."""
     print("Basic Async Connection")
     print("-" * 50)
@@ -34,7 +33,7 @@ async def basic_async_connection():
         await conn.close()
 
 
-async def async_with_tls():
+async def async_with_tls() -> None:
     """Async connection with TLS configuration."""
     print("\nAsync Connection with TLS")
     print("-" * 50)
@@ -57,7 +56,7 @@ async def async_with_tls():
         await conn.close()
 
 
-async def async_with_arrow():
+async def async_with_arrow() -> None:
     """Async query with Arrow result."""
     print("\nAsync Query with Arrow")
     print("-" * 50)
@@ -84,32 +83,30 @@ async def async_with_arrow():
         await conn.close()
 
 
-async def async_context_manager():
+async def async_context_manager() -> None:
     """Use async context manager for automatic cleanup."""
     print("\nAsync Context Manager")
     print("-" * 50)
 
-    async with await (
-        AsyncConnectionBuilder()
+    async with (
+        await AsyncConnectionBuilder()
         .host("hana.example.com")
         .credentials("SYSTEM", "password")
         .tls(TlsConfig.with_system_roots())
-        .build()
-    ) as conn:
+        .build() as conn
+    ):
         reader = await conn.execute_arrow("SELECT DATABASE_NAME FROM SYS.M_DATABASE")
         db_name = pl.DataFrame(reader).row(0)
         print(f"Database name: {db_name[0]}")
 
 
-async def async_from_url():
+async def async_from_url() -> None:
     """Build async connection from URL."""
     print("\nAsync Connection from URL")
     print("-" * 50)
 
     conn = await (
-        AsyncConnectionBuilder.from_url("hdbsqls://user:pass@host:30015")
-        .autocommit(False)
-        .build()
+        AsyncConnectionBuilder.from_url("hdbsqls://user:pass@host:30015").autocommit(False).build()
     )
 
     try:
@@ -120,7 +117,7 @@ async def async_from_url():
         await conn.close()
 
 
-async def main():
+async def main() -> None:
     """Run all async examples."""
     print("Async ConnectionBuilder Examples")
     print("=" * 50)

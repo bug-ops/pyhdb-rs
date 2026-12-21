@@ -23,6 +23,10 @@ pub enum AuthError {
     #[error("invalid issuer")]
     InvalidIssuer,
 
+    /// The signature policy of the validator refuses the algorithm of the token.
+    #[error("signature algorithm not allowed")]
+    AlgorithmNotAllowed,
+
     /// The token is meant for another audience.
     #[error("invalid audience")]
     InvalidAudience,
@@ -58,25 +62,6 @@ pub enum AuthError {
     /// The key set is not valid JSON.
     #[error("JWKS parse failed: {0}")]
     JwksParse(#[source] Cause),
-
-    /// A key lacks a component its type requires.
-    #[error("JWKS parse failed: missing '{component}' in {kind} key")]
-    MissingKeyComponent {
-        /// Key type.
-        kind: &'static str,
-        /// Missing JWK member.
-        component: &'static str,
-    },
-
-    /// A key has components that do not form a key.
-    #[error("JWKS parse failed: invalid {kind} components: {cause}")]
-    InvalidKey {
-        /// Key type.
-        kind: &'static str,
-        /// Why the components were rejected.
-        #[source]
-        cause: Cause,
-    },
 
     /// An authentication setting cannot be used.
     #[error("configuration error: invalid {setting}: {cause}")]
@@ -116,6 +101,7 @@ impl From<AuthError> for rmcp::ErrorData {
             | AuthError::InvalidIssuer
             | AuthError::InvalidAudience
             | AuthError::InvalidSignature
+            | AuthError::AlgorithmNotAllowed
             | AuthError::KeyNotFound(_)
             | AuthError::NoMatchingKey => Self::invalid_params(err.to_string(), None),
 
@@ -130,8 +116,6 @@ impl From<AuthError> for rmcp::ErrorData {
             AuthError::DiscoveryFailed(_)
             | AuthError::JwksFetch(_)
             | AuthError::JwksParse(_)
-            | AuthError::MissingKeyComponent { .. }
-            | AuthError::InvalidKey { .. }
             | AuthError::InvalidSetting { .. }
             | AuthError::MissingSetting(_) => Self::internal_error(err.to_string(), None),
         }
@@ -159,6 +143,13 @@ mod tests {
     fn test_key_not_found_error() {
         let err = AuthError::KeyNotFound("kid123".to_string());
         assert_eq!(err.to_string(), "key not found: kid123");
+    }
+
+    #[test]
+    fn algorithm_not_allowed_is_a_client_error() {
+        let err: rmcp::ErrorData = AuthError::AlgorithmNotAllowed.into();
+        assert_eq!(err.message, "signature algorithm not allowed");
+        assert_eq!(err.code, rmcp::ErrorData::invalid_params("", None).code);
     }
 
     #[test]

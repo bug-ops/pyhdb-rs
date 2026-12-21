@@ -57,17 +57,15 @@ impl JwtValidator {
     /// When audiences are configured, a token without a matching `aud` claim is rejected. A token
     /// whose `nbf` claim lies further ahead than the clock skew is rejected.
     ///
-    /// An ML-DSA token longer than 16 KiB is rejected as [`AuthError::InvalidToken`].
+    /// An ML-DSA token longer than 16 KiB is rejected as [`AuthError::InvalidToken`]. Under
+    /// [`SignaturePolicy::QuantumResistantOnly`](super::SignaturePolicy::QuantumResistantOnly) a
+    /// token with an RS*, PS*, ES* or `EdDSA` header is rejected as
+    /// [`AuthError::AlgorithmNotAllowed`] before any key is looked up.
     pub async fn validate(&self, token: &str) -> Result<JwtClaims> {
         match MlDsaToken::detect(token) {
             Some(token) => self.validate_ml_dsa(&token).await,
             None => self.validate_classical(token).await,
         }
-    }
-
-    /// The configured issuer without the trailing slash `Url` adds.
-    fn issuer(&self) -> &str {
-        self.config.issuer.as_str().trim_end_matches('/')
     }
 
     async fn validate_ml_dsa(&self, token: &MlDsaToken<'_>) -> Result<JwtClaims> {
@@ -78,7 +76,7 @@ impl JwtValidator {
         let claims = token.verify(&key)?;
         mldsa::check_claims(
             &claims.standard,
-            self.issuer(),
+            self.config.issuer.as_str(),
             &self.config.audience,
             self.config.clock_skew.as_secs(),
         )?;
@@ -87,13 +85,16 @@ impl JwtValidator {
 
     async fn validate_classical(&self, token: &str) -> Result<JwtClaims> {
         let header = decode_header(token).map_err(|_| AuthError::InvalidToken)?;
+        if !self.config.signature_policy.allows(header.alg) {
+            return Err(AuthError::AlgorithmNotAllowed);
+        }
 
         let key = self
             .get_decoding_key(header.kid.as_deref(), header.alg)
             .await?;
 
         let mut validation = Validation::new(header.alg);
-        validation.set_issuer(&[self.issuer()]);
+        validation.set_issuer(&[self.config.issuer.as_str()]);
 
         if self.config.audience.is_empty() {
             validation.validate_aud = false;
@@ -146,9 +147,9 @@ mod tests {
 
     use jsonwebtoken::{EncodingKey, Header, encode};
     use serde::Serialize;
-    use url::Url;
 
     use super::*;
+    use crate::auth::SignaturePolicy;
 
     #[derive(Serialize)]
     struct TestClaims {
@@ -181,7 +182,7 @@ mod tests {
     async fn test_validate_valid_token() {
         let secret = "test-secret-key-at-least-32-bytes-long";
         let config = JwtConfig {
-            issuer: Url::parse("https://auth.example.com").unwrap(),
+            issuer: "https://auth.example.com".parse().unwrap(),
             audience: vec![],
             hs_secret: Some(secret.to_string()),
             ..Default::default()
@@ -210,7 +211,7 @@ mod tests {
     async fn test_validate_expired_token() {
         let secret = "test-secret-key-at-least-32-bytes-long";
         let config = JwtConfig {
-            issuer: Url::parse("https://auth.example.com").unwrap(),
+            issuer: "https://auth.example.com".parse().unwrap(),
             hs_secret: Some(secret.to_string()),
             ..Default::default()
         };
@@ -236,7 +237,7 @@ mod tests {
     async fn test_validate_wrong_issuer() {
         let secret = "test-secret-key-at-least-32-bytes-long";
         let config = JwtConfig {
-            issuer: Url::parse("https://auth.example.com").unwrap(),
+            issuer: "https://auth.example.com".parse().unwrap(),
             hs_secret: Some(secret.to_string()),
             ..Default::default()
         };
@@ -261,7 +262,7 @@ mod tests {
     #[tokio::test]
     async fn test_validate_wrong_secret() {
         let config = JwtConfig {
-            issuer: Url::parse("https://auth.example.com").unwrap(),
+            issuer: "https://auth.example.com".parse().unwrap(),
             hs_secret: Some("correct-secret-key-at-least-32-bytes".to_string()),
             ..Default::default()
         };
@@ -287,7 +288,7 @@ mod tests {
     async fn test_validate_with_audience() {
         let secret = "test-secret-key-at-least-32-bytes-long";
         let config = JwtConfig {
-            issuer: Url::parse("https://auth.example.com").unwrap(),
+            issuer: "https://auth.example.com".parse().unwrap(),
             audience: vec!["api".to_string()],
             hs_secret: Some(secret.to_string()),
             ..Default::default()
@@ -314,7 +315,7 @@ mod tests {
     async fn test_validate_invalid_audience() {
         let secret = "test-secret-key-at-least-32-bytes-long";
         let config = JwtConfig {
-            issuer: Url::parse("https://auth.example.com").unwrap(),
+            issuer: "https://auth.example.com".parse().unwrap(),
             audience: vec!["api".to_string()],
             hs_secret: Some(secret.to_string()),
             ..Default::default()
@@ -340,7 +341,7 @@ mod tests {
     #[tokio::test]
     async fn test_validate_malformed_token() {
         let config = JwtConfig {
-            issuer: Url::parse("https://auth.example.com").unwrap(),
+            issuer: "https://auth.example.com".parse().unwrap(),
             hs_secret: Some("secret".to_string()),
             ..Default::default()
         };
@@ -362,5 +363,98 @@ mod tests {
             JwtValidator::new(config, None),
             Err(AuthError::InvalidSetting { .. })
         );
+    }
+
+    fn token_with_alg(alg: &str) -> String {
+        let segment = |value: serde_json::Value| {
+            base64::Engine::encode(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                value.to_string(),
+            )
+        };
+        let claims = serde_json::json!({"sub": "u", "iss": "https://auth.example.com", "exp": current_time() + 3600});
+        format!(
+            "{}.{}.AAAA",
+            segment(serde_json::json!({"alg": alg})),
+            segment(claims)
+        )
+    }
+
+    #[tokio::test]
+    async fn quantum_resistant_policy_refuses_classical_algorithms_before_key_lookup() {
+        let config =
+            JwtConfig::default().with_signature_policy(SignaturePolicy::QuantumResistantOnly);
+        let validator = JwtValidator::new(config, None).unwrap();
+        for alg in ["RS256", "RS512", "PS384", "ES256", "ES384", "EdDSA"] {
+            assert_matches!(
+                validator.validate(&token_with_alg(alg)).await,
+                Err(AuthError::AlgorithmNotAllowed),
+                "{alg}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn any_supported_policy_still_looks_the_key_up() {
+        let validator = JwtValidator::new(JwtConfig::default(), None).unwrap();
+        assert_matches!(
+            validator.validate(&token_with_alg("RS256")).await,
+            Err(AuthError::MissingSetting(_))
+        );
+    }
+
+    #[tokio::test]
+    async fn quantum_resistant_policy_accepts_hmac() {
+        let secret = "test-secret-key-at-least-32-bytes-long";
+        let config = JwtConfig::default()
+            .with_hs_secret(secret.to_string())
+            .with_signature_policy(SignaturePolicy::QuantumResistantOnly);
+        let validator = JwtValidator::new(config, None).unwrap();
+        let claims = TestClaims {
+            sub: "user123".to_string(),
+            iss: "https://example.com".to_string(),
+            exp: current_time() + 3600,
+            aud: None,
+            tenant_id: None,
+            roles: vec![],
+        };
+        let token = create_test_token(&claims, secret);
+        assert!(validator.validate(&token).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn issuer_with_trailing_slash_is_compared_exactly() {
+        let secret = "test-secret-key-at-least-32-bytes-long";
+        let claims = |iss: &str| TestClaims {
+            sub: "user123".to_string(),
+            iss: iss.to_string(),
+            exp: current_time() + 3600,
+            aud: None,
+            tenant_id: None,
+            roles: vec![],
+        };
+        for (configured, accepted, refused) in [
+            (
+                "https://tenant.example.com/",
+                "https://tenant.example.com/",
+                "https://tenant.example.com",
+            ),
+            (
+                "https://tenant.example.com",
+                "https://tenant.example.com",
+                "https://tenant.example.com/",
+            ),
+        ] {
+            let config =
+                JwtConfig::new(configured.parse().unwrap()).with_hs_secret(secret.to_string());
+            let validator = JwtValidator::new(config, None).unwrap();
+            let ok = create_test_token(&claims(accepted), secret);
+            assert!(validator.validate(&ok).await.is_ok(), "{configured}");
+            let bad = create_test_token(&claims(refused), secret);
+            assert_matches!(
+                validator.validate(&bad).await,
+                Err(AuthError::InvalidIssuer)
+            );
+        }
     }
 }

@@ -8,6 +8,7 @@
 //! - [`rust_side`] evaluates a request with the Rust kernels and builders;
 //! - [`oracle`] runs the oracle executable and evaluates a request with it;
 //! - [`strategy`] holds the input strategies and their edge sets;
+//! - [`upstream_wire_decimal`] ports the driver encoding of a floating `DECIMAL`;
 //! - [`upstream_render`] ports the `hdbconnect` text rendering to produce realistic temporal
 //!   inputs.
 //!
@@ -18,4 +19,5 @@ pub mod oracle;
 pub mod rust_side;
 pub mod strategy;
 pub mod upstream_render;
+pub mod upstream_wire_decimal;
 pub mod wire;

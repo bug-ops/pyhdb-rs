@@ -11,7 +11,7 @@ from pyhdb_rs import ConnectionBuilder, CursorHoldability, TlsConfig
 from pyhdb_rs.aio import AsyncConnectionBuilder, ConnectionPoolBuilder, connect
 
 
-def old_vs_new_connection():
+def old_vs_new_connection() -> None:
     """Compare old and new connection methods."""
     print("1. Basic Connection")
     print("-" * 50)
@@ -24,13 +24,7 @@ def old_vs_new_connection():
 
     # NEW STYLE (recommended)
     print("\nNew style (v0.3.0 - recommended):")
-    conn_new = (
-        ConnectionBuilder()
-        .host("host")
-        .port(30015)
-        .credentials("user", "pass")
-        .build()
-    )
+    conn_new = ConnectionBuilder().host("host").port(30015).credentials("user", "pass").build()
     print("  conn = (ConnectionBuilder()")
     print("      .host('host')")
     print("      .port(30015)")
@@ -41,7 +35,7 @@ def old_vs_new_connection():
     print("\nBoth methods work, but builder provides better configuration options")
 
 
-async def async_statement_cache_removal():
+async def async_statement_cache_removal() -> None:
     """Demonstrate removal of statement_cache_size parameter."""
     print("\n2. Async Connection - Removed statement_cache_size")
     print("-" * 50)
@@ -59,7 +53,7 @@ async def async_statement_cache_removal():
     await conn.close()
 
 
-def tls_configuration_new():
+def tls_configuration_new() -> None:
     """New TlsConfig feature in v0.3.0."""
     print("\n3. NEW: TLS Configuration")
     print("-" * 50)
@@ -68,7 +62,7 @@ def tls_configuration_new():
 
     # Method 1: System roots
     print("\n1. System root certificates:")
-    tls1 = TlsConfig.with_system_roots()
+    _tls1 = TlsConfig.with_system_roots()
     print("  tls = TlsConfig.with_system_roots()")
 
     # Method 2: From directory
@@ -104,7 +98,7 @@ def tls_configuration_new():
     conn.close()
 
 
-def cursor_holdability_new():
+def cursor_holdability_new() -> None:
     """New CursorHoldability feature in v0.3.0."""
     print("\n4. NEW: Cursor Holdability")
     print("-" * 50)
@@ -134,7 +128,7 @@ def cursor_holdability_new():
     conn.close()
 
 
-def network_group_new():
+def network_group_new() -> None:
     """New network_group parameter in v0.3.0."""
     print("\n5. NEW: Network Groups (HA/Scale-Out)")
     print("-" * 50)
@@ -163,14 +157,14 @@ def network_group_new():
     conn.close()
 
 
-async def pool_builder_new():
+async def pool_builder_new() -> None:
     """New ConnectionPoolBuilder in v0.3.0."""
     print("\n6. NEW: Connection Pool Builder")
     print("-" * 50)
 
     # NEW STYLE (recommended)
     print("v0.3.0 builds pools with ConnectionPoolBuilder:")
-    pool_new = (
+    _pool_new = (
         ConnectionPoolBuilder()
         .url("hdbsql://user:pass@host:30015")
         .max_size(10)
@@ -191,7 +185,7 @@ async def pool_builder_new():
     print("  - Network group support")
 
 
-async def async_builder_new():
+async def async_builder_new() -> None:
     """New AsyncConnectionBuilder in v0.3.0."""
     print("\n7. NEW: Async Connection Builder")
     print("-" * 50)
@@ -215,7 +209,7 @@ async def async_builder_new():
     await conn.close()
 
 
-def upgrade_checklist():
+def upgrade_checklist() -> None:
     """Print upgrade checklist."""
     print("\n" + "=" * 50)
     print("UPGRADE CHECKLIST")
@@ -234,7 +228,7 @@ def upgrade_checklist():
         print(f"{i}. [ ] {item}")
 
 
-async def main():
+async def main() -> None:
     """Run all migration examples."""
     print("Migration Guide: v0.2.x → v0.3.0")
     print("=" * 50)

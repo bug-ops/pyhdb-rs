@@ -42,6 +42,9 @@ dev = [
     "polars>=1.0",
     "pandas>=2.0",
     "pyarrow>=22.0",
+    "nbqa>=1.9",
+    "pandas-stubs>=2.0",
+    "pyarrow-stubs>=20.0,<26",
 ]
 bench = [
     "maturin>=1.11,<2",

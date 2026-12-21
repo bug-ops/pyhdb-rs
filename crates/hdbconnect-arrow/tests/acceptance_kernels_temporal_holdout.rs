@@ -9,7 +9,10 @@ mod kernels_temporal;
 use hdbconnect_arrow::formal::{
     CivilDate, TemporalError, days_from_civil, parse_date, parse_datetime, parse_time,
 };
-use kernels_temporal::{JULIAN_ONLY_LEAP_YEARS, civil_strategy, exact_nanos, month_len, ref_days};
+use kernels_temporal::{
+    JULIAN_ONLY_LEAP_YEARS, civil_strategy, exact_nanos, month_len, ref_days, ref_hybrid_days,
+    ref_julian_days,
+};
 use proptest::prelude::*;
 
 const MALFORMED: TemporalError = TemporalError::Malformed;
@@ -18,11 +21,11 @@ const INVALID_TIME: TemporalError = TemporalError::InvalidTime;
 const OUT_OF_RANGE: TemporalError = TemporalError::OutOfRange;
 
 #[test]
-fn test_parse_date_every_julian_only_leap_day_is_invalid_date() {
+fn test_parse_date_every_julian_only_leap_day_is_a_julian_label() {
     for year in JULIAN_ONLY_LEAP_YEARS {
         assert_eq!(
-            parse_date(&format!("{year:04}-02-29")),
-            Err(INVALID_DATE),
+            parse_date(&format!("{year:04}-02-29")).map(i64::from),
+            Ok(ref_julian_days(year, 2, 29)),
             "{year}"
         );
         assert!(parse_date(&format!("{year:04}-02-28")).is_ok(), "{year}");
@@ -88,14 +91,15 @@ fn parse_date_as_i64(text: &str) -> Result<i64, TemporalError> {
 }
 
 #[test]
-fn test_parse_date_every_day_of_the_supported_range_matches_the_running_day_count() {
-    let mut expected = -719_162_i32;
-    let mut text = String::with_capacity(10);
-    for year in 1_u16..=9999 {
+fn test_parse_date_every_gregorian_label_matches_the_running_day_count() {
+    let mut expected = -141_427_i32;
+    for year in 1582_u16..=9999 {
         for month in 1_u8..=12 {
             for day in 1..=month_len(year, month) {
-                text.clear();
-                text = format!("{year:04}-{month:02}-{day:02}");
+                if (year, month, day) < (1582, 10, 15) {
+                    continue;
+                }
+                let text = format!("{year:04}-{month:02}-{day:02}");
                 assert_eq!(parse_date(&text), Ok(expected), "{text}");
                 assert_eq!(
                     CivilDate::new(year, month, day).map(days_from_civil),
@@ -107,6 +111,32 @@ fn test_parse_date_every_day_of_the_supported_range_matches_the_running_day_coun
         }
     }
     assert_eq!(expected, 2_932_897);
+}
+
+#[test]
+fn test_parse_date_every_julian_label_matches_the_running_day_count_and_saturates() {
+    let mut running = -719_164_i32;
+    for year in 1_u16..=1582 {
+        for month in 1_u8..=12 {
+            let length = match month {
+                2 if year.is_multiple_of(4) => 29,
+                _ => month_len(1, month),
+            };
+            for day in 1..=length {
+                if (year, month, day) > (1582, 10, 4) {
+                    continue;
+                }
+                let text = format!("{year:04}-{month:02}-{day:02}");
+                assert_eq!(parse_date(&text), Ok(running.max(-719_162)), "{text}");
+                assert_eq!(
+                    i64::from(running.max(-719_162)),
+                    ref_hybrid_days(year, month, day)
+                );
+                running += 1;
+            }
+        }
+    }
+    assert_eq!(running, -141_427);
 }
 
 proptest! {

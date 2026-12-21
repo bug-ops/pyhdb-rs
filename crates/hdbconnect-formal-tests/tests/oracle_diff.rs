@@ -10,12 +10,14 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use hdbconnect_formal_tests::oracle::{Oracle, OracleError};
 use hdbconnect_formal_tests::rust_side::evaluate;
 use hdbconnect_formal_tests::strategy::{
-    column, convert_request, edge_mantissas, rescale_request, round_request, scale_diff_edges,
-    target_scale, temporal_edges, temporal_request,
+    column, convert_request, decimal_text_edges, driver_encode_request, edge_mantissas,
+    fit_fixed_request, fit_floating_request, parse_decimal_request, rescale_request, round_request,
+    scale_diff_edges, shortened_request, target_scale, temporal_edges, temporal_request,
 };
+use hdbconnect_formal_tests::upstream_render::{DAYDATE_RAW_MAX, render_daydate};
 use hdbconnect_formal_tests::wire::{
     ConvertInput, Request, RescaleInput, RescaleKernel, RoundInput, Rounding, TemporalInput,
-    TemporalKind,
+    TemporalKind, TextInput,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{FileFailurePersistence, TestRunner};
@@ -79,6 +81,36 @@ proptest! {
     #[test]
     #[ignore = "needs the Lean oracle: run `mise run formal:diff`"]
     fn parse_temporal_matches_oracle(request in temporal_request()) {
+        agree(&request)?;
+    }
+
+    #[test]
+    #[ignore = "needs the Lean oracle: run `mise run formal:diff`"]
+    fn parse_decimal_matches_oracle(request in parse_decimal_request()) {
+        agree(&request)?;
+    }
+
+    #[test]
+    #[ignore = "needs the Lean oracle: run `mise run formal:diff`"]
+    fn shortened_matches_oracle(request in shortened_request()) {
+        agree(&request)?;
+    }
+
+    #[test]
+    #[ignore = "needs the Lean oracle: run `mise run formal:diff`"]
+    fn fit_floating_matches_oracle(request in fit_floating_request()) {
+        agree(&request)?;
+    }
+
+    #[test]
+    #[ignore = "needs the Lean oracle: run `mise run formal:diff`"]
+    fn fit_fixed_matches_oracle(request in fit_fixed_request()) {
+        agree(&request)?;
+    }
+
+    #[test]
+    #[ignore = "needs the Lean oracle: run `mise run formal:diff`"]
+    fn driver_encode_matches_oracle(request in driver_encode_request()) {
         agree(&request)?;
     }
 }
@@ -170,5 +202,49 @@ fn every_temporal_edge_matches_oracle() {
         for text in temporal_edges(kind) {
             check(&Request::ParseTemporal(TemporalInput { kind, text }));
         }
+    }
+}
+
+#[test]
+#[ignore = "needs the Lean oracle: run `mise run formal:diff`"]
+fn every_decimal_text_edge_matches_oracle() {
+    for text in decimal_text_edges() {
+        for request in [
+            Request::ParseDecimal(TextInput { text: text.clone() }),
+            Request::Shortened(TextInput { text }),
+        ] {
+            check(&request);
+        }
+    }
+}
+
+/// Raw values per oracle round of the exhaustive `DAYDATE` comparison.
+const DAYDATE_CHUNK: i32 = 65_536;
+
+/// Every raw `DAYDATE`, 0 to 3 652 061, rendered as `hdbconnect` renders it and parsed by
+/// both implementations; raw 0 to 2 saturate to 0001-01-01 in both.
+#[test]
+#[ignore = "needs the Lean oracle: run `mise run formal:diff`"]
+fn every_daydate_label_matches_oracle() {
+    let mut first = 0_i32;
+    while first <= DAYDATE_RAW_MAX {
+        let last = first.saturating_add(DAYDATE_CHUNK - 1).min(DAYDATE_RAW_MAX);
+        let requests: Vec<Request> = (first..=last)
+            .map(|raw| {
+                Request::ParseTemporal(TemporalInput {
+                    kind: TemporalKind::Date,
+                    text: render_daydate(raw),
+                })
+            })
+            .collect();
+        let lean = oracle()
+            .evaluate_batch(&requests)
+            .unwrap_or_else(|error| panic!("{error} in raw {first}..={last}"));
+        assert_eq!(lean.len(), requests.len());
+        for ((raw, request), lean) in (first..=last).zip(&requests).zip(lean) {
+            let rust = evaluate(request).expect("a date text is a valid request");
+            assert_eq!(rust, lean, "raw {raw}, text {request:?}");
+        }
+        first = last + 1;
     }
 }

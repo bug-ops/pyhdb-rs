@@ -69,3 +69,4 @@ pub use types::conversion::TypeCategory;
 pub use types::decimal_parameter::{DecimalBindError, DecimalFit, DecimalParameter};
 pub use types::float_parameter::float_text_overflows;
 pub use types::hana::{DecimalPrecision, DecimalRounding, DecimalScale, FloatingDecimalType};
+pub use types::hana_date::{HanaDate, TemporalError};

@@ -1,0 +1,10 @@
+event: formal_statements_proposed
+id: evt-2026-12-21T14-05-27Z-formal_statements_proposed
+created: "2026-12-21T14:05:27Z"
+package: Hdb
+commit: "8f69b3a44869a578c220ee3d2fe4cbef04546d3b"
+dirty: true
+produced_by: sdd-orchestrator
+requirements: [FR-009-005]
+statement_files: [Hdb/Model/DecimalParameter.lean]
+statements_sha256: "249929c90297313e6be0a08de9bfe8faafa24ba45db4f0bd2d321f54b160a4d3"

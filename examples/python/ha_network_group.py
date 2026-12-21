@@ -6,12 +6,11 @@ Demonstrates network group usage for HANA HA and Scale-Out deployments.
 import asyncio
 
 import polars as pl
-
 from pyhdb_rs import ConnectionBuilder, TlsConfig
 from pyhdb_rs.aio import AsyncConnectionBuilder, ConnectionPoolBuilder
 
 
-def sync_ha_connection():
+def sync_ha_connection() -> None:
     """Connect to HA cluster with network group."""
     print("Sync HA Connection with Network Group")
     print("-" * 50)
@@ -41,7 +40,7 @@ def sync_ha_connection():
         conn.close()
 
 
-async def async_ha_connection():
+async def async_ha_connection() -> None:
     """Async connection to HA cluster."""
     print("\nAsync HA Connection")
     print("-" * 50)
@@ -64,7 +63,7 @@ async def async_ha_connection():
         await conn.close()
 
 
-async def pool_with_network_group():
+async def pool_with_network_group() -> None:
     """Connection pool for HA deployment."""
     print("\nConnection Pool with Network Group")
     print("-" * 50)
@@ -93,7 +92,7 @@ async def pool_with_network_group():
     print(f"\nPool: {status.size} connections, {status.available} available")
 
 
-def scale_out_connection():
+def scale_out_connection() -> None:
     """Connect to Scale-Out system with network group."""
     print("\nScale-Out Connection")
     print("-" * 50)
@@ -123,7 +122,7 @@ def scale_out_connection():
         conn.close()
 
 
-def multi_network_routing():
+def multi_network_routing() -> None:
     """Connect to different network groups for different purposes."""
     print("\nMulti-Network Routing")
     print("-" * 50)
@@ -156,15 +155,16 @@ def multi_network_routing():
         # Read from secondary
         with conn_secondary.cursor() as cur:
             cur.execute("SELECT COUNT(*) FROM logs")
-            count = cur.fetchone()[0]
-            print(f"Read from secondary network: {count} log entries")
+            if (row := cur.fetchone()) is not None:
+                count = row[0]
+                print(f"Read from secondary network: {count} log entries")
 
     finally:
         conn_primary.close()
         conn_secondary.close()
 
 
-async def failover_simulation():
+async def failover_simulation() -> None:
     """Simulate failover scenario with network groups."""
     print("\nFailover Simulation")
     print("-" * 50)
@@ -196,7 +196,7 @@ async def failover_simulation():
         print("Both primary and secondary unavailable")
 
 
-async def main():
+async def main() -> None:
     """Run all HA and network group examples."""
     print("High Availability & Network Group Examples")
     print("=" * 50)

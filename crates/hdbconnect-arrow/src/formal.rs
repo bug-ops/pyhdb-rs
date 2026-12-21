@@ -7,6 +7,10 @@
 pub use crate::kernels::decimal::{
     Inexact, rescale_i128, rescale_to_i128, rescale_to_i256, round_half_even,
 };
+pub use crate::kernels::decimal_parameter::{
+    DecimalBindError, DecimalFit, Layout, check, fit_fixed, fit_floating, shortened,
+};
 pub use crate::kernels::temporal::{
-    CivilDate, TemporalError, TimeOfDay, days_from_civil, parse_date, parse_datetime, parse_time,
+    CivilDate, TemporalError, TimeOfDay, days_from_civil, parse_date, parse_datetime,
+    parse_datetime_label, parse_time,
 };

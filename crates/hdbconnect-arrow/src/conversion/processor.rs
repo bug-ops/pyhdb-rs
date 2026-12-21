@@ -1370,7 +1370,8 @@ mod tests {
                 Some(15),
                 Some(2),
                 FloatingDecimalType::default(),
-            );
+            )
+            .unwrap();
             let schema = Arc::new(Schema::new(vec![field]));
             let mut processor = HanaBatchProcessor::with_defaults(schema).unwrap();
             for value in ["1.00", "2.50", "-9.99"] {

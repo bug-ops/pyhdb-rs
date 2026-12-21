@@ -1,50 +1,46 @@
 //! Conversion between Python and HANA types.
 
+use hdbconnect_arrow::HanaDate;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyFloat, PyInt, PyString};
+use pyo3::types::{PyBytes, PyDict};
 
 use super::cache::{get_date_cls, get_datetime_cls, get_decimal_cls, get_time_cls};
+use super::temporal::{DayTicks, NANOS_PER_TICK, ORDINAL_OF_EPOCH};
 use crate::error::PyHdbError;
 
-/// Parse ISO timestamp string to Python datetime.
+/// `datetime.date` of the day a HANA label names.
 ///
-/// Parses HANA timestamp format "YYYY-MM-DDTHH:MM:SS[.FFFFFFF]" to Python datetime.
-/// On parse failures, returns the original string rather than failing, since this
-/// is display/conversion code where partial results are acceptable.
-fn parse_timestamp_to_python<'py>(py: Python<'py>, s: &str) -> PyResult<Bound<'py, PyAny>> {
-    let datetime_cls = get_datetime_cls(py)?;
+/// HANA prints a day before 1582-10-15 on the Julian calendar; the Python date is the same
+/// day on the proleptic Gregorian one, so `1500-02-20` of HANA is `date(1500, 3, 1)`. The
+/// labels of the empty date and of the two days before 0001-01-03 read as `date(1, 1, 1)`.
+fn python_date<'py>(py: Python<'py>, label: &str) -> PyResult<Bound<'py, PyAny>> {
+    get_date_cls(py)?.call_method1("fromordinal", (day_of(label)?.days() + ORDINAL_OF_EPOCH,))
+}
 
-    // Display format: "YYYY-MM-DDTHH:MM:SS[.FFFFFFF]"
-    let parts: Vec<&str> = s.split('T').collect();
-    if parts.len() == 2 {
-        let date_parts: Vec<&str> = parts[0].split('-').collect();
-        let time_str = parts[1];
-        let (time_part, microseconds) =
-            time_str
-                .split_once('.')
-                .map_or((time_str, 0u32), |(t, frac)| {
-                    // Convert fractional seconds (up to 7 digits) to microseconds (6 digits)
-                    let padded = format!("{frac:0<6}");
-                    let micros: u32 = padded[..6].parse().unwrap_or(0);
-                    (t, micros)
-                });
-        let time_parts: Vec<&str> = time_part.split(':').collect();
+fn day_of(label: &str) -> PyResult<HanaDate> {
+    label
+        .parse::<HanaDate>()
+        .map_err(|_| PyHdbError::data("the server sent a date that cannot be read").into())
+}
 
-        if date_parts.len() == 3 && time_parts.len() == 3 {
-            // Fallback to epoch/zero values on parse failure - this is intentional
-            // rather than failing the entire conversion. Invalid dates will produce
-            // unusual but valid datetime objects (e.g., 1970-01-01 00:00:00).
-            let year: i32 = date_parts[0].parse().unwrap_or(1970);
-            let month: u32 = date_parts[1].parse().unwrap_or(1);
-            let day: u32 = date_parts[2].parse().unwrap_or(1);
-            let hour: u32 = time_parts[0].parse().unwrap_or(0);
-            let minute: u32 = time_parts[1].parse().unwrap_or(0);
-            let second: u32 = time_parts[2].parse().unwrap_or(0);
-            return datetime_cls.call1((year, month, day, hour, minute, second, microseconds));
-        }
-    }
-    // Fallback to string representation for unparseable formats
-    Ok(s.into_pyobject(py)?.clone().into_any())
+/// `datetime.datetime` of a `YYYY-MM-DDTHH:MM:SS[.FFFFFFF]` label; the date part is read as
+/// in [`python_date`] and the fraction is cut to microseconds.
+fn python_datetime<'py>(py: Python<'py>, label: &str) -> PyResult<Bound<'py, PyAny>> {
+    let unreadable = || PyHdbError::data("the server sent a timestamp that cannot be read");
+    let (date, time) = HanaDate::from_datetime_label(label).map_err(|_| unreadable())?;
+    let ticks = i64::try_from(time.as_nanos() / u128::from(NANOS_PER_TICK))
+        .ok()
+        .and_then(DayTicks::new)
+        .ok_or_else(unreadable)?;
+    let (hour, minute, second, microsecond) = ticks.clock();
+    let midnight =
+        get_datetime_cls(py)?.call_method1("fromordinal", (date.days() + ORDINAL_OF_EPOCH,))?;
+    let clock = PyDict::new(py);
+    clock.set_item("hour", hour)?;
+    clock.set_item("minute", minute)?;
+    clock.set_item("second", second)?;
+    clock.set_item("microsecond", microsecond)?;
+    midnight.call_method("replace", (), Some(&clock))
 }
 
 /// Convert a HANA value to a Python object.
@@ -71,23 +67,7 @@ pub fn hana_value_to_python<'py>(
             let s = d.to_string();
             decimal_cls.call1((s,))
         }
-        // Date: convert to Python datetime.date
-        HdbValue::DAYDATE(d) => {
-            let date_cls = get_date_cls(py)?;
-            // DayDate displays as "YYYY-MM-DD"
-            let s = d.to_string();
-            let parts: Vec<&str> = s.split('-').collect();
-            if parts.len() == 3 {
-                // Fallback to epoch date on parse failure (see parse_timestamp_to_python)
-                let year: i32 = parts[0].parse().unwrap_or(1970);
-                let month: u32 = parts[1].parse().unwrap_or(1);
-                let day: u32 = parts[2].parse().unwrap_or(1);
-                date_cls.call1((year, month, day))
-            } else {
-                // Fallback to string for non-standard formats
-                Ok(s.into_pyobject(py)?.clone().into_any())
-            }
-        }
+        HdbValue::DAYDATE(d) => python_date(py, &d.to_string()),
         // Time: convert to Python datetime.time
         HdbValue::SECONDTIME(t) => {
             let time_cls = get_time_cls(py)?;
@@ -95,7 +75,7 @@ pub fn hana_value_to_python<'py>(
             let s = t.to_string();
             let parts: Vec<&str> = s.split(':').collect();
             if parts.len() == 3 {
-                // Fallback to midnight on parse failure (see parse_timestamp_to_python)
+                // Fallback to midnight on parse failure
                 let hour: u32 = parts[0].parse().unwrap_or(0);
                 let minute: u32 = parts[1].parse().unwrap_or(0);
                 let second: u32 = parts[2].parse().unwrap_or(0);
@@ -106,8 +86,8 @@ pub fn hana_value_to_python<'py>(
             }
         }
         // Timestamp types: convert to Python datetime.datetime
-        HdbValue::LONGDATE(ts) => parse_timestamp_to_python(py, &ts.to_string()),
-        HdbValue::SECONDDATE(sd) => parse_timestamp_to_python(py, &sd.to_string()),
+        HdbValue::LONGDATE(ts) => python_datetime(py, &ts.to_string()),
+        HdbValue::SECONDDATE(sd) => python_datetime(py, &sd.to_string()),
         // LOB types: materialize and convert to Python str/bytes
         HdbValue::ASYNC_CLOB(clob) => {
             let content = crate::runtime::blocking(py, clob.clone().into_string())
@@ -132,107 +112,56 @@ pub fn hana_value_to_python<'py>(
     }
 }
 
-/// Convert a Python object to a HANA value.
-///
-/// # Errors
-///
-/// Returns error if conversion is not possible.
-pub fn python_to_hana_value(
-    obj: &Bound<'_, PyAny>,
-) -> PyResult<hdbconnect_async::HdbValue<'static>> {
-    use hdbconnect_async::HdbValue;
-
-    if obj.is_none() {
-        return Ok(HdbValue::NULL);
-    }
-
-    // Check for datetime types first (before generic checks)
-    let py = obj.py();
-
-    // Check if it's a datetime.datetime (must check before date since datetime is a subclass)
-    let datetime_cls = get_datetime_cls(py)?;
-    if obj.is_instance(&datetime_cls)? {
-        // Extract datetime components and format as ISO string for HANA
-        let year: i32 = obj.getattr("year")?.extract()?;
-        let month: u32 = obj.getattr("month")?.extract()?;
-        let day: u32 = obj.getattr("day")?.extract()?;
-        let hour: u32 = obj.getattr("hour")?.extract()?;
-        let minute: u32 = obj.getattr("minute")?.extract()?;
-        let second: u32 = obj.getattr("second")?.extract()?;
-        let microsecond: u32 = obj.getattr("microsecond")?.extract()?;
-
-        // Format as ISO timestamp string for HANA to parse
-        let ts_str = if microsecond > 0 {
-            format!(
-                "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{microsecond:06}"
-            )
-        } else {
-            format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}")
-        };
-        return Ok(HdbValue::STRING(ts_str));
-    }
-
-    // Check if it's a datetime.date
-    let date_cls = get_date_cls(py)?;
-    if obj.is_instance(&date_cls)? {
-        let year: i32 = obj.getattr("year")?.extract()?;
-        let month: u32 = obj.getattr("month")?.extract()?;
-        let day: u32 = obj.getattr("day")?.extract()?;
-        let date_str = format!("{year:04}-{month:02}-{day:02}");
-        return Ok(HdbValue::STRING(date_str));
-    }
-
-    // Check if it's a datetime.time
-    let time_cls = get_time_cls(py)?;
-    if obj.is_instance(&time_cls)? {
-        let hour: u32 = obj.getattr("hour")?.extract()?;
-        let minute: u32 = obj.getattr("minute")?.extract()?;
-        let second: u32 = obj.getattr("second")?.extract()?;
-        let time_str = format!("{hour:02}:{minute:02}:{second:02}");
-        return Ok(HdbValue::STRING(time_str));
-    }
-
-    // Check for Python Decimal
-    let decimal_cls = get_decimal_cls(py)?;
-    if obj.is_instance(&decimal_cls)? {
-        let s: String = obj.str()?.extract()?;
-        return Ok(HdbValue::STRING(s));
-    }
-
-    // Check Python type and convert
-    if let Ok(b) = obj.extract::<bool>() {
-        return Ok(HdbValue::BOOLEAN(b));
-    }
-
-    if obj.is_instance_of::<PyInt>() {
-        let v: i64 = obj.extract()?;
-        return Ok(HdbValue::BIGINT(v));
-    }
-
-    if obj.is_instance_of::<PyFloat>() {
-        let v: f64 = obj.extract()?;
-        return Ok(HdbValue::DOUBLE(v));
-    }
-
-    if obj.is_instance_of::<PyString>() {
-        let s: String = obj.extract()?;
-        return Ok(HdbValue::STRING(s));
-    }
-
-    if obj.is_instance_of::<PyBytes>() {
-        let b: Vec<u8> = obj.extract()?;
-        return Ok(HdbValue::BINARY(b));
-    }
-
-    // Unsupported type
-    Err(PyHdbError::data(format!(
-        "cannot convert Python type {} to HANA value",
-        obj.get_type().name()?
-    ))
-    .into())
-}
-
 #[cfg(test)]
 mod tests {
-    // Tests require Python runtime
+    use super::*;
+
+    fn text(value: &Bound<'_, PyAny>) -> String {
+        value.str().unwrap().extract().unwrap()
+    }
+
+    #[test]
+    fn labels_are_read_as_the_days_they_name() {
+        Python::initialize();
+        Python::attach(|py| {
+            for (label, expected) in [
+                ("2023-12-30", "2023-12-30"),
+                ("1582-10-04", "1582-10-14"),
+                ("1582-10-15", "1582-10-15"),
+                ("1500-02-20", "1500-03-01"),
+                ("1500-02-29", "1500-03-10"),
+                ("0001-01-01", "0001-01-01"),
+                ("0001-01-02", "0001-01-01"),
+                ("0001-01-03", "0001-01-01"),
+                ("0001-01-04", "0001-01-02"),
+                ("9999-12-31", "9999-12-31"),
+            ] {
+                assert_eq!(text(&python_date(py, label).unwrap()), expected, "{label}");
+            }
+            assert!(python_date(py, "1582-10-10").is_err());
+            assert!(python_date(py, "garbage").is_err());
+        });
+    }
+
+    #[test]
+    fn timestamp_labels_keep_their_time_and_cut_to_microseconds() {
+        Python::initialize();
+        Python::attach(|py| {
+            for (label, expected) in [
+                ("2023-12-30T01:02:03", "2023-12-30 01:02:03"),
+                ("2023-12-30T01:02:03.1234567", "2023-12-30 01:02:03.123456"),
+                ("1500-02-20T23:59:59.9999999", "1500-03-01 23:59:59.999999"),
+                ("0001-01-02T00:00:01", "0001-01-01 00:00:01"),
+            ] {
+                assert_eq!(
+                    text(&python_datetime(py, label).unwrap()),
+                    expected,
+                    "{label}"
+                );
+            }
+            for bad in ["2023-12-30", "2023-12-30T25:00:00", "2023-12-30T01:02"] {
+                assert!(python_datetime(py, bad).is_err(), "{bad}");
+            }
+        });
+    }
 }

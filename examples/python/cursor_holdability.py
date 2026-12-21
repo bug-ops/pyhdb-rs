@@ -4,10 +4,12 @@ Demonstrates how to control cursor behavior across transaction
 boundaries using CursorHoldability.
 """
 
+from typing import Any
+
 from pyhdb_rs import ConnectionBuilder, CursorHoldability
 
 
-def example_none():
+def example_none() -> None:
     """Default behavior - cursor closed on commit and rollback."""
     print("CursorHoldability.None (default)")
     print("-" * 50)
@@ -34,14 +36,14 @@ def example_none():
             try:
                 more_rows = cur.fetchmany(50)
                 print(f"Fetched {len(more_rows)} more rows")
-            except Exception as e:
-                print(f"Expected error: Cursor closed after commit")
+            except Exception:
+                print("Expected error: Cursor closed after commit")
 
     finally:
         conn.close()
 
 
-def example_commit():
+def example_commit() -> None:
     """Cursor held across commits, closed on rollback."""
     print("\nCursorHoldability.Commit")
     print("-" * 50)
@@ -72,15 +74,15 @@ def example_commit():
 
             # This will fail - cursor is closed after rollback
             try:
-                even_more = cur.fetchmany(50)
-            except Exception as e:
+                cur.fetchmany(50)
+            except Exception:
                 print("Expected error: Cursor closed after rollback")
 
     finally:
         conn.close()
 
 
-def example_rollback():
+def example_rollback() -> None:
     """Cursor held across rollbacks, closed on commit."""
     print("\nCursorHoldability.Rollback")
     print("-" * 50)
@@ -111,7 +113,7 @@ def example_rollback():
         conn.close()
 
 
-def example_commit_and_rollback():
+def example_commit_and_rollback() -> None:
     """Cursor held across both commits and rollbacks."""
     print("\nCursorHoldability.CommitAndRollback")
     print("-" * 50)
@@ -152,7 +154,7 @@ def example_commit_and_rollback():
         conn.close()
 
 
-def example_large_result_set():
+def example_large_result_set() -> None:
     """Process large result set with intermediate commits."""
     print("\nLarge Result Set with Intermediate Commits")
     print("-" * 50)
@@ -196,13 +198,13 @@ def example_large_result_set():
         conn.close()
 
 
-def process_batch(rows):
+def process_batch(rows: list[tuple[Any, ...]]) -> None:
     """Placeholder for batch processing logic."""
     # Process the batch of rows
     pass
 
 
-def main():
+def main() -> None:
     """Run all cursor holdability examples."""
     print("Cursor Holdability Examples")
     print("=" * 50)

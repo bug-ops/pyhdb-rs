@@ -11,79 +11,10 @@
 //! Parsing a number costs the driver time quadratic in its length, so long text is first
 //! shortened in one pass, and the driver is handed the short form.
 
-use std::borrow::Cow;
-use std::ops::RangeInclusive;
-use std::str::FromStr;
-
-use bigdecimal::{BigDecimal, ToPrimitive, Zero};
 use hdbconnect_async::TypeId;
 
-/// Exponents of the wire format of a floating `DECIMAL`.
-const EXPONENTS: RangeInclusive<i128> = -6143..=6144;
-/// Bits of its mantissa; the driver drops the digits that do not fit.
-const MANTISSA_BITS: u64 = 113;
-/// The driver writes the exponent over the highest of them, so only these arrive (#390).
-const INTACT_BITS: u64 = 112;
-/// Most digits a mantissa of `MANTISSA_BITS` has.
-const MANTISSA_DIGITS: u64 = 35;
-/// Digits of `i128::MAX`.
-const FIXED_DIGITS: i128 = 39;
-/// Longest text handed on as it is.
-const PLAIN_LENGTH: usize = 64;
-/// Digits kept of longer text: more than either layout can send.
-const KEPT_DIGITS: usize = 40;
-
-/// Why a value must not be bound to a `DECIMAL` parameter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("{}", self.reason())]
-#[non_exhaustive]
-pub enum DecimalBindError {
-    /// The text is not a finite number.
-    NotANumber,
-    /// The number does not fit the wire format of the parameter.
-    OutOfRange,
-    /// The driver would not truncate the number, yet send another one.
-    Corrupted,
-}
-
-impl DecimalBindError {
-    /// The message of the error, for callers that keep static reasons.
-    #[must_use]
-    pub const fn reason(self) -> &'static str {
-        match self {
-            Self::NotANumber => "value is not a number a DECIMAL parameter can hold",
-            Self::OutOfRange => "number is out of range for the DECIMAL parameter",
-            Self::Corrupted => {
-                "the driver would send a different number for these digits to the DECIMAL parameter"
-            }
-        }
-    }
-}
-
-/// What to bind for an accepted value.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum DecimalFit {
-    /// The text itself.
-    AsIs,
-    /// `"0"`: a zero, or a number cut off to zero at the scale of the parameter, whose
-    /// own text the driver may be unable to encode.
-    Zero,
-    /// This shorter text: the number without the digits that do not arrive.
-    Shortened(String),
-}
-
-impl DecimalFit {
-    /// The text to bind instead of the checked one, `None` to bind that one.
-    #[must_use]
-    pub fn replacement(self) -> Option<String> {
-        match self {
-            Self::AsIs => None,
-            Self::Zero => Some("0".to_owned()),
-            Self::Shortened(text) => Some(text),
-        }
-    }
-}
+pub use crate::kernels::decimal_parameter::{DecimalBindError, DecimalFit};
+use crate::kernels::decimal_parameter::{Layout, check};
 
 /// A parameter of one of the `DECIMAL` types of a prepared statement.
 ///
@@ -111,17 +42,6 @@ impl DecimalFit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DecimalParameter(Layout);
 
-/// How the driver encodes a number for a parameter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Layout {
-    Floating,
-    /// An integer of at most `max` in magnitude, counting units of `10^-scale`.
-    Fixed {
-        max: i128,
-        scale: i16,
-    },
-}
-
 impl DecimalParameter {
     /// The parameter described by `type_id` and `scale`, `None` if it is no `DECIMAL`.
     #[must_use]
@@ -143,162 +63,19 @@ impl DecimalParameter {
     /// [`DecimalBindError`] if the driver cannot send this number, apart from the
     /// truncation to the precision of the parameter that it always applies.
     pub fn check(self, text: &str) -> Result<DecimalFit, DecimalBindError> {
-        let short = shortened(text).ok_or(DecimalBindError::NotANumber)?;
-        let number = BigDecimal::from_str(&short).map_err(|_| DecimalBindError::NotANumber)?;
-        let fit = match self.0 {
-            Layout::Floating => fit_floating(&number),
-            Layout::Fixed { max, scale } => fit_fixed(&number, max, scale),
-        }?;
-        Ok(match (fit, short) {
-            (DecimalFit::AsIs, Cow::Owned(short)) => DecimalFit::Shortened(short),
-            (fit, _) => fit,
-        })
+        check(self.0, text)
     }
-}
-
-/// `text` if it is short, else a short number that every layout treats the same.
-///
-/// Accepts what `BigDecimal` parses; `None` for long text that is no such number.
-fn shortened(text: &str) -> Option<Cow<'_, str>> {
-    if text.len() <= PLAIN_LENGTH {
-        return Some(Cow::Borrowed(text));
-    }
-    let (base, exponent) = match text.split_once(['e', 'E']) {
-        Some((base, exponent)) => (base, exponent.parse::<i128>().ok()?),
-        None => (text, 0),
-    };
-    let (sign, base) = base.strip_prefix('-').map_or_else(
-        || ("", base.strip_prefix('+').unwrap_or(base)),
-        |rest| ("-", rest),
-    );
-
-    let mut kept = String::with_capacity(KEPT_DIGITS + 1);
-    let (mut point, mut digits) = (false, false);
-    // Digits after the point, significant digits, and those up to the last non-zero one.
-    let (mut fraction, mut significant, mut used) = (0_i128, 0_usize, 0_usize);
-    for byte in base.bytes() {
-        match byte {
-            b'0'..=b'9' => {
-                digits = true;
-                fraction += i128::from(point);
-                if significant == 0 && byte == b'0' {
-                    continue;
-                }
-                significant += 1;
-                if byte != b'0' {
-                    used = significant;
-                }
-                if kept.len() < KEPT_DIGITS {
-                    kept.push(char::from(byte));
-                }
-            }
-            b'_' if digits => {}
-            b'.' if !point => point = true,
-            _ => return None,
-        }
-    }
-    let scale = i64::try_from(fraction.checked_sub(exponent)?).ok()?;
-    if !digits {
-        return None;
-    }
-    if used == 0 {
-        return Some(Cow::Owned(format!("0e{}", -i128::from(scale))));
-    }
-    kept.truncate(used);
-    let mut cut = significant - kept.len();
-    if used > KEPT_DIGITS {
-        // Stands for the non-zero digits left out, so that they still count as dropped.
-        kept.push('1');
-        cut -= 1;
-    }
-    let exponent = i128::try_from(cut).ok()? - i128::from(scale);
-    Some(Cow::Owned(format!("{sign}{kept}e{exponent}")))
-}
-
-fn fit_floating(number: &BigDecimal) -> Result<DecimalFit, DecimalBindError> {
-    let scale = i128::from(number.fractional_digit_count());
-    if number.is_zero() {
-        return Ok(if EXPONENTS.contains(&-scale) {
-            DecimalFit::AsIs
-        } else {
-            DecimalFit::Zero
-        });
-    }
-    // The exponent of the leading digit; the wire exponent is at most 34 below it.
-    let leading = i128::from(number.digits()) - 1 - scale;
-    let reachable = *EXPONENTS.start()..=*EXPONENTS.end() + i128::from(MANTISSA_DIGITS);
-    if !reachable.contains(&leading) {
-        return Err(DecimalBindError::OutOfRange);
-    }
-    let number = number.normalized();
-    let excess = number.digits().saturating_sub(MANTISSA_DIGITS);
-    let mut scale = number.fractional_digit_count()
-        - i64::try_from(excess).map_err(|_| DecimalBindError::OutOfRange)?;
-    let mut mantissa = number.with_scale(scale).as_bigint_and_exponent().0;
-    while mantissa.bits() > MANTISSA_BITS {
-        scale -= 1;
-        mantissa = number.with_scale(scale).as_bigint_and_exponent().0;
-    }
-    let in_range = |scale: i64| EXPONENTS.contains(&-i128::from(scale));
-    // A normalized number ends in no zero, so every digit the driver drops changes it.
-    let cut = scale < number.fractional_digit_count();
-    if mantissa.bits() > INTACT_BITS {
-        if !cut {
-            return Err(if in_range(scale) {
-                DecimalBindError::Corrupted
-            } else {
-                DecimalBindError::OutOfRange
-            });
-        }
-        scale -= 1;
-        mantissa = number.with_scale(scale).as_bigint_and_exponent().0;
-    } else if !cut {
-        return if in_range(scale) {
-            Ok(DecimalFit::AsIs)
-        } else {
-            Err(DecimalBindError::OutOfRange)
-        };
-    }
-    // The driver strips trailing zeros before it checks the exponent.
-    let short = BigDecimal::new(mantissa, scale).normalized();
-    if !in_range(short.fractional_digit_count()) {
-        return Err(DecimalBindError::OutOfRange);
-    }
-    let (mantissa, scale) = short.into_bigint_and_exponent();
-    Ok(DecimalFit::Shortened(format!(
-        "{mantissa}e{}",
-        -i128::from(scale)
-    )))
-}
-
-fn fit_fixed(number: &BigDecimal, max: i128, scale: i16) -> Result<DecimalFit, DecimalBindError> {
-    if number.is_zero() {
-        return Ok(DecimalFit::AsIs);
-    }
-    // Checked first: rescaling computes a power of ten as large as the exponent.
-    let digits = i128::from(number.digits()) + i128::from(scale)
-        - i128::from(number.fractional_digit_count());
-    if digits > FIXED_DIGITS {
-        return Err(DecimalBindError::OutOfRange);
-    }
-    if digits <= 0 {
-        return Ok(DecimalFit::Zero);
-    }
-    number
-        .with_scale(i64::from(scale))
-        .as_bigint_and_exponent()
-        .0
-        .to_i128()
-        .filter(|units| (-max - 1..=max).contains(units))
-        .map(|_| DecimalFit::AsIs)
-        .ok_or(DecimalBindError::OutOfRange)
 }
 
 #[cfg(test)]
 mod tests {
     use std::assert_matches;
+    use std::str::FromStr;
+
+    use bigdecimal::BigDecimal;
 
     use super::*;
+    use crate::kernels::decimal_parameter::PLAIN_LENGTH;
 
     const FLOATING: DecimalParameter = DecimalParameter(Layout::Floating);
 
@@ -459,6 +236,60 @@ mod tests {
             format!("_{zeros}"),
             format!("-+{zeros}"),
             format!("{zeros}e"),
+        ] {
+            assert_eq!(
+                fit(FLOATING, &text),
+                Err(DecimalBindError::NotANumber),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_huge_exponent_is_out_of_range_with_or_without_shortening() {
+        let exponent = format!("e{}", i64::MAX);
+        let short = format!("1{exponent}");
+        let long = format!("1{}{exponent}", "7".repeat(80));
+        for parameter in [FLOATING, fixed(TypeId::FIXED16, 0)] {
+            for text in [&short, &long] {
+                assert_eq!(
+                    fit(parameter, text),
+                    Err(DecimalBindError::OutOfRange),
+                    "{parameter:?} {text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_sign_after_a_leading_point_is_read_as_by_bigdecimal() {
+        for sign in ["+", "-"] {
+            let text = format!(".{sign}{}", "5".repeat(70));
+            let Ok(DecimalFit::Shortened(short)) = fit(FLOATING, &text) else {
+                panic!("{text}");
+            };
+            let long = BigDecimal::from_str(&text).unwrap();
+            assert_eq!(
+                BigDecimal::from_str(&short).unwrap().with_scale(10),
+                long.with_scale(10)
+            );
+            assert_eq!(fit(FLOATING, &format!(".{sign}5")), Ok(DecimalFit::AsIs));
+        }
+        let zeros = format!(".+{}", "0".repeat(70));
+        assert_eq!(
+            fit(FLOATING, &zeros),
+            Ok(DecimalFit::Shortened("0e-71".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_second_or_misplaced_sign_is_not_a_number() {
+        let digits = "5".repeat(70);
+        for text in [
+            format!("+.+{digits}"),
+            format!(".++{digits}"),
+            format!(".+_{digits}"),
+            format!("-.-{digits}"),
         ] {
             assert_eq!(
                 fit(FLOATING, &text),

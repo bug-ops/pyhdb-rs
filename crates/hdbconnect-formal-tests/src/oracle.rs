@@ -106,13 +106,51 @@ impl Oracle {
     ///
     /// Any [`OracleError`]; [`OracleError::Reported`] means the oracle refused the input.
     pub fn evaluate(&mut self, request: &Request) -> Result<Outcome, OracleError> {
+        self.send(request)?;
+        self.flush()?;
+        self.receive()
+    }
+
+    /// Sends up to [`BATCH_LIMIT`] requests before it reads their answers, which keeps both
+    /// pipes below their capacity and avoids one round trip per request.
+    ///
+    /// # Errors
+    ///
+    /// The first [`OracleError`]; answers after it are not read.
+    pub fn evaluate_batch(&mut self, requests: &[Request]) -> Result<Vec<Outcome>, OracleError> {
+        let mut outcomes = Vec::with_capacity(requests.len());
+        for chunk in requests.chunks(BATCH_LIMIT) {
+            for request in chunk {
+                self.send(request)?;
+            }
+            self.flush()?;
+            for _ in chunk {
+                outcomes.push(self.receive()?);
+            }
+        }
+        Ok(outcomes)
+    }
+
+    fn send(&mut self, request: &Request) -> Result<(), OracleError> {
         let line = serde_json::to_string(request)?;
         let stdin = self
             .stdin
             .as_mut()
             .ok_or_else(|| io::Error::other("the oracle input is already closed"))?;
         writeln!(stdin, "{line}")?;
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), OracleError> {
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| io::Error::other("the oracle input is already closed"))?;
         stdin.flush()?;
+        Ok(())
+    }
+
+    fn receive(&mut self) -> Result<Outcome, OracleError> {
         let mut answer = String::new();
         if self.stdout.read_line(&mut answer)? == 0 {
             let status = self.child.try_wait()?;
@@ -132,6 +170,10 @@ impl Oracle {
         }
     }
 }
+
+/// Requests sent before their answers are read: 256 lines of about 100 bytes stay below
+/// the smallest pipe buffer in either direction.
+pub const BATCH_LIMIT: usize = 256;
 
 /// How long a closed oracle may take to exit before it is killed.
 const EXIT_TIMEOUT: Duration = Duration::from_secs(5);

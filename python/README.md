@@ -185,6 +185,22 @@ Date and time values follow these rules:
 
 - A timezone-aware `datetime` is converted to UTC, because HANA timestamps carry no zone.
 - A `time` with microseconds or `tzinfo` raises `DataError`.
+- `date` and `datetime` values bound to `DAYDATE`, `SECONDDATE` and `LONGDATE` parameters are sent as the raw day, second or 100 ns tick numbers HANA stores, not as text.
+- A `datetime` bound to a `DAYDATE` parameter keeps its date part. A fraction of a second is cut off when the value is bound to `SECONDDATE`.
+- Bound to a character parameter (including `CLOB` and `NCLOB`), a date or datetime is sent as ISO text, as `datetime.isoformat` writes it: no fraction when it is zero, 6 digits for whole microseconds (`2025-01-31T10:00:00.500000`). Only a sub-microsecond Arrow value gets 7 digits.
+- A `datetime` bound to a `SECONDTIME` parameter binds its time of day as raw seconds; the fraction is cut off. A `date` bound to `SECONDTIME` raises `DataError`.
+- Any other parameter type raises `DataError` (`parameter N: a date cannot be bound to a X parameter`).
+
+### Dates before 1583
+
+HANA counts days in a hybrid calendar: labels up to `1582-10-04` are Julian, labels from `1582-10-15` are Gregorian, and the days in between do not exist. `pyhdb_rs` reads and writes the same numbers HANA stores:
+
+- `fetchone` and the other fetch methods return the date that HANA shows. A label HANA displays as `1500-02-20` (Julian) comes back as the Python date `1500-03-01` (proleptic Gregorian) for the same day.
+- Binding writes the raw day number of the Python date. `date(1, 1, 1)` is stored as raw day 3, and HANA shows it as `'0001-01-03'`. A SQL comparison with `'0001-01-01'` therefore does not match rows written by `pyhdb_rs`; compare with the label HANA shows, or bind a Python `date` instead of a text literal.
+- An empty `DAYDATE` (raw 0 to 2) reads back as `date(1, 1, 1)`.
+- Dates after `1582-10-15` are not affected.
+
+**Note:** these pre-1583 semantics follow the hdbconnect driver source. They are not yet verified against a live SAP HANA (#354).
 
 In `executemany`, a `DataError` or `ProgrammingError` raised while a row is added to the batch names that row (`row N: ...`).
 

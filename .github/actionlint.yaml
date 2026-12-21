@@ -2,8 +2,3 @@ self-hosted-runner:
   # Hosted image missing from the label list of actionlint 1.7.12.
   labels:
     - ubuntu-26.04
-paths:
-  # Pre-existing shellcheck findings in the release workflow, which this change does not touch.
-  .github/workflows/release.yml:
-    ignore:
-      - 'shellcheck reported issue in this script'

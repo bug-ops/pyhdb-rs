@@ -49,7 +49,8 @@ mod user_context;
 
 pub use claims::{AuthenticatedUser, CustomClaims, JwtClaims, OneOrMany, StandardClaims};
 pub use config::{
-    AuthConfig, AuthMode, JwtConfig, RbacConfig, SchemaMappingStrategy, TenantConfig,
+    AuthConfig, AuthMode, Issuer, JwtConfig, RbacConfig, SchemaMappingStrategy, SignaturePolicy,
+    TenantConfig,
 };
 pub use error::{AuthError, Result};
 pub use jwks::{JwkSet, JwksCache, JwksRefreshTask};

@@ -1,0 +1,10 @@
+event: formal_candidates_marked
+id: evt-2026-12-21T11-43-32Z-formal_candidates_marked
+created: "2026-12-21T11:43:32Z"
+package: Hdb
+commit: "8f69b3a44869a578c220ee3d2fe4cbef04546d3b"
+dirty: true
+produced_by: sdd-orchestrator
+requirements: [FR-009-005, FR-009-006, FR-009-007]
+spec: specs/009-formal-numeric-kernels/spec.md
+statements_sha256: c8550549ea8c923bb860716ca7be68be7f8bf91df07ff9cf1adf6f81a68e82db

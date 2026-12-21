@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use super::claims::AuthenticatedUser;
-use super::config::JwtConfig;
+use super::config::{Issuer, JwtConfig, SignaturePolicy};
 use super::error::{AuthError, Result};
 use super::jwt::JwtValidator;
 use crate::Cause;
@@ -99,16 +99,15 @@ impl OidcConfig {
     /// Convert to `JwtConfig` for use with `JwtValidator`
     #[must_use]
     pub fn to_jwt_config(&self) -> JwtConfig {
-        let issuer = self.issuer_url.url().clone();
-
         JwtConfig {
-            issuer,
+            issuer: Issuer::from_issuer_url(&self.issuer_url),
             audience: self.audience.clone(),
             jwks_uri: None,
             clock_skew: self.clock_skew,
             hs_secret: None,
             jwks_cache_ttl: Duration::from_hours(1),
             jwks_refresh_interval: Duration::from_mins(5),
+            signature_policy: SignaturePolicy::AnySupported,
         }
     }
 }
@@ -450,13 +449,22 @@ mod tests {
     }
 
     #[test]
+    fn to_jwt_config_keeps_the_trailing_slash() {
+        let config = OidcConfig::new("https://tenant.example.com/", "client").unwrap();
+        assert_eq!(
+            config.to_jwt_config().issuer.as_str(),
+            "https://tenant.example.com/"
+        );
+    }
+
+    #[test]
     fn test_oidc_config_to_jwt_config() {
         let config = OidcConfig::new("https://auth.example.com", "my-client-id")
             .unwrap()
             .with_audience(vec!["api".to_string()]);
 
         let jwt_config = config.to_jwt_config();
-        assert_eq!(jwt_config.issuer.as_str(), "https://auth.example.com/");
+        assert_eq!(jwt_config.issuer.as_str(), "https://auth.example.com");
         assert_eq!(jwt_config.audience, vec!["api"]);
     }
 }

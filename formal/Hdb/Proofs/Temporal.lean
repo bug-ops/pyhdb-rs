@@ -121,11 +121,213 @@ theorem scanDatetime_inv {cs : List Char} {y m d h mi s : Nat} {f : Option Nat}
   refine ⟨hy, hm, hd, hh, hmi, hs', hf, ?_⟩
   rw [hdc, expectChar_inv h2, htc, hfc]
 
-/-- A rendered date parses to its day count. -/
-theorem parseDate_render (d : CivilDate) : parseDate (renderIsoDate d) = .ok (refDays d) := by
-  have h := scanDate_render d []
-  rw [List.append_nil] at h
-  simp only [parseDate, h, ofNat_self, Hdb.Proofs.daysFromCivilCorrect d]
+
+/-- A running total `P` that adds `len (n + 1)` at each step does not decrease. -/
+theorem total_mono {len P : Nat → Nat} (hP : ∀ n, P (n + 1) = P n + len (n + 1)) {a b : Nat}
+    (h : a ≤ b) : P a ≤ P b := by
+  obtain ⟨c, rfl⟩ := Nat.exists_eq_add_of_le h
+  induction c with
+  | zero => exact Nat.le_refl _
+  | succ c ih =>
+    have := hP (a + c)
+    rw [← Nat.add_assoc, this]
+    have := ih (Nat.le_add_right a c)
+    omega
+
+/-- The walk over the years ends in the year holding day `k`, and keeps the running total. -/
+theorem yearScan_spec {len P : Nat → Nat} (hP : ∀ n, P (n + 1) = P n + len (n + 1)) :
+    ∀ (fuel y k : Nat), 1 ≤ y → P (y - 1) + k < P (y - 1 + fuel) →
+      y ≤ (yearScan len fuel y k).1 ∧ (yearScan len fuel y k).1 < y + fuel ∧
+      (yearScan len fuel y k).2 < len (yearScan len fuel y k).1 ∧
+      P ((yearScan len fuel y k).1 - 1) + (yearScan len fuel y k).2 = P (y - 1) + k := by
+  intro fuel
+  induction fuel with
+  | zero => intro y k _ h; simp only [Nat.add_zero] at h; exfalso; omega
+  | succ fuel ih =>
+    intro y k hy h
+    obtain ⟨y', rfl⟩ : ∃ y', y = y' + 1 := ⟨y - 1, by omega⟩
+    have hs := hP y'
+    have e1 : y' + 1 - 1 = y' := by omega
+    have e2 : y' + (fuel + 1) = y' + 1 + fuel := by omega
+    rw [e1, e2] at h
+    rw [e1]
+    unfold yearScan
+    by_cases hk : k < len (y' + 1)
+    · simp only [hk, ↓reduceIte]
+      exact ⟨Nat.le_refl _, by omega, trivial, by rw [e1]⟩
+    · simp only [hk, ↓reduceIte]
+      have e3 : y' + 1 + 1 - 1 = y' + 1 := by omega
+      have h2 : P (y' + 1 + 1 - 1) + (k - len (y' + 1)) < P (y' + 1 + 1 - 1 + fuel) := by
+        rw [e3]
+        omega
+      obtain ⟨a, b, c, d⟩ := ih (y' + 1 + 1) (k - len (y' + 1)) (by omega) h2
+      rw [e3] at d
+      refine ⟨by omega, by omega, c, ?_⟩
+      rw [d]
+      omega
+
+/-- The month walk is the year walk. -/
+theorem monthScan_eq (len : Nat → Nat) :
+    ∀ fuel m k, monthScan len fuel m k = yearScan len fuel m k := by
+  intro fuel
+  induction fuel with
+  | zero => intro m k; rfl
+  | succ fuel ih => intro m k; simp only [monthScan, yearScan, ih]
+
+/-- The label of day `k` is a valid label of the calendar and adds back up to `k`. -/
+theorem labelFromOffset_spec {yl : Nat → Nat} {ml : Nat → Nat → Nat} {P : Nat → Nat}
+    {Q : Nat → Nat → Nat} (hP : ∀ n, P (n + 1) = P n + yl (n + 1)) (hP0 : P 0 = 0)
+    (hQ : ∀ y n, Q y (n + 1) = Q y n + ml y (n + 1)) (hQ0 : ∀ y, Q y 0 = 0)
+    (hQ12 : ∀ y, Q y 12 = yl y) {k : Nat} (hk : k < P 9999) :
+    ∃ y m d, labelFromOffset yl ml k = (y, m, d) ∧ 1 ≤ y ∧ y ≤ 9999 ∧ 1 ≤ m ∧ m ≤ 12 ∧ 1 ≤ d ∧
+      d ≤ ml y m ∧ k = P (y - 1) + Q y (m - 1) + (d - 1) := by
+  have hmono := total_mono hP (show 9999 ≤ 10000 by omega)
+  obtain ⟨y1, y2, y3, y4⟩ := yearScan_spec hP 10000 1 k (Nat.le_refl _)
+    (by simp only [Nat.sub_self, hP0, Nat.zero_add]; omega)
+  simp only [Nat.sub_self, hP0, Nat.zero_add] at y4
+  generalize hs : yearScan yl 10000 1 k = s at y1 y2 y3 y4
+  obtain ⟨y, r⟩ := s
+  simp only at y1 y2 y3 y4
+  have hy9999 : y ≤ 9999 := by
+    by_cases h : y ≤ 9999
+    · exact h
+    · have := total_mono hP (show 9999 ≤ y - 1 by omega)
+      omega
+  have hr : r < Q y 12 := by rw [hQ12]; exact y3
+  obtain ⟨m1, m2, m3, m4⟩ := yearScan_spec (len := ml y) (hQ y) 12 1 r (Nat.le_refl _)
+    (by simp only [Nat.sub_self, hQ0, Nat.zero_add]; omega)
+  simp only [Nat.sub_self, hQ0, Nat.zero_add] at m4
+  rw [← monthScan_eq] at m1 m2 m3 m4
+  generalize hm : monthScan (ml y) 12 1 r = t at m1 m2 m3 m4
+  obtain ⟨m, o⟩ := t
+  simp only at m1 m2 m3 m4
+  refine ⟨y, m, o + 1, ?_, y1, hy9999, m1, by omega, by omega, m3, ?_⟩
+  · unfold labelFromOffset
+    rw [hs]
+    simp only [hm]
+  · simp only [Nat.add_sub_cancel]
+    omega
+
+/-- The day count of a Gregorian date in closed form. -/
+theorem refDays_closed (c : CivilDate) :
+    refDays c = ((365 * (c.year - 1) + (c.year - 1) / 4 - (c.year - 1) / 100 +
+        (c.year - 1) / 400 : Nat) : Int) +
+      ((if c.month ≤ 2 then 31 * (c.month - 1) else 59 + (153 * (c.month - 3) + 2) / 5) +
+        (if c.year % 4 = 0 ∧ (c.year % 100 ≠ 0 ∨ c.year % 400 = 0) ∧ 3 ≤ c.month then 1 else 0)
+        : Nat) + c.day - 1 - 719162 := by
+  unfold refDays
+  rw [daysThroughMonth_closed c.year c.month c.month_pos c.month_le, daysThroughYear_closed]
+  cases hb : isLeap c.year
+  · have h' : ¬ (c.year % 4 = 0 ∧ (c.year % 100 ≠ 0 ∨ c.year % 400 = 0)) := fun hh => by
+      have := (isLeap_iff _).2 hh
+      rw [hb] at this
+      cases this
+    simp only [Bool.false_eq_true, false_and, ↓reduceIte]
+    repeat' split
+    all_goals omega
+  · have h' := (isLeap_iff _).1 hb
+    simp only [eq_self, true_and]
+    repeat' split
+    all_goals omega
+
+/-- The day count of a Julian date in closed form. -/
+theorem refJulianDays_closed (y m d : Nat) (hm1 : 1 ≤ m) (hm2 : m ≤ 12) :
+    refJulianDays y m d = ((365 * (y - 1) + (y - 1) / 4 : Nat) : Int) +
+      ((if m ≤ 2 then 31 * (m - 1) else 59 + (153 * (m - 3) + 2) / 5) +
+        (if y % 4 = 0 ∧ 3 ≤ m then 1 else 0) : Nat) + d - 1 - 719164 := by
+  unfold refJulianDays
+  rw [daysThroughJulianMonth_closed y m hm1 hm2, daysThroughJulianYear_closed]
+
+/-- The first day of the date range, as a number. -/
+theorem refDays_firstDate : refDays firstDate = -719162 := by decide +kernel
+
+/-- The last day of the date range, as a number. -/
+theorem refDays_lastDate : refDays lastDate = 2932896 := by
+  unfold refDays lastDate
+  rw [daysThroughMonth_closed 9999 12 (by decide) (by decide), daysThroughYear_closed]
+  have : ¬ isLeap 9999 = true := by decide
+  simp only [this]
+  decide
+
+/-- The day of the calendar change, 1582-10-15. -/
+theorem refDays_changeover :
+    refDays ⟨1582, 10, 15, by decide, by decide, by decide, by decide, by decide, by decide⟩ =
+      -141427 := by decide +kernel
+
+/-- `minDay` is the first day of the date range. -/
+theorem minDay_eq : minDay = refDays firstDate := by
+  rw [refDays_firstDate]; rfl
+
+/-- `maxDay` is the last day of the date range. -/
+theorem maxDay_eq : maxDay = refDays lastDate := by
+  rw [refDays_lastDate]; rfl
+
+/-- Every Gregorian date lies in the date range. -/
+theorem refDays_bounds (c : CivilDate) : -719162 ≤ refDays c ∧ refDays c ≤ 2932896 := by
+  have := c.year_pos
+  have := c.year_le
+  have := c.month_pos
+  have := c.month_le
+  have := c.day_pos
+  have := Nat.le_trans c.day_le (monthLen_le c.year c.month)
+  rw [refDays_closed]
+  constructor <;> (repeat' split) <;> omega
+
+/-- A label is Julian exactly when it is not after 1582-10-04. -/
+theorem julianLabel_iff {y m d : Nat} (hm : m < 10 ^ 2) (hd : d < 10 ^ 2) :
+    isJulianLabel y m d = true ↔ labelKey y m d ≤ 15821004 := by
+  simp only [isJulianLabel, labelKey, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]
+  omega
+
+/-- The labels from 1582-10-15 on are the ones that are neither Julian nor in the gap. -/
+theorem gregorianLabel_iff {y m d : Nat} (hm : m < 10 ^ 2) (hd : d < 10 ^ 2) :
+    (isJulianLabel y m d = false ∧ isGapLabel y m d = false) ↔ 15821015 ≤ labelKey y m d := by
+  simp only [isJulianLabel, isGapLabel, labelKey, Bool.or_eq_false_iff, Bool.and_eq_false_iff,
+    decide_eq_false_iff_not]
+  omega
+
+/-- The scanner reads a label. -/
+theorem scanDate_label {y m d : Nat} (hy : y < 10 ^ 4) (hm : m < 10 ^ 2) (hd : d < 10 ^ 2) :
+    scanDate (renderLabel y m d) = some ((y, m, d), []) := by
+  have := scanDate_pad y m d [] hy hm hd
+  rw [List.append_nil] at this
+  exact this
+
+/-- A Julian label parses to its day, raised to the first day, if it exists. -/
+theorem parseDate_label_julian {y m d : Nat} (hy : y < 10 ^ 4) (hm : m < 10 ^ 2) (hd : d < 10 ^ 2)
+    (hj : isJulianLabel y m d = true) :
+    parseDate (renderLabel y m d) =
+      if 1 ≤ y ∧ 1 ≤ m ∧ m ≤ 12 ∧ 1 ≤ d ∧ d ≤ julianMonthLen y m then
+        .ok (max minDay (daysFromJulian y m d))
+      else .error .invalidDate := by
+  simp only [parseDate, scanDate_label hy hm hd, hj, ↓reduceIte]
+
+/-- A label in the gap is `invalidDate`. -/
+theorem parseDate_label_gap {y m d : Nat} (hy : y < 10 ^ 4) (hm : m < 10 ^ 2) (hd : d < 10 ^ 2)
+    (hj : isJulianLabel y m d = false) (hg : isGapLabel y m d = true) :
+    parseDate (renderLabel y m d) = .error .invalidDate := by
+  simp only [parseDate, scanDate_label hy hm hd, hj, hg, Bool.false_eq_true, ↓reduceIte]
+
+/-- A Gregorian label that is not a date is `invalidDate`. -/
+theorem parseDate_label_none {y m d : Nat} (hy : y < 10 ^ 4) (hm : m < 10 ^ 2) (hd : d < 10 ^ 2)
+    (hj : isJulianLabel y m d = false) (hg : isGapLabel y m d = false)
+    (ho : CivilDate.ofNat? y m d = none) :
+    parseDate (renderLabel y m d) = .error .invalidDate := by
+  simp only [parseDate, scanDate_label hy hm hd, hj, hg, ho, Bool.false_eq_true, ↓reduceIte]
+
+/-- A date from 1582-10-15 on parses to its day count. -/
+theorem parseDate_label_greg (c : CivilDate) (h : 15821015 ≤ labelKey c.year c.month c.day) :
+    parseDate (renderLabel c.year c.month c.day) = .ok (refDays c) := by
+  obtain ⟨hy, hm, hd⟩ := CivilDate.fields_lt c
+  obtain ⟨hj, hg⟩ := (gregorianLabel_iff hm hd).2 h
+  simp only [parseDate, scanDate_label hy hm hd, hj, hg, Bool.false_eq_true, ↓reduceIte,
+    ofNat_self, Hdb.Proofs.daysFromCivilCorrect c]
+
+/-- A rendered date from 1582-10-15 on parses to its day count: the scanner reads it and the
+Gregorian branch applies. -/
+theorem parseDate_render (d : CivilDate) (h : 15821015 ≤ labelKey d.year d.month d.day) :
+    parseDate (renderIsoDate d) = .ok (refDays d) :=
+  parseDate_label_greg d h
 
 /-- A rendered time parses to its nanoseconds since midnight. -/
 theorem parseTime_render (t : TimeOfDay) :
@@ -147,7 +349,7 @@ theorem parseDatetime_render (d : CivilDate) (t : TimeOfDay) (f : Option Nat)
   rfl
 
 /-- FR-009-009: proof of `Hdb.Spec.parseRenderIsoDate`. -/
-theorem parseRenderIsoDate : Hdb.Spec.parseRenderIsoDate := parseDate_render
+theorem parseRenderIsoDate : Hdb.Spec.parseRenderIsoDate := fun d h => parseDate_render d h
 
 /-- FR-009-009: proof of `Hdb.Spec.parseRenderIsoTime`. -/
 theorem parseRenderIsoTime : Hdb.Spec.parseRenderIsoTime := parseTime_render
@@ -164,9 +366,13 @@ theorem parseRenderIsoLongDate : Hdb.Spec.parseRenderIsoLongDate := by
   have h := parseDatetime_render d t (some f) (fun x hx => Option.some.inj hx ▸ hf)
   simpa [fractionText, renderIsoLongDate] using h
 
-/-- FR-009-009: proof of `Hdb.Spec.parseDateOnlyRendered`. -/
-theorem parseDateOnlyRendered : Hdb.Spec.parseDateOnlyRendered := by
-  intro cs n h
+/-- The fields of a parsed date text: its label, and either the Julian reading or a Gregorian date. -/
+theorem parseDate_ok_cases {cs : List Char} {n : Int} (h : parseDate cs = .ok n) :
+    ∃ y m d : Nat, y < 10 ^ 4 ∧ m < 10 ^ 2 ∧ d < 10 ^ 2 ∧ cs = renderLabel y m d ∧
+      ((isJulianLabel y m d = true ∧ 1 ≤ y ∧ 1 ≤ m ∧ m ≤ 12 ∧ 1 ≤ d ∧ d ≤ julianMonthLen y m ∧
+          n = max minDay (daysFromJulian y m d)) ∨
+        (isJulianLabel y m d = false ∧ isGapLabel y m d = false ∧
+          ∃ c : CivilDate, c.year = y ∧ c.month = m ∧ c.day = d ∧ n = refDays c)) := by
   cases hs : scanDate cs with
   | none => simp [parseDate, hs] at h
   | some p =>
@@ -174,14 +380,206 @@ theorem parseDateOnlyRendered : Hdb.Spec.parseDateOnlyRendered := by
     cases rest with
     | cons c cs' => simp [parseDate, hs] at h
     | nil =>
+      obtain ⟨hy, hm, hd, hcs⟩ := scanDate_inv hs
+      refine ⟨y, m, d, hy, hm, hd, by rw [hcs, renderLabel, List.append_nil], ?_⟩
+      cases hj : isJulianLabel y m d
+      · cases hg : isGapLabel y m d
+        · cases ho : CivilDate.ofNat? y m d with
+          | none => simp [parseDate, hs, hj, hg, ho] at h
+          | some date =>
+            obtain ⟨rfl, rfl, rfl⟩ := ofNat_inv ho
+            refine Or.inr ⟨rfl, rfl, date, rfl, rfl, rfl, ?_⟩
+            simp only [parseDate, hs, hj, hg, ho, Bool.false_eq_true, ↓reduceIte,
+              Hdb.Proofs.daysFromCivilCorrect date, Except.ok.injEq] at h
+            exact h.symm
+        · simp [parseDate, hs, hj, hg] at h
+      · by_cases hv : 1 ≤ y ∧ 1 ≤ m ∧ m ≤ 12 ∧ 1 ≤ d ∧ d ≤ julianMonthLen y m
+        · simp only [parseDate, hs, hj, hv, and_self, ↓reduceIte, Except.ok.injEq] at h
+          exact Or.inl ⟨rfl, hv.1, hv.2.1, hv.2.2.1, hv.2.2.2.1, hv.2.2.2.2, h.symm⟩
+        · simp [parseDate, hs, hj, hv] at h
+
+/-- FR-009-009: proof of `Hdb.Spec.parseDateOnlyRendered`. -/
+theorem parseDateOnlyRendered : Hdb.Spec.parseDateOnlyRendered := by
+  intro cs n h
+  obtain ⟨y, m, d, hy, hm, hd, hcs, hc⟩ := parseDate_ok_cases h
+  rcases hc with ⟨hj, h1, h2, h3, h4, h5, hn⟩ | ⟨hj, hg, c, rfl, rfl, rfl, hn⟩
+  · refine ⟨y, m, d, refJulianDays y m d, hcs, Or.inl ⟨(julianLabel_iff hm hd).1 hj, h1, h2, h3,
+      h4, h5, rfl⟩, ?_⟩
+    rw [hn, daysFromJulian_correct y m d h1 h2 h3, minDay_eq]
+  · refine ⟨c.year, c.month, c.day, refDays c, hcs, Or.inr ⟨c,
+      (gregorianLabel_iff hm hd).1 ⟨hj, hg⟩, rfl, rfl, rfl, rfl⟩, ?_⟩
+    rw [hn, refDays_firstDate]
+    have := (refDays_bounds c).1
+    omega
+
+/-- FR-009-009: proof of `Hdb.Spec.parseDateRange`. -/
+theorem parseDateRange : Hdb.Spec.parseDateRange := by
+  intro cs n h
+  obtain ⟨y, m, d, hy, hm, hd, hcs, hc⟩ := parseDate_ok_cases h
+  rw [refDays_firstDate, refDays_lastDate]
+  rcases hc with ⟨hj, h1, h2, h3, h4, h5, hn⟩ | ⟨hj, hg, c, rfl, rfl, rfl, hn⟩
+  · have hk := (julianLabel_iff hm hd).1 hj
+    unfold labelKey at hk
+    rw [hn]
+    unfold daysFromJulian minDay
+    dsimp only
+    omega
+  · rw [hn]
+    exact refDays_bounds c
+
+/-- FR-009-009: proof of `Hdb.Spec.parseDateSaturates`. -/
+theorem parseDateSaturates : Hdb.Spec.parseDateSaturates := by
+  intro y m d n0 hI hlt
+  rw [refDays_firstDate] at hlt ⊢
+  rcases hI with ⟨hk, h1, h2, h3, h4, h5, hn⟩ | ⟨c, hk, rfl, rfl, rfl, hn⟩
+  · have hy : y < 10 ^ 4 := by unfold labelKey at hk; omega
+    have hm : m < 10 ^ 2 := by omega
+    have hd : d < 10 ^ 2 := by have := julianMonthLen_le y m; omega
+    have hj := (julianLabel_iff hm hd).2 hk
+    have hc := hlt
+    rw [hn, refJulianDays_closed y m d h2 h3] at hc
+    refine ⟨?_, ?_⟩
+    · rw [parseDate_label_julian hy hm hd hj]
+      simp only [h1, h2, h3, h4, h5, and_self, ↓reduceIte]
+      rw [daysFromJulian_correct y m d h1 h2 h3, ← hn]
+      have : max minDay n0 = -719162 := by unfold minDay; omega
+      rw [this]
+    · repeat' split at hc
+      all_goals omega
+  · have := (refDays_bounds c).1
+    omega
+
+/-- FR-009-009: proof of `Hdb.Spec.parseDateInvalid`. -/
+theorem parseDateInvalid : Hdb.Spec.parseDateInvalid := by
+  intro y m d hy hm hd hno
+  by_cases hj : isJulianLabel y m d = true
+  · rw [parseDate_label_julian hy hm hd hj]
+    by_cases hv : 1 ≤ y ∧ 1 ≤ m ∧ m ≤ 12 ∧ 1 ≤ d ∧ d ≤ julianMonthLen y m
+    · exfalso
+      exact hno ⟨refJulianDays y m d, Or.inl ⟨(julianLabel_iff hm hd).1 hj, hv.1, hv.2.1,
+        hv.2.2.1, hv.2.2.2.1, hv.2.2.2.2, rfl⟩⟩
+    · simp only [hv, ↓reduceIte]
+  · have hj' : isJulianLabel y m d = false := by simpa using hj
+    by_cases hg : isGapLabel y m d = true
+    · exact parseDate_label_gap hy hm hd hj' hg
+    · have hg' : isGapLabel y m d = false := by simpa using hg
       cases ho : CivilDate.ofNat? y m d with
-      | none => simp [parseDate, hs, ho] at h
-      | some date =>
-        obtain ⟨rfl, rfl, rfl⟩ := ofNat_inv ho
-        simp only [parseDate, hs, ho, Hdb.Proofs.daysFromCivilCorrect date] at h
-        cases h
-        obtain ⟨_, _, _, hcs⟩ := scanDate_inv hs
-        exact ⟨date, by rw [hcs, ← renderIsoDate_append, List.append_nil], rfl⟩
+      | none => exact parseDate_label_none hy hm hd hj' hg' ho
+      | some c =>
+        obtain ⟨e1, e2, e3⟩ := ofNat_inv ho
+        exact absurd ⟨refDays c, Or.inr ⟨c, (gregorianLabel_iff hm hd).1 ⟨hj', hg'⟩, e1, e2, e3,
+          rfl⟩⟩ hno
+
+/-- A Gregorian date whose label precedes 1582-10-15 is before the calendar change. -/
+theorem refDays_lt_changeover (c : CivilDate) (h : labelKey c.year c.month c.day < 15821015) :
+    refDays c < -141427 := by
+  have := c.year_pos
+  have := c.month_pos
+  have := c.month_le
+  have := c.day_pos
+  have := Nat.le_trans c.day_le (monthLen_le c.year c.month)
+  rw [refDays_closed]
+  unfold labelKey at h
+  by_cases hy : c.year ≤ 1581
+  · have hP := total_mono (len := yearLen) (P := daysThroughYear) (fun _ => rfl)
+      (show c.year - 1 ≤ 1580 by omega)
+    rw [daysThroughYear_closed, daysThroughYear_closed] at hP
+    repeat' split
+    all_goals omega
+  · have hy' : c.year = 1582 := by omega
+    repeat' split
+    all_goals omega
+
+/-- A Julian date whose label follows 1582-10-04 is after the last Julian day. -/
+theorem refJulianDays_gt_changeover (y m d : Nat) (hy : 1 ≤ y) (hm1 : 1 ≤ m) (hm2 : m ≤ 12)
+    (hd : 1 ≤ d) (hd2 : d ≤ 31) (h : 15821005 ≤ labelKey y m d) :
+    -141428 < refJulianDays y m d := by
+  rw [refJulianDays_closed y m d hm1 hm2]
+  unfold labelKey at h
+  by_cases hy2 : 1583 ≤ y
+  · have hP := total_mono (len := julianYearLen) (P := daysThroughJulianYear) (fun _ => rfl)
+      (show 1582 ≤ y - 1 by omega)
+    rw [daysThroughJulianYear_closed, daysThroughJulianYear_closed] at hP
+    repeat' split
+    all_goals omega
+  · have hy' : y = 1582 := by omega
+    repeat' split
+    all_goals omega
+
+/-- The twelve Gregorian months add up to the year. -/
+theorem daysThroughMonth_twelve (y : Nat) : daysThroughMonth y 12 = yearLen y := by
+  cases hb : isLeap y <;> simp [daysThroughMonth, monthLen, yearLen, hb]
+
+/-- The twelve Julian months add up to the Julian year. -/
+theorem daysThroughJulianMonth_twelve (y : Nat) :
+    daysThroughJulianMonth y 12 = julianYearLen y := by
+  cases hb : isJulianLeap y <;> simp [daysThroughJulianMonth, julianMonthLen, julianYearLen, hb]
+
+/-- The label of a day from 1582-10-15 on parses back to the day. -/
+theorem parseDate_gregorian_label (n : Int) (h1 : -141427 ≤ n) (h2 : n ≤ 2932896) :
+    parseDate (renderLabel (labelFromOffset yearLen monthLen (n + 719162).toNat).1
+      (labelFromOffset yearLen monthLen (n + 719162).toNat).2.1
+      (labelFromOffset yearLen monthLen (n + 719162).toNat).2.2) = .ok n := by
+  obtain ⟨y, m, d, hlab, a1, a2, a3, a4, a5, a6, a7⟩ :=
+    labelFromOffset_spec (yl := yearLen) (ml := monthLen) (P := daysThroughYear)
+      (Q := daysThroughMonth) (fun _ => rfl) rfl (fun _ _ => rfl) (fun _ => rfl)
+      daysThroughMonth_twelve (k := (n + 719162).toNat) (by rw [daysThroughYear_closed]; omega)
+  rw [hlab]
+  dsimp only
+  have hr : refDays ⟨y, m, d, a1, a2, a3, a4, a5, a6⟩ = n := by
+    unfold refDays
+    dsimp only
+    omega
+  have hk : 15821015 ≤ labelKey y m d := by
+    refine Classical.byContradiction fun hlt => ?_
+    have := refDays_lt_changeover ⟨y, m, d, a1, a2, a3, a4, a5, a6⟩ (Nat.lt_of_not_le hlt)
+    omega
+  have := parseDate_label_greg ⟨y, m, d, a1, a2, a3, a4, a5, a6⟩ hk
+  rw [hr] at this
+  exact this
+
+/-- The label of a day before 1582-10-15 parses back to the day. -/
+theorem parseDate_julian_label (n : Int) (h1 : -719162 ≤ n) (h2 : n ≤ -141428) :
+    parseDate (renderLabel (labelFromOffset julianYearLen julianMonthLen (n + 719164).toNat).1
+      (labelFromOffset julianYearLen julianMonthLen (n + 719164).toNat).2.1
+      (labelFromOffset julianYearLen julianMonthLen (n + 719164).toNat).2.2) = .ok n := by
+  obtain ⟨y, m, d, hlab, a1, a2, a3, a4, a5, a6, a7⟩ :=
+    labelFromOffset_spec (yl := julianYearLen) (ml := julianMonthLen)
+      (P := daysThroughJulianYear) (Q := daysThroughJulianMonth) (fun _ => rfl) rfl
+      (fun _ _ => rfl) (fun _ => rfl) daysThroughJulianMonth_twelve
+      (k := (n + 719164).toNat) (by rw [daysThroughJulianYear_closed]; omega)
+  rw [hlab]
+  dsimp only
+  have hr : refJulianDays y m d = n := by
+    unfold refJulianDays
+    omega
+  have hm : m < 10 ^ 2 := by omega
+  have hd : d < 10 ^ 2 := by have := julianMonthLen_le y m; omega
+  have hj : isJulianLabel y m d = true := by
+    refine (julianLabel_iff hm hd).2 ?_
+    refine Classical.byContradiction fun hlt => ?_
+    have := refJulianDays_gt_changeover y m d a1 a3 a4 a5 (by have := julianMonthLen_le y m; omega) (by omega)
+    omega
+  rw [parseDate_label_julian (by omega) hm hd hj]
+  simp only [a1, a3, a4, a5, a6, and_self, ↓reduceIte]
+  rw [daysFromJulian_correct y m d a1 a3 a4, hr]
+  have : max minDay n = n := by unfold minDay; omega
+  rw [this]
+
+/-- FR-009-008: proof of `Hdb.Spec.civilFromDaysInverse`. -/
+theorem civilFromDaysInverse : Hdb.Spec.civilFromDaysInverse := by
+  intro n h1 h2
+  rw [refDays_firstDate] at h1
+  rw [refDays_lastDate] at h2
+  unfold renderHybrid labelOfDay
+  by_cases hc : refDays ⟨1582, 10, 15, by decide, by decide, by decide, by decide, by decide,
+      by decide⟩ ≤ n
+  · rw [refDays_changeover] at hc
+    simp only [refDays_changeover, hc, ↓reduceIte]
+    exact parseDate_gregorian_label n hc h2
+  · rw [refDays_changeover] at hc
+    simp only [refDays_changeover, hc, ↓reduceIte]
+    exact parseDate_julian_label n h1 (by omega)
 
 /-- FR-009-009: proof of `Hdb.Spec.parseTimeOnlyRendered`. -/
 theorem parseTimeOnlyRendered : Hdb.Spec.parseTimeOnlyRendered := by
