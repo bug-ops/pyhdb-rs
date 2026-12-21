@@ -217,8 +217,8 @@ flowchart TB
 
 ## Requirements
 
-- **Python** 3.12+ (for pyhdb_rs)
-- **Rust** 1.96+ (for building from source or MCP server)
+- **Python** 3.12 to 3.15, plus free-threaded 3.14t and 3.15t (for pyhdb_rs; 3.13t is not supported, see the [wheel matrix](python/README.md#supported-python-versions))
+- **Rust** 1.100+ (for building from source or MCP server)
 
 ## Resources
 

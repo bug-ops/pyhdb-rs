@@ -24,6 +24,7 @@ related:
 > **Issues**: #438 (this specification), #430 (Python 3.15), #431 (free-threaded dev environment), #432 (free-threaded wheels), #433 (ruff `N` and `ANN` rules) and #424 (`exclude-newer`), both of which this work touches in the same files
 > **Extends**: [[005-python-dbapi/spec|005]], [[006-python-async-and-pool/spec|006]]
 > **Baseline**: version 0.6.0, PyO3 0.30.1, maturin 1.16, uv 0.13, CPython 3.15.3 (released 2026-10-09)
+> **Implementation status**: implemented and verified locally on macOS arm64 (wheels for all three tags; tests and e2e on 3.12, 3.14t, 3.15, 3.15t). The CI-only parts (new legs, composite action on runners and images, release mirror) are unverified until the first PR run; see [[010-python-315-free-threaded/tasks|tasks]].
 > **Evidence**: local runs on macOS arm64 recorded in #430 and #432 (the 3.15 and 3.15t suites pass with the current code). No CI run of any new leg exists yet; Linux, Windows, musllinux and cross-target behaviour is unverified until the first PR run.
 
 ## 1. Overview
@@ -128,7 +129,7 @@ WHEN a release or a CI wheel build runs for a target THE SYSTEM SHALL produce ex
 
 ### FR-010-003: Single build definition
 
-WHEN a workflow builds wheels THE SYSTEM SHALL do so through the shared composite action `.github/actions/build-wheels`, which is the only place that declares the build interpreters (3.12, 3.14t, 3.15) and the expected tags. Every call site SHALL state explicitly whether the interpreters come from the host (`host`) or from the docker image (`image`) and SHALL set `manylinux` explicitly.
+WHEN a workflow builds wheels THE SYSTEM SHALL do so through the shared composite action `.github/actions/build-wheels`, which runs one maturin-action step per interpreter (one run with several interpreters builds the 3.12 wheel as `cp312-cp312`, not abi3) and is the only place that declares the build interpreters (3.12, 3.14t, 3.15) and the expected tags. Every call site SHALL state explicitly whether the interpreters come from the host (`host`) or from the docker image (`image`) and SHALL set `manylinux` explicitly.
 
 **Priority**: must
 
@@ -155,7 +156,7 @@ WHEN CI runs THE SYSTEM SHALL test the following legs, each installing the wheel
 | 3.15 | `cp315-abi3.abi3t` | `dev` |
 | 3.15t | `cp315-abi3.abi3t` | `dev-ft` |
 
-Each leg SHALL assert the installed wheel tag and `sysconfig.get_config_var("Py_GIL_DISABLED")` (`1` on `t` legs, `0` or `None` otherwise) against the matrix entry, using the interpreter the tests run with. The version list SHALL exist once or be edited together in `test-python-ubuntu` and `test-python`.
+Each leg SHALL assert the interpreter version, the installed wheel tag and `sysconfig.get_config_var("Py_GIL_DISABLED")` (`1` on `t` legs, `0` or `None` otherwise) against the matrix entry, using the interpreter the tests run with; the check is the single script `.github/scripts/check-wheel-leg.py`, called from every job that has the matrix. The version list SHALL exist once or be edited together in `test-python-ubuntu` and `test-python`.
 
 **Priority**: must
 
@@ -179,7 +180,7 @@ THE SYSTEM SHALL document that connections are usable from several threads, that
 
 ### FR-010-010: Polars-free dev path
 
-WHEN the `dev-ft` extra is selected THE SYSTEM SHALL install the dev dependencies without polars, and the e2e tests SHALL import polars only in the cases that need it and skip those cases with `pytest.importorskip("polars")` when it is missing. The `dev` extra SHALL be `dev-ft` plus polars. The `all`, `polars` and `bench` extras keep polars.
+WHEN the `dev-ft` extra is selected THE SYSTEM SHALL install the dev dependencies without polars and without `nbqa` (its dependency `psutil` has no 3.15t wheel; it only serves the notebook lint, which runs on 3.12 with `dev`), and the e2e tests SHALL import polars only in the cases that need it and skip those cases with `pytest.importorskip("polars")` when it is missing. The `dev` extra SHALL be `dev-ft` plus polars and `nbqa`. The free-threaded mise environments set `UV_NO_BUILD=1` and `PY_EXTRA=dev-ft`, so a missing wheel is an error, never a source build. The `all`, `polars` and `bench` extras keep polars.
 
 **Priority**: must
 
@@ -239,6 +240,8 @@ Not applicable. Artifacts of this feature are the wheel tags and CI jobs defined
 | Four threads share one cursor on 3.15t | `ProgrammingError: no active result set` can occur (none with the GIL); documented, not fixed |
 | `PYTHON_GIL=1` is set in the environment | The GIL test removes it; a user who sets it opts in to the GIL |
 | 3.13t sdist install | Build fails at the PyO3 version check; documented |
+| `import pyhdb_rs` on 3.15 under `-W error::DeprecationWarning` | Must succeed: a hand-written `__repr__` on `CursorHoldability` duplicated the generated repr slot and failed on the `abi3t` wheel; fixed by removing the duplicate (`cursor_holdability.rs`), covered by a test via `Python::attach` |
+| Local `wheel:build` | `maturin build -i "$(uv python find "$UV_PYTHON")"`, so the mise env picks the ABI; `MISE_ENV=py314t` works without extra variables because the env sets `PY_EXTRA` |
 | Finalization on 3.14+ hangs instead of `pthread_exit` (PEP 788) | The exit-race repeat runs on the newest GIL and free-threaded interpreters |
 
 ## 7. Success Criteria

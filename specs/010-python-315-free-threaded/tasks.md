@@ -18,23 +18,23 @@ related:
 > [!info] References
 > **Spec**: [[010-python-315-free-threaded/spec|spec]]
 > **Plan**: [[010-python-315-free-threaded/plan|plan]]
-> **Total tasks**: 14
-> All unticked. Tick only when done and verified, in the PR that ships the work (via the sdd agent).
+> **Total tasks**: 14 (7 done)
+> T001-T003, T005, T006, T011, T012 are done and verified locally (macOS arm64, 3.12, 3.14t, 3.15, 3.15t). T004, T007-T010 stay unticked because their acceptance needs a CI run (composite action on runners and docker images, legs on Linux and Windows, release mirror); T013 waits for the PR number; T014 waits for CI. Deviations: [[010-python-315-free-threaded/plan#13. Deviations|plan section 13]].
 
 ## Progress
 
-- [ ] T001: module declaration and Cargo features
-- [ ] T002: ruff `N` and `ANN` rules, annotated tests (#433)
-- [ ] T003: mise envs py315, py314t, py315t
+- [x] T001: module declaration and Cargo features
+- [x] T002: ruff `N` and `ANN` rules, annotated tests (#433)
+- [x] T003: mise envs py315, py314t, py315t
 - [ ] T004: composite action build-wheels
-- [ ] T005: uv `exclude-newer` (#424)
-- [ ] T006: `dev-ft` extra and polars-free e2e (#431)
+- [x] T005: uv `exclude-newer` (#424)
+- [x] T006: `dev-ft` extra and polars-free e2e (#431)
 - [ ] T007: GIL, wheel-tag and thread tests
 - [ ] T008: ci.yml test matrix and wheel builds
 - [ ] T009: ci.yml e2e-release split and exit-race repeat
 - [ ] T010: release.yml dual wheel set
-- [ ] T011: metadata, classifiers, maturin floor
-- [ ] T012: documentation (technical writer)
+- [x] T011: metadata, classifiers, maturin floor
+- [x] T012: documentation (technical writer)
 - [ ] T013: CHANGELOG
 - [ ] T014: spec sync and verification
 
@@ -67,10 +67,10 @@ graph TD
 **Context**: The module must name its free-threading decision and enable both stable ABIs.
 **Spec reference**: [[010-python-315-free-threaded/spec#FR-010-005|FR-010-005]]
 **Acceptance criteria**:
-- [ ] `pyo3` features include `abi3-py312` and `abi3t-py315` in `crates/hdbconnect-py/Cargo.toml`
-- [ ] `#[pymodule(gil_used = false)]` in `crates/hdbconnect-py/src/lib.rs`
-- [ ] `maturin build -i python3.12` gives `cp312-abi3`, `-i python3.14t` gives `cp314-cp314t`, `-i python3.15` and `-i python3.15t` give `cp315-abi3.abi3t`, all with `RUSTFLAGS="-D warnings"`
-- [ ] No `Cargo.lock` change
+- [x] `pyo3` features include `abi3-py312` and `abi3t-py315` in `crates/hdbconnect-py/Cargo.toml`
+- [x] `#[pymodule(gil_used = false)]` in `crates/hdbconnect-py/src/lib.rs`
+- [x] `maturin build -i python3.12` gives `cp312-abi3`, `-i python3.14t` gives `cp314-cp314t`, `-i python3.15` and `-i python3.15t` give `cp315-abi3.abi3t`, all with `RUSTFLAGS="-D warnings"`
+- [x] No `Cargo.lock` change
 **Dependencies**: none
 **Files**: `crates/hdbconnect-py/Cargo.toml`, `crates/hdbconnect-py/src/lib.rs`
 **Complexity**: low
@@ -82,10 +82,10 @@ graph TD
 **Context**: Lint rules land first because later tasks edit the same Python files.
 **Spec reference**: [[010-python-315-free-threaded/spec#FR-010-011|FR-010-011]]
 **Acceptance criteria**:
-- [ ] `python/ruff.toml` selects `N` and `ANN`, ignores `ANN401`, per-file `N802` for `dbapi.py`, `N818` for `_core.pyi`
-- [ ] `[tool.ruff*]` tables removed from `python/pyproject.toml`
-- [ ] `tests/**` annotated, no blanket exemption
-- [ ] `mise run lint:python` passes
+- [x] `python/ruff.toml` selects `N` and `ANN`, ignores `ANN401`, per-file `N802` for `dbapi.py`, `N818` for `_core.pyi`
+- [x] `[tool.ruff*]` tables removed from `python/pyproject.toml`
+- [x] `tests/**` annotated, no blanket exemption
+- [x] `mise run lint:python` passes
 **Dependencies**: none
 **Files**: `python/ruff.toml`, `python/pyproject.toml`, `tests/python/**`, `tests/e2e/**`
 **Complexity**: medium
@@ -97,10 +97,10 @@ graph TD
 **Context**: Test legs for 3.15 and the free-threaded builds need environments.
 **Spec reference**: [[010-python-315-free-threaded/spec#FR-010-006|FR-010-006]], [[010-python-315-free-threaded/spec#FR-010-004|FR-010-004]]
 **Acceptance criteria**:
-- [ ] `config.py315.toml` (`python = "3.15"`, `UV_PYTHON = "3.15"`) and its lock via `MISE_ENV=py315 mise lock --platform linux-x64,linux-arm64,macos-arm64,windows-x64`
-- [ ] `config.py314t.toml` and `config.py315t.toml` set `UV_PYTHON` (`3.14t`, `3.15t`) and `UV_PYTHON_PREFERENCE = "only-managed"` without a `[tools] python` override
-- [ ] Locks for the `t` envs exist only if `mise lock` emits them; the finding is recorded
-- [ ] Refresh comment in `.config/mise/config.toml` updated
+- [x] `config.py315.toml` (`python = "3.15"`, `UV_PYTHON = "3.15"`) and its lock via `MISE_ENV=py315 mise lock --platform linux-x64,linux-arm64,macos-arm64,windows-x64`
+- [x] `config.py314t.toml` and `config.py315t.toml` set `UV_PYTHON` (`3.14t`, `3.15t`) and `UV_PYTHON_PREFERENCE = "only-managed"` without a `[tools] python` override
+- [x] Locks for the `t` envs exist only if `mise lock` emits them; the finding is recorded
+- [x] Refresh comment in `.config/mise/config.toml` updated
 **Dependencies**: none
 **Files**: `.config/mise/config.py315.toml`, `config.py314t.toml`, `config.py315t.toml`, `mise.py315*.lock`, `.config/mise/config.toml`
 **Complexity**: low
@@ -109,7 +109,7 @@ graph TD
 
 ### T004: Composite action build-wheels
 
-**Context**: One definition of the build interpreters and the tag check.
+**Context**: One definition of the build interpreters and the tag check. Written, actionlint and zizmor clean, all three tags built locally; unticked because it has not run on a runner or docker image (one maturin-action step per interpreter, plan D1).
 **Spec reference**: [[010-python-315-free-threaded/spec#FR-010-002|FR-010-002]], [[010-python-315-free-threaded/spec#FR-010-003|FR-010-003]], [[010-python-315-free-threaded/spec#FR-010-004|FR-010-004]]
 **Acceptance criteria**:
 - [ ] `.github/actions/build-wheels/action.yml` has the inputs of the plan; `interpreters` has no default
@@ -129,10 +129,10 @@ graph TD
 **Context**: Re-lock once, after T002 hands over `pyproject.toml`.
 **Spec reference**: [[010-python-315-free-threaded/spec#FR-010-012|FR-010-012]]
 **Acceptance criteria**:
-- [ ] `[tool.uv] exclude-newer = "7 days"` and `python/uv.lock` re-locked
-- [ ] `uv lock --check` passes, also on a later day (how uv 0.13 records a relative span verified)
-- [ ] `mise run py:install-wheel` passes; if the local wheel is filtered, `pyhdb_rs` is exempted per package
-- [ ] Packages downgraded by the re-lock are listed in the PR
+- [x] `[tool.uv] exclude-newer = "7 days"` and `python/uv.lock` re-locked
+- [x] `uv lock --check` passes, also on a later day (how uv 0.13 records a relative span verified)
+- [x] `mise run py:install-wheel` passes; if the local wheel is filtered, `pyhdb_rs` is exempted per package
+- [x] Packages downgraded by the re-lock are listed in the PR
 **Dependencies**: T002
 **Files**: `python/pyproject.toml`, `python/uv.lock`
 **Complexity**: medium
@@ -144,10 +144,10 @@ graph TD
 **Context**: Free-threaded legs cannot install polars.
 **Spec reference**: [[010-python-315-free-threaded/spec#FR-010-010|FR-010-010]]
 **Acceptance criteria**:
-- [ ] `dev-ft` extra lists the dev dependencies without polars; `dev` is `dev-ft` plus `polars>=1.0` (explicit list if uv refuses the self-reference)
-- [ ] `uv sync --locked --extra dev-ft --no-install-project --no-build` passes on 3.14t and 3.15t; a missing wheel is reported, not built
-- [ ] `tests/e2e` imports polars only in the cases that need it, guarded by `pytest.importorskip("polars")`
-- [ ] e2e on 3.15t without polars: 0 failures
+- [x] `dev-ft` extra lists the dev dependencies without polars and nbqa (psutil has no 3.15t wheel); `dev` is `dev-ft` plus `polars>=1.0` (explicit list if uv refuses the self-reference)
+- [x] `uv sync --locked --extra dev-ft --no-install-project --no-build` passes on 3.14t and 3.15t; a missing wheel is reported, not built
+- [x] `tests/e2e` imports polars only in the cases that need it, guarded by `pytest.importorskip("polars")`
+- [x] e2e on 3.15t without polars: 0 failures
 **Dependencies**: T005
 **Files**: `python/pyproject.toml`, `python/uv.lock`, `tests/e2e/**`
 **Complexity**: medium
@@ -156,7 +156,7 @@ graph TD
 
 ### T007: GIL, wheel-tag and thread tests
 
-**Context**: The free-threading claim and the wheel choice must be tested.
+**Context**: The free-threading claim and the wheel choice must be tested. Passes locally on 3.12, 3.14t, 3.15, 3.15t; unticked because the criterion is every CI leg (the wheel-tag helper is `.github/scripts/check-wheel-leg.py`).
 **Spec reference**: [[010-python-315-free-threaded/spec#FR-010-007|FR-010-007]], [[010-python-315-free-threaded/spec#FR-010-009|FR-010-009]], [[010-python-315-free-threaded/spec#FR-010-006|FR-010-006]]
 **Acceptance criteria**:
 - [ ] A test runs `python -I -c "import sys, pyhdb_rs; assert not sys._is_gil_enabled()"` in a subprocess with `PYTHON_GIL` removed; skipped on GIL builds
@@ -220,9 +220,9 @@ graph TD
 **Context**: Declare 3.15 and free-threading in the package.
 **Spec reference**: [[010-python-315-free-threaded/spec#FR-010-001|FR-010-001]], [[010-python-315-free-threaded/spec#NFR-MNT-010|NFR-MNT-010]]
 **Acceptance criteria**:
-- [ ] Classifiers `Programming Language :: Python :: 3.15` and `Programming Language :: Python :: Free Threading :: 2 - Beta`
-- [ ] `build-system` and dev and bench extras require `maturin>=1.16,<2`; `python/uv.lock` consistent
-- [ ] `requires-python` unchanged
+- [x] Classifiers `Programming Language :: Python :: 3.15` and `Programming Language :: Python :: Free Threading :: 2 - Beta`
+- [x] `build-system` and dev and bench extras require `maturin>=1.16,<2`; `python/uv.lock` consistent
+- [x] `requires-python` unchanged
 **Dependencies**: T001, T005
 **Files**: `python/pyproject.toml`, `python/uv.lock`
 **Complexity**: low
@@ -234,9 +234,9 @@ graph TD
 **Context**: User-facing text is written by the technical writer.
 **Spec reference**: [[010-python-315-free-threaded/spec#FR-010-009|FR-010-009]], [[010-python-315-free-threaded/spec#FR-010-013|FR-010-013]]
 **Acceptance criteria**:
-- [ ] Python README and `README.md` state: 3.12 to 3.15 and 3.14t, 3.15t supported; 3.13t not supported (sdist build fails); cursors not shared across threads; polars has no free-threaded wheel
-- [ ] `CONTRIBUTING.md` env names and tested range updated; `.github/instructions/ci-cd.instructions.md` updated
-- [ ] `NFR-COM-001` in `specs/nfr.md` names 3.15, 3.14t and 3.15t
+- [x] Python README and `README.md` state: 3.12 to 3.15 and 3.14t, 3.15t supported; 3.13t not supported (sdist build fails); cursors not shared across threads; polars has no free-threaded wheel
+- [x] `CONTRIBUTING.md` env names and tested range updated; `.github/instructions/ci-cd.instructions.md` updated
+- [x] `NFR-COM-001` in `specs/nfr.md` names 3.15, 3.14t and 3.15t
 **Dependencies**: T008, T009, T010
 **Files**: `README.md`, `python/README.md`, `CONTRIBUTING.md`, `.github/instructions/ci-cd.instructions.md`, `specs/nfr.md`
 **Complexity**: low

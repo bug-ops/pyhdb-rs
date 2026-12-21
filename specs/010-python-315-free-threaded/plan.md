@@ -43,8 +43,8 @@ graph TD
 | Interpreter source on hosts | uv-managed Pythons; uv pinned by mise | `uv python find` gives an absolute path on all three OSes, installs get their own `+freethreaded` names; no new action or SHA pin | `actions/setup-python` (no `python3.14t` name on Windows PATH), mise precompiled flavors (one flavor per config) |
 | Preference flag | `--python-preference only-managed` on the uv command line | The base mise `[env] UV_PYTHON_PREFERENCE = "only-system"` overrides a step-level env value (reproduced); the CLI flag wins. Do not use `--managed-python`: uv 0.13.15 rejects it when `UV_PYTHON_PREFERENCE` is set | step-level env var (overridden) |
 | Interpreters inside docker | image interpreters (`-i python3.12`, `python3.14t`, `python3.15`) | uv is not on the images; the tag check surfaces any gap | installing uv in each image |
-| Free-threaded test legs | mise env sets `UV_PYTHON = "3.14t"` or `"3.15t"` and `UV_PYTHON_PREFERENCE = "only-managed"`, no `[tools] python` override | no mise install directory shared between GIL and free-threaded builds | `python.precompiled_flavor` per env |
-| Polars-free path | `dev-ft` = the dev list minus polars; `dev = ["pyhdb_rs[dev-ft]", "polars>=1.0"]` | `polars-runtime-32` has no free-threaded wheel | environment marker on polars (only if verified with uv 0.13) |
+| Free-threaded test legs | mise env sets `UV_PYTHON = "3.14t"` or `"3.15t"`, `UV_PYTHON_PREFERENCE = "only-managed"`, `UV_NO_BUILD = 1` and `PY_EXTRA = "dev-ft"`, no `[tools] python` override | no mise install directory shared between GIL and free-threaded builds | `python.precompiled_flavor` per env |
+| Polars-free path | `dev-ft` = the dev list minus polars and nbqa; `dev = ["pyhdb_rs[dev-ft]", "polars>=1.0", "nbqa>=1.9"]` (uv accepted the self-reference) | `polars-runtime-32` has no free-threaded wheel | environment marker on polars (only if verified with uv 0.13) |
 | Cursor sharing | document, do not implement | `threadsafety = 2` never promised shareable cursors | internal locking (out of scope) |
 | Classifier | `Free Threading :: 2 - Beta` | user decision | level 3 |
 
@@ -53,6 +53,8 @@ graph TD
 ```
 .github/
 ├── actions/build-wheels/action.yml        (new composite)
+├── scripts/check-wheel-leg.py             (version, wheel tag and Py_GIL_DISABLED check shared by every leg)
+├── zizmor.yml                             (release.yml self-repository ignore)
 ├── workflows/{ci,release}.yml             (every maturin call goes through the composite)
 ├── dependabot.yml                         (+ /.github/actions/build-wheels)
 └── instructions/ci-cd.instructions.md
@@ -89,8 +91,8 @@ None. Wheel tags are the interface:
 | `python-versions` | default `3.12 3.14t 3.15`; the only place build interpreters are declared |
 | `expected-tags` | default `cp312-abi3 cp314-cp314t cp315-abi3.abi3t` |
 
-- `host`: run `./.github/actions/setup-mise` with `install-args: uv`, then one step runs `uv python install --python-preference only-managed <versions>` and `uv python find --python-preference only-managed <v>` per version, writing absolute paths to step outputs; each maturin-action run gets `-i <path>`.
-- `image`: maturin gets `-i python3.12`, `-i python3.14t`, `-i python3.15` from the image.
+- `host`: run `./.github/actions/setup-mise` with `install-args: uv`, then one step runs `uv python install --python-preference only-managed <versions>` and `uv python find --python-preference only-managed <v>` per version, writing absolute paths to step outputs; one maturin-action step per interpreter gets `-i <path>` (a single run with several `-i` builds the 3.12 wheel as `cp312-cp312`).
+- `image`: three maturin-action steps, `-i python3.12`, `-i python3.14t`, `-i python3.15`, from the image.
 - A final step fails unless `dist/` holds exactly one wheel per expected tag.
 
 ### Call sites
@@ -130,7 +132,7 @@ CI mirrors every release target: `build-wheels-cross` gains `x86_64-unknown-linu
 | Environment | `uv sync --locked --extra dev-ft --no-install-project --no-build` | every compiled dev dependency has a wheel | 3.14t, 3.15t |
 | Lint | `mise run lint:python` | `N`, `ANN` rules | all Python |
 
-Test legs: 3.12, 3.13, 3.14 (`cp312-abi3`, `dev`), 3.14t (`cp314-cp314t`, `dev-ft`), 3.15 (`abi3t`, `dev`), 3.15t (`abi3t`, `dev-ft`) on Linux, macOS, Windows. The leg check runs after `py:install-wheel` with `uv run --no-sync python`, so it inspects the interpreter the tests use, and asserts the version, the wheel tag and `Py_GIL_DISABLED`. The e2e-release job splits into one build job (ubuntu, `--release`, composite) and a matrix job over the four interpreters that downloads the artifact, installs the matching wheel and runs e2e plus the repeat. `ci-gate` `needs` lists every new or renamed job.
+Test legs: 3.12, 3.13, 3.14 (`cp312-abi3`, `dev`), 3.14t (`cp314-cp314t`, `dev-ft`), 3.15 (`abi3t`, `dev`), 3.15t (`abi3t`, `dev-ft`) on Linux, macOS, Windows. The leg check (`mise exec -- uv run --no-sync python ../.github/scripts/check-wheel-leg.py`) runs after `py:install-wheel`, so it inspects the interpreter the tests use, and asserts the version, the wheel tag and `Py_GIL_DISABLED`. The e2e-release job splits into one build job (ubuntu, `--release`, composite) and a matrix job over the four interpreters that downloads the artifact, installs the matching wheel and runs e2e plus the repeat. `ci-gate` `needs` lists every new or renamed job.
 
 ## 8. Performance Considerations
 
@@ -175,6 +177,23 @@ Test legs: 3.12, 3.13, 3.14 (`cp312-abi3`, `dev`), 3.14t (`cp314-cp314t`, `dev-f
 | Module `pyhdb_rs._core` | imported on a free-threaded interpreter, `PYTHON_GIL` unset | `sys._is_gil_enabled()` is `False` | `PYTHON_GIL=1` (user opts in to the GIL) |
 | Cursor | used from one thread at a time | results as before | concurrent use of one cursor from several threads: may raise `ProgrammingError`, no memory-safety guarantee beyond PyO3's borrow checking |
 | `dev-ft` extra | free-threaded interpreter, `--no-build` | installs from wheels only | resolving it on an interpreter without wheels for a compiled dependency |
+
+## 13. Deviations
+
+Approved during implementation (architect, lead, reviewer handoffs of the 2026-12-21 run).
+
+| ID | Plan said | Implemented | Reason |
+|----|-----------|-------------|--------|
+| D1 | one maturin run with three `-i` | one maturin-action step per interpreter | a free-threaded interpreter in the same run disables abi3 for the GIL ones: the 3.12 wheel came out `cp312-cp312` |
+| D2 | `dev-ft` is the dev list minus polars | also minus `nbqa` | `psutil` 7.2.2 (via nbqa) has no 3.15t wheel; `--no-build` failed |
+| D3 | `--no-build` only in the acceptance command | `UV_NO_BUILD=1` and `PY_EXTRA=dev-ft` in the `py314t` and `py315t` envs | a missing wheel is reported, not built, without touching shared tasks |
+| D4 | `wheel:build -i "python$UV_PYTHON"` | `-i "$(uv python find "$UV_PYTHON")"` | `python3.14t` is not a name on every PATH; verified for default, py315, py314t |
+| D5 | inline matrix check in each job | `.github/scripts/check-wheel-leg.py` | the 20-line check was copied three times (DRY) |
+| D6 | no zizmor change | `release.yml` in the `self-repository` ignore and an inline `# zizmor: ignore[self-repository]` on the composite's setup-mise call | actionlint rejects the local `uses: ./...` form zizmor flags; per-path ignores do not match |
+| D7 | classic repr on `CursorHoldability` | duplicate `__repr__` removed | the `abi3t` wheel warned (and failed under `-W error`) on 3.15; found by the implementation critic |
+| D8 | locks for the `t` envs if `mise lock` emits them | none emitted | `MISE_ENV=py314t mise lock` writes nothing new, so only `mise.py315.lock` exists |
+
+Not part of this spec but in the same PR: #404 closes with a canary test and follow-up #439; #422 is referenced (`Refs`), not closed; 3.13t is unsupported (PyO3 0.30 refuses free-threaded builds below 3.14).
 
 ## See Also
 

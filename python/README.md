@@ -34,6 +34,22 @@ Async support is built into the package. The `pandas` and `all` extras require P
 
 > **Tip:** Use `uv pip install pyhdb_rs` for faster installation.
 
+### Supported Python versions
+
+Every row installs a prebuilt wheel. No compiler is needed.
+
+| Python | Wheel | Status |
+|--------|-------|--------|
+| 3.12, 3.13, 3.14 | `cp312-abi3` | Supported, tested |
+| 3.14t (free-threaded) | `cp314-cp314t` | Supported, tested |
+| 3.15 | `cp315-abi3.abi3t` | Supported, tested |
+| 3.15t (free-threaded) | `cp315-abi3.abi3t` | Supported, tested |
+| 3.13t (free-threaded) | none | **Not supported** |
+
+**Note:** Free-threaded Python 3.13t is not supported. PyO3 0.30 builds free-threaded extensions for 3.14 and later only, so installing from the source distribution on 3.13t fails at build time.
+
+**Note:** Free-threading support is declared as Beta (`Programming Language :: Python :: Free Threading :: 2 - Beta`). Importing `pyhdb_rs` keeps the GIL disabled. Polars publishes no free-threaded wheel, so `pyhdb_rs[polars]` and `pyhdb_rs[all]` cannot be installed on 3.14t or 3.15t. Use the `pandas` extra or plain PyArrow there.
+
 ## Quick start
 
 ```python
@@ -289,7 +305,31 @@ For `read_timeout`, `None` or `0` means no timeout (`ConnectionConfig(read_timeo
 
 ## Threads
 
-Synchronous calls release the GIL while they wait for HANA, so other Python threads keep running.
+Synchronous calls release the GIL while they wait for HANA, so other Python threads keep running. `pyhdb_rs.threadsafety` is `2`: threads may share the module and connections, but not cursors.
+
+**Rule of thumb:** give each thread its own connection.
+
+```python
+from concurrent.futures import ThreadPoolExecutor
+
+from pyhdb_rs import ConnectionBuilder
+
+
+def count_rows(region: str) -> int:
+    conn = ConnectionBuilder.from_url("hdbsql://USER:PASSWORD@HOST:39017").build()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT COUNT(*) FROM SALES WHERE REGION = ?", [region])
+        return cursor.fetchone()[0]
+    finally:
+        conn.close()
+
+
+with ThreadPoolExecutor(max_workers=4) as pool:
+    totals = list(pool.map(count_rows, ["US", "EU", "APAC", "LATAM"]))
+```
+
+Do not share one cursor between threads. A cursor holds the state of one result set, and concurrent `execute` and `fetch` calls on it can raise `ProgrammingError` (for example `no active result set`). On free-threaded Python (3.14t, 3.15t) threads run truly in parallel, so this is more likely than with the GIL. For concurrent queries on a pool, see [Connection pooling](#connection-pooling).
 
 ## Connection statistics
 
@@ -368,7 +408,7 @@ def query_data(uri: str, status: str) -> list[tuple[int, str, str]]:
 
 ## Requirements
 
-- Python >= 3.12
+- Python >= 3.12 (3.12 to 3.15, plus free-threaded 3.14t and 3.15t; see [Supported Python versions](#supported-python-versions))
 
 ## Development
 
