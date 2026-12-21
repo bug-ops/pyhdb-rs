@@ -3,7 +3,7 @@
 [![Crates.io](https://img.shields.io/crates/v/hdbconnect-mcp)](https://crates.io/crates/hdbconnect-mcp)
 [![docs.rs](https://img.shields.io/docsrs/hdbconnect-mcp)](https://docs.rs/hdbconnect-mcp)
 [![License](https://img.shields.io/badge/license-Apache%202.0%20OR%20MIT-blue.svg)](../../LICENSE-APACHE)
-[![MSRV](https://img.shields.io/badge/MSRV-1.96-blue)](https://www.rust-lang.org)
+[![MSRV](https://img.shields.io/badge/MSRV-1.100-blue)](https://www.rust-lang.org)
 [![CI](https://github.com/bug-ops/pyhdb-rs/workflows/CI/badge.svg)](https://github.com/bug-ops/pyhdb-rs/actions/workflows/ci.yml)
 [![codecov](https://codecov.io/gh/bug-ops/pyhdb-rs/branch/main/graph/badge.svg?flag=hdbconnect-mcp)](https://codecov.io/gh/bug-ops/pyhdb-rs)
 
@@ -35,7 +35,7 @@ cargo install --path .
 ```
 
 > [!IMPORTANT]
-> Requires Rust 1.96 or later. See the [`hdbconnect-arrow` MSRV policy](../hdbconnect-arrow/README.md#msrv-policy) (this crate shares the workspace MSRV).
+> Requires Rust 1.100 or later. See the [`hdbconnect-arrow` MSRV policy](../hdbconnect-arrow/README.md#msrv-policy) (this crate shares the workspace MSRV).
 
 ## Quick Start
 
@@ -474,6 +474,17 @@ use hdbconnect_mcp::auth::SignaturePolicy;
 
 let config = config.with_signature_policy(SignaturePolicy::QuantumResistantOnly);
 ```
+
+**Note:** By default, tokens signed with classical algorithms (RSA, ECDSA, EdDSA) are accepted, because `AnySupported` is the default. These signatures are not post-quantum safe. To accept only quantum-resistant signatures when you use OIDC, set the policy on `OidcConfig`; every validator built from it (`OidcClient`, `CachedOidcClient`) then enforces it:
+
+```rust,ignore
+use hdbconnect_mcp::{OidcConfig, SignaturePolicy};
+
+let config = OidcConfig::new("https://idp.example.com", "client-id")?
+    .with_signature_policy(SignaturePolicy::QuantumResistantOnly);
+```
+
+Check that your identity provider signs with ML-DSA before you switch: most providers still use RSA or ECDSA, and their tokens are rejected under `QuantumResistantOnly`.
 
 **Signing keys (JWKS):**
 - A malformed RSA, EC or OKP key is skipped with a warning that names the reason; the other keys still load.

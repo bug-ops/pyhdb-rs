@@ -3,7 +3,7 @@
 //! `transport/numbers.rs` exists because of this behaviour. The test drives rmcp's own line
 //! transport (no screen) with `1e309` in request 1 and a plain request 2. As long as request 2
 //! arrives first and nothing is written back, the screen is still required. When rmcp starts to
-//! answer request 1 this test fails: shrink the screen (see the follow-up issue for the
+//! answer request 1 this test fails: shrink the screen (follow-up #439 tracks the
 //! upstream report) and delete the canary.
 //!
 //! Checked against rmcp 3.16.0.

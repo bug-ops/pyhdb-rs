@@ -2,6 +2,8 @@
 
 #[cfg(feature = "auth")]
 pub mod auth;
+#[cfg(feature = "http")]
+mod bearer;
 pub mod cache;
 mod call;
 mod catalog;

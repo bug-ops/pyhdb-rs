@@ -13,6 +13,7 @@ use super::claims::AuthenticatedUser;
 use super::config::{AuthConfig, AuthMode};
 use super::jwt::JwtValidator;
 use super::tenant::TenantResolver;
+use crate::bearer::token_matches;
 
 /// Authentication state for middleware
 #[derive(Clone)]
@@ -95,7 +96,12 @@ fn validate_bearer_token(request: &Request, expected: &str) -> Result<(), Status
         .and_then(|v: &axum::http::HeaderValue| v.to_str().ok());
 
     match auth_header {
-        Some(h) if h.starts_with("Bearer ") && &h[7..] == expected => Ok(()),
+        Some(h)
+            if h.strip_prefix("Bearer ")
+                .is_some_and(|presented| token_matches(expected, presented)) =>
+        {
+            Ok(())
+        }
         Some(_) => {
             tracing::warn!("Invalid bearer token");
             Err(StatusCode::UNAUTHORIZED)
@@ -121,12 +127,10 @@ async fn validate_jwt_token(
             StatusCode::UNAUTHORIZED
         })?;
 
-    if !auth_header.starts_with("Bearer ") {
+    let Some(token) = auth_header.strip_prefix("Bearer ") else {
         tracing::warn!("Invalid Authorization header format");
         return Err(StatusCode::UNAUTHORIZED);
-    }
-
-    let token = &auth_header[7..];
+    };
 
     let validator = state.jwt_validator.as_ref().ok_or_else(|| {
         tracing::error!("JWT validator not configured");

@@ -45,6 +45,7 @@ cache = ["dep:parking_lot"]
 # Entry points for the targets in `fuzz/`.
 fuzzing = []
 http = [
+    "dep:aws-lc-rs",
     "rmcp/server-side-http",
     "rmcp/transport-streamable-http-server",
     "dep:axum",
