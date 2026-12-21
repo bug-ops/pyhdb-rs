@@ -30,11 +30,8 @@ This project adheres to the Contributor Covenant code of conduct. By participati
 ### Prerequisites
 
 - Rust 1.96+ (see `rust-version` in Cargo.toml for MSRV)
-- Python 3.12+
-- [uv](https://docs.astral.sh/uv/) for the Python environment
-- [maturin](https://github.com/PyO3/maturin) for building Python wheels
-- [cargo-nextest](https://nexte.st/) for running tests
-- [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) for security audits
+- [mise](https://mise.jdx.dev) installs the pinned Python, uv, cargo-nextest, cargo-deny, cargo-llvm-cov and zizmor from `.config/mise/` (locked per platform) and runs the project tasks (`mise tasks`)
+- maturin, ruff, mypy and pytest are pinned in `python/uv.lock` and run through uv
 
 ### Installation
 
@@ -49,8 +46,8 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 # Install nightly toolchain for formatting
 rustup install nightly
 
-# Install development tools
-cargo install cargo-nextest cargo-deny cargo-llvm-cov
+# Install the pinned development tools
+mise install
 
 # Install Python dependencies
 cd python
@@ -118,6 +115,8 @@ ruff format --config python/ruff.toml python/ tests/
 cd python && mypy pyhdb_rs
 ```
 
+Or run all three with the pinned versions: `mise run lint:python`.
+
 ## Testing
 
 ### Running Tests
@@ -137,6 +136,8 @@ cd python && pytest --benchmark-disable
 cargo llvm-cov --workspace --all-features --exclude hdbconnect-py
 ```
 
+The same checks run as mise tasks: `mise run test:rust`, `mise run test:rust-py`, `mise run test:python` (after `mise run wheel:build` and `mise run py:install-wheel`) and `mise run coverage:rust`. Python benchmarks run with `mise run bench:python`.
+
 ### End-to-end tests
 
 `tests/e2e/` runs the wheel and the MCP server against an in-repository HANA stand-in, so no database is needed. `HDB_MCP_BIN` names the server binary; the main MCP tests are skipped without it.
@@ -149,6 +150,8 @@ uv sync --frozen --extra dev --no-install-project
 uv pip install --no-index --find-links dist pyhdb_rs --reinstall-package pyhdb_rs
 PYTHONSAFEPATH=1 HDB_MCP_BIN="$PWD/../target/debug/hdbconnect-mcp" uv run --no-sync pytest ../tests/e2e
 ```
+
+With mise, `mise run build:mcp` and `mise run test:e2e` replace the commands above; run `mise run wheel:build` and `mise run py:install-wheel` first.
 
 The ML-DSA TLS test needs OpenSSL 3.5 or later, both as a CLI and in Python. CI sets `REQUIRE_MLDSA_TLS=1` so that it cannot be skipped there.
 
@@ -190,15 +193,12 @@ Python tests that require HANA are skipped when `HANA_TEST_URI` is not set.
 
 3. **Run the verification suite**:
    ```bash
-   cargo +nightly fmt --check && \
-   cargo clippy --workspace --all-features --all-targets -- -D warnings && \
-   cargo check --workspace && \
-   cargo nextest run --workspace --all-features --exclude hdbconnect-py && \
-   RUSTDOCFLAGS="--deny rustdoc::broken_intra_doc_links" cargo doc --no-deps --workspace && \
-   cargo deny check
+   mise run ci
+   mise run doc
+   mise run deny
    ```
 
-   For Python or binding changes, also run the ruff, pytest and end-to-end commands above.
+   `mise run ci` runs the `CI Gate` checks in order: formatting, clippy, ruff and mypy, the workflow audit, Rust tests, the MSRV check, the wheel build, Python tests, the stub check and the end-to-end tests. The MCP Docker image and the Python 3.13 and 3.14 legs run only in CI (set `MISE_ENV=py313` or `MISE_ENV=py314` to run the Python tasks, for example `MISE_ENV=py313 mise run test:python`, on that interpreter). No task needs a HANA instance: the end-to-end tests use the in-repository stand-in, and Python tests that need a live database skip themselves when `HANA_TEST_URI` is unset.
 
 4. **Update documentation**: If your changes affect the public API, update the relevant documentation
 

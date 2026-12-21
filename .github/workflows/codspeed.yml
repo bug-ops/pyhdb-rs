@@ -9,6 +9,9 @@ on:
 permissions:
   contents: read
 
+env:
+  MISE_TASK_RUN_AUTO_INSTALL: "false"
+
 jobs:
   # CPU simulation benchmarks (instruction counting)
   simulation:
@@ -112,10 +115,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Setup Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - name: Setup Python tooling
+        uses: ./.github/actions/setup-mise
         with:
-          python-version: "3.13"
+          install-args: python uv
 
       - name: Setup Rust toolchain
         uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3 # v1.3.0
@@ -124,16 +127,15 @@ jobs:
           cache-target: release
 
       - name: Build and install wheel
+        # Dependencies come from python/uv.lock (the bench extra), including maturin.
         run: |
-          pip install maturin
-          maturin build --release -m crates/hdbconnect-py/Cargo.toml
-          pip install target/wheels/*.whl
-
-      - name: Install benchmark dependencies
-        run: pip install pytest pytest-codspeed pytest-asyncio pyarrow polars pandas
+          mise run wheel:build -- --release
+          mise run py:install-wheel
+        env:
+          PY_EXTRA: bench
 
       - name: Run Python benchmarks
         uses: CodSpeedHQ/action@ca909ca8b60401c041f627a1d9117aa90dce9524 # v5.8.1
         with:
           mode: simulation
-          run: pytest tests/python/benchmarks/ --codspeed
+          run: mise run bench:python

@@ -8,6 +8,9 @@ on:
 permissions:
   contents: read
 
+env:
+  MISE_TASK_RUN_AUTO_INSTALL: "false"
+
 jobs:
   fuzz:
     name: Fuzz (${{ matrix.target }})
@@ -28,9 +31,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       # The URL parser lives in the PyO3 crate, which links against libpython.
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: ./.github/actions/setup-mise
         with:
-          python-version: "3.12"
+          install-args: python
       - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: cargo-fuzz
@@ -39,7 +42,7 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           mkdir -p "fuzz/corpus/$TARGET"
-          LD_LIBRARY_PATH="${pythonLocation}/lib" cargo +nightly fuzz run "$TARGET" \
+          LD_LIBRARY_PATH="$(mise exec -- python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')" cargo +nightly fuzz run "$TARGET" \
             "fuzz/corpus/$TARGET" "fuzz/seeds/$TARGET" -- -max_total_time=600
       - name: Upload failing inputs
         if: failure()

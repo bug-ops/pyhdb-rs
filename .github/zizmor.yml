@@ -1,0 +1,8 @@
+rules:
+  # actionlint 1.7.12 (the latest release) rejects the `$/...` syntax, so the local
+  # composite action keeps the `./...` form until actionlint parses it.
+  self-repository:
+    ignore:
+      - ci.yml
+      - codspeed.yml
+      - fuzz.yml
