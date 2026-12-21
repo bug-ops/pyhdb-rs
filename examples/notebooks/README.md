@@ -19,6 +19,8 @@ Interactive examples demonstrating pyhdb-rs features and best practices.
 
 ### Prerequisites
 
+You need Python 3.12 or later. The `all` extra includes Polars, which cannot be installed on free-threaded Python (3.14t, 3.15t).
+
 ```bash
 # Install pyhdb-rs with all features
 uv pip install pyhdb_rs[all]
@@ -44,7 +46,7 @@ Before running notebooks, set your HANA connection details:
 export HANA_TEST_URI="hdbsql://user:password@host:39017"
 ```
 
-Or edit the connection strings directly in each notebook.
+Notebooks 01 to 04 read `HANA_TEST_URI`. Other notebooks read separate variables such as `HANA_USER` and `HANA_PASSWORD`, or need the connection settings edited in the cells.
 
 ## What's New in v0.3.0
 

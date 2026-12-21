@@ -28,7 +28,7 @@ Apache Arrow integration for the [hdbconnect](https://crates.io/crates/hdbconnec
 
 ```toml
 [dependencies]
-hdbconnect-arrow = "0.6"
+hdbconnect-arrow = "0.7"
 ```
 
 Or with cargo-add:
@@ -39,6 +39,13 @@ cargo add hdbconnect-arrow
 
 > [!IMPORTANT]
 > Requires Rust 1.100 or later.
+
+## Upgrading to 0.7
+
+- The minimum Rust version is 1.100.
+- [Schema functions](#schema-mapping) return `Result`, and `BLOCATOR` is refused when the schema is built.
+- Date, time and timestamp text is parsed strictly: `24:00:00`, `YYYY-02-29` labels that exist only in the Julian calendar, out-of-range fields and fractions that are not 7 digits are errors. One rejected value fails the whole batch.
+- `DAYDATE` labels before 1582-10-15 are read as Julian, so `Date32` values differ from 0.6 by up to 10 days. See [Dates before 1583](#dates-before-1583).
 
 ## Usage
 
@@ -154,7 +161,7 @@ Enable the optional `profiling` feature flag to integrate [dhat](https://docs.rs
 
 ```toml
 [dependencies]
-hdbconnect-arrow = { version = "0.6", features = ["profiling"] }
+hdbconnect-arrow = { version = "0.7", features = ["profiling"] }
 ```
 
 This enables allocation tracking with zero impact on release builds through conditional compilation. See `src/profiling.rs` for usage examples.
@@ -267,7 +274,7 @@ Enable optional features in `Cargo.toml`:
 
 ```toml
 [dependencies]
-hdbconnect-arrow = { version = "0.6", features = ["test-utils", "profiling"] }
+hdbconnect-arrow = { version = "0.7", features = ["test-utils", "profiling"] }
 ```
 
 | Feature | Description | Default |
@@ -328,6 +335,10 @@ assert_eq!(HanaDate::from_days(19_721), Some(date));
 ```
 
 These semantics follow the hdbconnect 0.33 source (assumptions A1, the label format, and A2, the calendar). They are not yet verified against a live SAP HANA (#354); dates after 1582 are unaffected.
+
+## Formal verification
+
+The DECIMAL rescaling, rounding and parameter fit checks and the date and time conversion are modeled and proved in Lean 4 in [`formal/`](https://github.com/bug-ops/pyhdb-rs/tree/main/formal), and tested against that model. See [Formal Verification](https://github.com/bug-ops/pyhdb-rs/blob/main/CONTRIBUTING.md#formal-verification).
 
 ## API overview
 

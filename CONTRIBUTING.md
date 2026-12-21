@@ -30,8 +30,8 @@ This project adheres to the Contributor Covenant code of conduct. By participati
 
 ### Prerequisites
 
-- Rust 1.100+ (see `rust-version` in Cargo.toml for MSRV)
-- [mise](https://mise.jdx.dev) installs the pinned Python, uv, cargo-nextest, cargo-deny, cargo-llvm-cov and zizmor from `.config/mise/` (locked per platform) and runs the project tasks (`mise tasks`)
+- Rust 1.100+ (see `rust-version` in Cargo.toml for MSRV); `rust-toolchain.toml` selects the `stable` channel with clippy, and rustup manages Rust, not mise
+- [mise](https://mise.jdx.dev) installs the pinned Python, uv, cargo-nextest, cargo-deny, cargo-llvm-cov, cargo-hack, zizmor, actionlint and Lean from `.config/mise/` (locked per platform) and runs the project tasks (`mise tasks`)
 - maturin, ruff, mypy and pytest are pinned in `python/uv.lock` and run through uv
 
 ### Installation
@@ -47,7 +47,8 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 # Install nightly toolchain for formatting
 rustup install nightly
 
-# Install the pinned development tools
+# Trust the repository mise config, then install the pinned development tools
+mise trust
 mise install
 
 # Install Python dependencies
@@ -58,6 +59,24 @@ source .venv/bin/activate  # On Windows: .venv\Scripts\activate
 # Build the Python extension in development mode
 maturin develop
 ```
+
+### Python extras
+
+| Extra | Use |
+|-------|-----|
+| `dev` | Tests, linters, type checking, notebooks lint |
+| `dev-ft` | `dev` without polars and nbqa, for free-threaded interpreters |
+| `bench` | Python benchmarks (renamed from `benchmark` in 0.7.0) |
+
+### Dependency cooldown
+
+New dependency releases are ignored until they are 7 days old:
+
+- Cargo: `global-min-publish-age` in `.cargo/config.toml`
+- uv: `exclude-newer` in `python/pyproject.toml`
+- Dependabot: `cooldown` in `.github/dependabot.yml`
+
+For an urgent fix in a Rust crate, run `CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo update <crate> --precise <version>`.
 
 ### Free-threaded Python
 
@@ -107,6 +126,10 @@ cargo clippy --workspace --all-features --all-targets -- -D warnings
 
 Local builds fail on warnings, as CI does (`.cargo/config.toml`). While iterating, relax this with `--config 'build.warnings="warn"'`.
 
+Cargo's own lints are also denied (`[workspace.lints.cargo]`): unused dependencies, unused workspace dependencies and crates that do not inherit the workspace lints. Give a new crate `[lints] workspace = true`.
+
+`mise run lint:clippy-features` checks each `hdbconnect-mcp` feature on its own, because every feature must build alone.
+
 Lint gates deny `unsafe` code and warn on `unwrap`/`expect` outside tests. Suppress a lint only with `#[expect(lint, reason = "...")]`; `#[allow]` is rejected.
 
 Key style points:
@@ -122,14 +145,15 @@ We use [ruff](https://github.com/astral-sh/ruff) for Python linting and formatti
 
 ```bash
 # Run from the repository root
-ruff check --config python/ruff.toml python/ tests/
-ruff format --config python/ruff.toml python/ tests/
+ruff check --config python/ruff.toml python/ tests/ examples/ .github/scripts/
+ruff format --config python/ruff.toml python/ tests/ .github/scripts/
+ruff format --config python/ruff.toml --exclude '*.md' examples/
 
 # Type check
 cd python && mypy pyhdb_rs
 ```
 
-Or run all three with the pinned versions: `mise run lint:python`.
+`python/ruff.toml` is the only ruff configuration and enables the annotation and naming rules. `mise run lint:python` runs the checks with the pinned versions and also type-checks `examples/python` with mypy and `examples/notebooks` with nbqa.
 
 ## Testing
 
@@ -243,7 +267,7 @@ The approved statements in `formal/Hdb/Spec/` and the definitions they rely on i
    mise run deny
    ```
 
-   `mise run ci` runs the `CI Gate` checks in order: formatting, clippy, ruff and mypy, the workflow audit, Rust tests, the MSRV check, the wheel build, Python tests, the stub check and the end-to-end tests. The MCP Docker image and the Python 3.13, 3.14, 3.14t, 3.15 and 3.15t legs run only in CI (set `MISE_ENV=py313`, `py314`, `py314t`, `py315` or `py315t` to run the Python tasks, for example `MISE_ENV=py315 mise run test:python`, on that interpreter). No task needs a HANA instance: the end-to-end tests use the in-repository stand-in, and Python tests that need a live database skip themselves when `HANA_TEST_URI` is unset.
+   `mise run ci` runs the `CI Gate` checks in order: formatting, clippy (workspace and per MCP feature), ruff and mypy, the workflow checks (actionlint, zizmor, formal-verify isolation), Rust tests including `hdbconnect-py`, the MSRV check, the wheel build, Python tests, the stub check and the end-to-end tests. The MCP Docker image and the Python 3.13, 3.14, 3.14t, 3.15 and 3.15t legs run only in CI (set `MISE_ENV=py313`, `py314`, `py314t`, `py315` or `py315t` to run the Python tasks, for example `MISE_ENV=py315 mise run test:python`, on that interpreter). No task needs a HANA instance: the end-to-end tests use the in-repository stand-in, and Python tests that need a live database skip themselves when `HANA_TEST_URI` is unset.
 
 4. **Update documentation**: If your changes affect the public API, update the relevant documentation
 
@@ -261,7 +285,9 @@ The approved statements in `formal/Hdb/Spec/` and the definitions they rely on i
 - Ensure all CI checks pass
 - Add a `CHANGELOG.md` entry, and mark breaking changes
 
-CI requires the `CI Gate` check. It covers formatting, clippy, ruff, Rust tests on Linux, macOS and Windows, Python 3.12 to 3.15 tests (including free-threaded 3.14t and 3.15t) with a type stub check, both end-to-end jobs, the MCP Docker image, the MSRV build and a `zizmor` workflow audit. `cargo deny` and dependency review run in a separate workflow. Documentation-only changes skip most build and test jobs.
+CI requires the `CI Gate` check. It covers formatting, clippy, ruff, Rust tests on Linux, macOS and Windows, Python 3.12 to 3.15 tests (including free-threaded 3.14t and 3.15t) with a type stub check, both end-to-end jobs, the MCP Docker image, the MSRV build and the workflow checks (actionlint, zizmor, formal-verify isolation). The formal jobs are described in [Formal Verification](#formal-verification). `cargo deny` and dependency review run in a separate workflow. Documentation-only changes skip most build and test jobs.
+
+The Python test legs are listed once, in `.github/python-matrix.json`. Wheels are built only by the `.github/actions/build-wheels` action, which fails unless it produces exactly the `cp312-abi3`, `cp314-cp314t` and `cp315-abi3.abi3t` tags.
 
 Pin GitHub Actions to a full commit SHA with the version in a trailing comment.
 - Respond to review comments promptly

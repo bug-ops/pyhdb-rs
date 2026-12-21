@@ -8,7 +8,7 @@ tags:
   - ci
   - packaging
 created: 2026-12-21
-status: draft
+status: permanent
 related:
   - "[[010-python-315-free-threaded/spec|spec]]"
   - "[[constitution]]"
@@ -192,6 +192,8 @@ Approved during implementation (architect, lead, reviewer handoffs of the 2026-1
 | D6 | no zizmor change | `release.yml` in the `self-repository` ignore and an inline `# zizmor: ignore[self-repository]` on the composite's setup-mise call | actionlint rejects the local `uses: ./...` form zizmor flags; per-path ignores do not match |
 | D7 | classic repr on `CursorHoldability` | duplicate `__repr__` removed | the `abi3t` wheel warned (and failed under `-W error`) on 3.15; found by the implementation critic |
 | D8 | locks for the `t` envs if `mise lock` emits them | none emitted | `MISE_ENV=py314t mise lock` writes nothing new, so only `mise.py315.lock` exists |
+| D9 | version list in `ci.yml` | `.github/python-matrix.json` read by a `matrix` job (#448) | the list was written three times (#442) |
+| D10 | first job durations recorded in the PR (NFR-REL-011) | recorded here, from the #446 checks: test wheels 5 to 10 min, cross wheels 6.5 to 10 min, release wheel build 8 min, e2e-release 5 to 6 min, each test leg under 2 min | not written into the PR body |
 
 Not part of this spec but in the same PR: #404 closes with a canary test and follow-up #439; #422 is referenced (`Refs`), not closed; 3.13t is unsupported (PyO3 0.30 refuses free-threaded builds below 3.14).
 

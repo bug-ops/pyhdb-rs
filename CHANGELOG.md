@@ -7,52 +7,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-21
+
 ### Breaking Changes
 
-- **Workspace**: the minimum supported Rust version is 1.100 (was 1.96) (#446)
-- **`hdbconnect-mcp`**: `OidcConfig` gains a private `signature_policy` field, so it can no longer be built with a struct literal outside the crate; use the builder methods (#446)
+- **Workspace**: MSRV is 1.100 (was 1.96) (#446)
 - **`hdbconnect-arrow`**
-  - Date, time and timestamp text is parsed strictly: `24:00:00`, the 12 Julian-only `YYYY-02-29` labels (years 100-1500), out-of-range fields and non-7-digit or non-digit fractions are errors instead of being normalized; one rejected value aborts the batch (#421)
-  - Schema functions (`hana_type_to_arrow`, `hana_field_to_arrow`, `FieldMetadataExt`, `SchemaMapper`) return `Result`; `BLOCATOR` columns are rejected when the schema is built, not on the first value (#428)
-  - DAYDATE labels before 1582-10-15 are read as Julian dates (hybrid calendar): `Date32` values shift by up to 10 days against 0.6.0, labels 1582-10-05..14 are errors, raw values 0-2 saturate to 0001-01-01 (#428)
+  - Date, time and timestamp text is parsed strictly: `24:00:00`, Julian-only `YYYY-02-29` and malformed values abort the batch instead of being normalized (#421)
+  - Schema functions return `Result`, and `BLOCATOR` columns are rejected when the schema is built (#428)
+  - `FieldMetadataExt` and `SchemaFromHana` are sealed (#428)
+  - DAYDATE labels before 1582-10-15 are Julian: `Date32` shifts by up to 10 days, 1582-10-05..14 are errors, raw values 0-2 saturate to 0001-01-01 (#428)
 - **`pyhdb-rs`**
-  - Fetching a date, time or timestamp column raises an error for `24:00:00`, Julian-only `YYYY-02-29` labels and malformed values instead of returning a normalized value (#421)
-  - Dates before 1582-10-15 are read as Julian dates; `date`/`datetime` parameters are bound as raw HANA values, so `date(1,1,1)` is stored as raw 3 (shown as `0001-01-03`); `datetime` for `DAYDATE` keeps the date, for `SECONDDATE`/`SECONDTIME` drops the fraction (#428)
-  - The `benchmark` extra is renamed to `bench` (adds maturin and pytest-asyncio) (#413)
+  - Fetching `24:00:00`, Julian-only `YYYY-02-29` or malformed temporal values raises an error (#421)
+  - Dates before 1582-10-15 are Julian and temporal parameters bind as raw HANA values (`date(1,1,1)` reads back as `0001-01-03`) (#428)
+  - `datetime` parameters keep only the date for `DAYDATE` and drop the fraction for `SECONDDATE`/`SECONDTIME` (#428)
+  - The `benchmark` extra is renamed to `bench` (#413)
 - **`hdbconnect-mcp`**
-  - `JwtConfig.issuer` is an exact-string `Issuer` (a trailing slash is significant), `JwtConfig` gains the public field `signature_policy`, and `AuthError::{MissingKeyComponent, InvalidKey}` are removed (#428)
-  - `MCP_HTTP_BEARER_TOKEN` that is empty, has leading or trailing whitespace, contains control or non-ASCII characters, or is not valid Unicode stops the HTTP server at startup instead of starting a server that refuses every request (or, for a non-Unicode value, runs without authentication) (#448)
+  - `OidcConfig` can no longer be built with a struct literal outside the crate (#446)
+  - `JwtConfig.issuer` is an exact-string `Issuer`, `JwtConfig` gains `signature_policy`, and `AuthError` gains `AlgorithmNotAllowed` and loses `MissingKeyComponent` and `InvalidKey` (#428)
+  - An unusable `MCP_HTTP_BEARER_TOKEN` (empty, padded, non-ASCII, control characters, non-Unicode) stops the HTTP server at startup (#448)
 
 ### Added
 
-- **`pyhdb-rs`**: Python 3.15 and free-threaded wheels (`cp314-cp314t`, `cp315-abi3.abi3t`) next to `cp312-abi3`; the module declares `gil_used = false`; `dev-ft` extra and 3.14t/3.15/3.15t CI legs; 3.13t is unsupported (#446)
-- **`hdbconnect-mcp`**: `OidcConfig::with_signature_policy` selects the post-quantum-only signature policy for the OIDC client; a canary test tracks the `rmcp` handling of out-of-range JSON numbers (#446)
-- **Build**: dependency cooldown (`global-min-publish-age`, uv `exclude-newer`) and cargo lint gate (#446)
-- **`formal/`**: Lean 4 proofs (no Mathlib) of DECIMAL rescaling and rounding and of date/time conversion in `hdbconnect-arrow`, a JSON-lines oracle with `hdbconnect-formal-tests` differential tests, `mise run formal` and a `formal` CI job (#421)
-- **`hdbconnect-arrow`**: `HanaDate`, `TemporalError` and `HanaDate::from_datetime_label` for HANA day numbers and labels; Lean proofs and oracle tests for the DECIMAL parameter fit checks (D5-D7) (#428)
-- **`hdbconnect-mcp`**: `SignaturePolicy::QuantumResistantOnly` refuses classical JWT signatures (opt-in, default unchanged); an unknown `kid` triggers a rate-limited JWKS refresh (#428)
-- **CI**: per-feature clippy for `hdbconnect-mcp`, ruff/mypy/nbqa on `examples/`, formal-verify isolation checker (#428)
-- Benchmark group `temporal_text_parsing` in `hdbconnect-arrow` (#428)
+- **`pyhdb-rs`**: Python 3.15 and free-threaded wheels (`cp314t`, `cp315-abi3t`); 3.13t is unsupported (#446)
+- **`hdbconnect-arrow`**: `HanaDate` and `TemporalError` for HANA day numbers and labels (#428)
+- **`hdbconnect-mcp`**
+  - Opt-in `SignaturePolicy::QuantumResistantOnly`, also for OIDC via `OidcConfig::with_signature_policy` (#428, #446)
+  - An unknown `kid` triggers a rate-limited JWKS refresh (#428)
+- **Formal verification**: Lean 4 proofs and differential tests for DECIMAL and date/time conversion in `hdbconnect-arrow` (#421, #428)
 
 ### Changed
 
-- **CI**: the Python test matrix has one source, `.github/python-matrix.json` (#448)
-- **Build**: the `hdbconnect-mcp` runtime image is pinned by digest and Dependabot tracks the `docker` ecosystem (#448)
-- **`hdbconnect-py`**: parameter binding reports a typed `BindRefusal` and consumes values instead of cloning them; std bool-to-Result and prefix-stripping APIs replace manual code in `hdbconnect-mcp` and `hdbconnect-py` (#446)
-- **Python tooling**: `ruff.toml` is the single ruff config, so annotation and naming rules run (#446)
-- **CI**
-  - Wheels are built by one `build-wheels` action with explicit per-interpreter runs, and e2e runs on 3.12, 3.14t, 3.15 and 3.15t (#446)
-  - Tool versions and local tasks come from mise (`.config/mise/`, `mise run ci`); workflows drop `setup-python`/`setup-uv` and unpinned `pip install`, CodSpeed installs from `uv.lock`, actionlint joins workflow linting (#413)
+- **`hdbconnect-py`**: parameter binding consumes values instead of cloning them (#446)
+- **Build**: dependency cooldown, cargo lint gate, runtime image pinned by digest (#446, #448)
+- **CI**: mise-managed tools and local tasks, Python 3.14t/3.15/3.15t legs, single wheel build action and test matrix, wider lint coverage (#413, #428, #446, #448)
 
 ### Fixed
 
-- **`hdbconnect-mcp`**: `jwt_auth_middleware` returns a `Send` future and mounts with axum `from_fn_with_state` (#448)
-- **Dependencies**: yanked `ecdsa` 0.17.0 updated to 0.17.1 (#448)
-- **`hdbconnect-mcp`**: the static bearer token is compared in constant time (#446)
-- **`hdbconnect-arrow`**: `shortened` overflowed the scale for huge exponents and rejected long texts with a sign after the leading point that `BigDecimal` accepts (found by the D5 proof) (#428)
-- **`hdbconnect-mcp`**: one malformed RSA/EC/OKP JWK no longer fails the whole JWKS refresh; refresh after the TTL is single-flight and rate-limited and serves stale keys on failure; `auth` without `http` passes clippy on test targets (#428)
-- **`pyhdb-rs`**: `__arrow_c_stream__` stub signature takes `requested_schema: object | None`; `datetime` examples fixed after type checking (#428)
-- **CI**: `release.yml` shellcheck findings fixed and the actionlint ignore removed; run a release dry run before the next release (#428)
+- **`hdbconnect-arrow`**: DECIMAL parameter checks no longer overflow on huge exponents or reject a sign after a leading point (#428)
+- **`hdbconnect-mcp`**
+  - `jwt_auth_middleware` returns a `Send` future and mounts with axum `from_fn_with_state` (#448)
+  - The static bearer token is compared in constant time (#446)
+  - A malformed JWK no longer fails the whole JWKS refresh, and failed refreshes serve stale keys (#428)
+- **`pyhdb-rs`**: corrected `__arrow_c_stream__` type stub and `datetime` examples (#428)
+
+### Dependencies
+
+- Update `aws-lc-rs` to 1.20, `rmcp` to 3.16, `rustls` to 0.23.49, `tokio` to 1.55, replace yanked `ecdsa` 0.17.0, and bump CI actions (#409, #414, #415, #446, #448)
 
 ## [0.6.0] - 2026-12-08
 
@@ -997,7 +998,8 @@ Initial release of pyhdb-rs — high-performance Python driver for SAP HANA.
 - Build provenance attestations for all release artifacts
 - Dependency auditing with cargo-deny
 
-[Unreleased]: https://github.com/bug-ops/pyhdb-rs/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/bug-ops/pyhdb-rs/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/bug-ops/pyhdb-rs/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/bug-ops/pyhdb-rs/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/bug-ops/pyhdb-rs/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/bug-ops/pyhdb-rs/compare/v0.3.14...v0.4.0

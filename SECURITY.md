@@ -6,7 +6,7 @@ We release patches for security vulnerabilities in the following versions:
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 0.6.x   | :white_check_mark: |
+| 0.7.x   | :white_check_mark: |
 
 ## Reporting a Vulnerability
 
@@ -88,6 +88,8 @@ We regularly audit our dependencies for known vulnerabilities using:
 - [cargo-deny](https://github.com/EmbarkStudios/cargo-deny): Checks for security advisories
 - [cargo-audit](https://github.com/rustsec/rustsec): Audits Cargo.lock against RustSec database
 - Dependabot: Automated dependency updates
+
+New dependency releases wait 7 days before Cargo, uv and Dependabot pick them up, which limits exposure to compromised releases. GitHub Actions and Docker base images are pinned by commit SHA or digest.
 
 ## Security Audits
 

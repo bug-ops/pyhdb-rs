@@ -44,11 +44,11 @@ Credentials and tokens SHALL be redacted in every textual representation.
 
 ## NFR-SEC-002
 
-TLS SHALL verify the server certificate unless the user explicitly disables verification, and SHALL prefer hybrid post-quantum key exchange (`X25519MLKEM768`). Gaps: #397, #353.
+TLS SHALL verify the server certificate unless the user explicitly disables verification, and SHALL prefer hybrid post-quantum key exchange (`X25519MLKEM768`). Gaps: #397, #353, #422.
 
 ## NFR-SEC-003
 
-Dependency advisories SHALL fail CI unless an exception is recorded with a reason; third-party CI actions are pinned to commit SHAs. Gaps: #238.
+Dependency advisories SHALL fail CI unless an exception is recorded with a reason; third-party CI actions are pinned to commit SHAs, container base images are pinned by digest, and newly published dependency versions are held back for 7 days (Cargo, uv and Dependabot). Gaps: #238.
 
 ## NFR-COM-001
 
@@ -56,7 +56,7 @@ Supported: Python 3.12, 3.13, 3.14, 3.15 and the free-threaded 3.14t and 3.15t (
 
 ## NFR-MNT-001
 
-Every public item is documented; clippy runs with warnings denied. Gaps: #402.
+Every public item is documented; clippy runs with warnings denied, including each `hdbconnect-mcp` feature alone.
 
 ## NFR-MNT-002
 

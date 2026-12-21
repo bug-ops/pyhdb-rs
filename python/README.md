@@ -50,6 +50,17 @@ Every row installs a prebuilt wheel. No compiler is needed.
 
 **Note:** Free-threading support is declared as Beta (`Programming Language :: Python :: Free Threading :: 2 - Beta`). Importing `pyhdb_rs` keeps the GIL disabled. Polars publishes no free-threaded wheel, so `pyhdb_rs[polars]` and `pyhdb_rs[all]` cannot be installed on 3.14t or 3.15t. Use the `pandas` extra or plain PyArrow there.
 
+## Upgrading to 0.7.0
+
+Check these changes if you come from 0.6.0:
+
+- **Strict dates and times:** fetching a column with `24:00:00`, a `YYYY-02-29` label that exists only in the Julian calendar, or a malformed value raises an error instead of returning a normalized value.
+- **Dates before 1582-10-15:** they are read as Julian dates, and `date` and `datetime` parameters are bound as raw HANA values. See [Dates before 1583](#dates-before-1583). Review queries that compare such rows with text literals.
+- **Benchmark extra:** `benchmark` is renamed to `bench`.
+- **Source builds:** Rust 1.100 or later is required. Prebuilt wheels need no compiler.
+
+The [changelog](https://github.com/bug-ops/pyhdb-rs/blob/main/CHANGELOG.md) lists every change.
+
 ## Quick start
 
 ```python
@@ -422,6 +433,8 @@ pytest
 ruff check .
 mypy .
 ```
+
+Use the `dev-ft` extra on free-threaded Python and `bench` for benchmarks. The [contributing guide](https://github.com/bug-ops/pyhdb-rs/blob/main/CONTRIBUTING.md) describes the pinned toolchain and tasks.
 
 ## Documentation
 
