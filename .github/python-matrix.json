@@ -1,0 +1,8 @@
+[
+  {"python-version": "3.12", "mise-env": "", "wheel-tag": "cp312-abi3", "gil-disabled": "0", "extra": "dev", "e2e": true},
+  {"python-version": "3.13", "mise-env": "py313", "wheel-tag": "cp312-abi3", "gil-disabled": "0", "extra": "dev", "e2e": false},
+  {"python-version": "3.14", "mise-env": "py314", "wheel-tag": "cp312-abi3", "gil-disabled": "0", "extra": "dev", "e2e": false},
+  {"python-version": "3.14t", "mise-env": "py314t", "wheel-tag": "cp314-cp314t", "gil-disabled": "1", "extra": "dev-ft", "e2e": true},
+  {"python-version": "3.15", "mise-env": "py315", "wheel-tag": "cp315-abi3.abi3t", "gil-disabled": "0", "extra": "dev", "e2e": true},
+  {"python-version": "3.15t", "mise-env": "py315t", "wheel-tag": "cp315-abi3.abi3t", "gil-disabled": "1", "extra": "dev-ft", "e2e": true}
+]

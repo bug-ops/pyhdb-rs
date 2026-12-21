@@ -162,7 +162,7 @@ docker run -p 127.0.0.1:8080:8080 \
   hdbconnect-mcp
 ```
 
-The image uses the HTTP transport and binds to `127.0.0.1` inside the container, so set `MCP_HTTP_HOST=0.0.0.0` to reach a published port. `GET /health` reports that the server is up.
+The image uses the HTTP transport and binds to `127.0.0.1` inside the container, so set `MCP_HTTP_HOST=0.0.0.0` to reach a published port. A token that fails the [validation rules](#http) stops the container at startup. `GET /health` reports that the server is up.
 
 ## MCP Tools
 
@@ -390,7 +390,7 @@ Enable HTTP transport for remote MCP access.
 hdbconnect-mcp = { version = "0.6", features = ["http"] }
 ```
 
-Run with `--transport http --http-host 0.0.0.0 --http-port 8080`. To require authentication, set `MCP_HTTP_BEARER_TOKEN`: every HTTP request must then send `Authorization: Bearer <token>` with that exact value. The server binary compares this static token and does not validate JWT or OIDC tokens, even when built with the [`auth`](#auth) feature. See [`deploy/`](deploy/) for a sample systemd unit and Kubernetes manifests.
+Run with `--transport http --http-host 0.0.0.0 --http-port 8080`. To require authentication, set `MCP_HTTP_BEARER_TOKEN`: every HTTP request must then send `Authorization: Bearer <token>` with that exact value. The token must be printable ASCII (`0x20` to `0x7E`, interior spaces allowed) with no leading or trailing whitespace; an empty, blank, non-ASCII, control-character or non-Unicode value stops startup with a configuration error that names `MCP_HTTP_BEARER_TOKEN` and never prints the value. An unset variable still means no bearer authentication. The server binary compares this static token and does not validate JWT or OIDC tokens, even when built with the [`auth`](#auth) feature. See [`deploy/`](deploy/) for a sample systemd unit and Kubernetes manifests.
 
 ### `cache`
 

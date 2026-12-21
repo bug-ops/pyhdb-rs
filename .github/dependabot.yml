@@ -54,3 +54,17 @@ updates:
       github-actions:
         patterns:
           - "*"
+
+  # Docker base images
+  - package-ecosystem: docker
+    directory: "/crates/hdbconnect-mcp"
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    cooldown:
+      default-days: 7
+    groups:
+      docker-images:
+        patterns:
+          - "*"

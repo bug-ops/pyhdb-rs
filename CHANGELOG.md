@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The `benchmark` extra is renamed to `bench` (adds maturin and pytest-asyncio) (#413)
 - **`hdbconnect-mcp`**
   - `JwtConfig.issuer` is an exact-string `Issuer` (a trailing slash is significant), `JwtConfig` gains the public field `signature_policy`, and `AuthError::{MissingKeyComponent, InvalidKey}` are removed (#428)
+  - `MCP_HTTP_BEARER_TOKEN` that is empty, has leading or trailing whitespace, contains control or non-ASCII characters, or is not valid Unicode stops the HTTP server at startup instead of starting a server that refuses every request (or, for a non-Unicode value, runs without authentication) (#448)
 
 ### Added
 
@@ -35,6 +36,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **CI**: the Python test matrix has one source, `.github/python-matrix.json` (#448)
+- **Build**: the `hdbconnect-mcp` runtime image is pinned by digest and Dependabot tracks the `docker` ecosystem (#448)
 - **`hdbconnect-py`**: parameter binding reports a typed `BindRefusal` and consumes values instead of cloning them; std bool-to-Result and prefix-stripping APIs replace manual code in `hdbconnect-mcp` and `hdbconnect-py` (#446)
 - **Python tooling**: `ruff.toml` is the single ruff config, so annotation and naming rules run (#446)
 - **CI**
@@ -43,6 +46,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`hdbconnect-mcp`**: `jwt_auth_middleware` returns a `Send` future and mounts with axum `from_fn_with_state` (#448)
+- **Dependencies**: yanked `ecdsa` 0.17.0 updated to 0.17.1 (#448)
 - **`hdbconnect-mcp`**: the static bearer token is compared in constant time (#446)
 - **`hdbconnect-arrow`**: `shortened` overflowed the scale for huge exponents and rejected long texts with a sign after the leading point that `BigDecimal` accepts (found by the D5 proof) (#428)
 - **`hdbconnect-mcp`**: one malformed RSA/EC/OKP JWK no longer fails the whole JWKS refresh; refresh after the TTL is single-flight and rate-limited and serves stale keys on failure; `auth` without `http` passes clippy on test targets (#428)
