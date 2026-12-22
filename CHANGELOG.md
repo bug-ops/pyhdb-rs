@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Release**: publishing to crates.io no longer fails on the dependency cooldown for sibling crates
+- **Release**: publishing to crates.io no longer fails on the dependency cooldown for sibling crates (#453)
 
 ## [0.7.0] - 2026-12-21
 
