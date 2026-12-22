@@ -277,6 +277,9 @@ jobs:
           registry-token: ${{ steps.auth.outputs.token }}
           ignore-unpublished-changes: true
           publish-delay: 15000  # 15s delay between publishes
+        env:
+          # Sibling crates were published seconds ago; Cargo.lock still pins third-party versions.
+          CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE: allow
 
   create-release:
     name: Create GitHub Release
