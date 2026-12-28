@@ -45,7 +45,7 @@ dev-ft = [
     "pandas>=2.0",
     "pyarrow>=22.0",
     "pandas-stubs>=2.0",
-    "pyarrow-stubs>=20.0,<26",
+    "pyarrow-stubs>=20.0,<27",
 ]
 dev = ["pyhdb_rs[dev-ft]", "polars>=1.0", "nbqa>=1.9"]
 bench = [
