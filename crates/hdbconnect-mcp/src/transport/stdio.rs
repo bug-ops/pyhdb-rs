@@ -87,7 +87,7 @@ async fn screen(
         if !oversized && line.len().saturating_add(take) > DEFAULT_MAX_LINE_LENGTH {
             oversized = true;
             forward.write_all(&line).await?;
-            line = Vec::new();
+            line.clear();
         }
         if oversized {
             forward.write_all(&available[..take]).await?;
