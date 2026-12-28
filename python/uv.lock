@@ -972,7 +972,7 @@ requires-dist = [
     { name = "pyarrow", marker = "extra == 'bench'", specifier = ">=22.0" },
     { name = "pyarrow", marker = "extra == 'dev-ft'", specifier = ">=22.0" },
     { name = "pyarrow", marker = "extra == 'pandas'", specifier = ">=22.0" },
-    { name = "pyarrow-stubs", marker = "extra == 'dev-ft'", specifier = ">=20.0,<26" },
+    { name = "pyarrow-stubs", marker = "extra == 'dev-ft'", specifier = ">=20.0,<27" },
     { name = "pyhdb-rs", extras = ["dev-ft"], marker = "extra == 'dev'" },
     { name = "pytest", marker = "extra == 'bench'", specifier = ">=9.0" },
     { name = "pytest", marker = "extra == 'dev-ft'", specifier = ">=9.0" },
