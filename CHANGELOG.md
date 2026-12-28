@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Specs**: draft specification for an opt-in microsecond Arrow timestamp unit
+- **Specs**: draft specification for an opt-in microsecond Arrow timestamp unit (#523)
 
 ### Fixed
 
