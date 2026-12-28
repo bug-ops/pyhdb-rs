@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Specs**: draft specification for an opt-in microsecond Arrow timestamp unit
+
 ### Fixed
 
 - **Release**: publishing to crates.io no longer fails on the dependency cooldown for sibling crates (#453)
