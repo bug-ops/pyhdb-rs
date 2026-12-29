@@ -22,7 +22,7 @@ pub const PROCEDURE_CONFIRMATION_SETTING: &str =
     "[procedure] require_confirmation or HANA_PROCEDURE_CONFIRM";
 
 /// Elicitation message template for DML confirmation
-pub const ELICIT_DML_CONFIRMATION: &str = "You are about to execute a DML operation.\n\nStatement: <sql>\n\nThis operation may modify data in the database. Type 'yes' to confirm or 'no' to cancel.";
+pub const ELICIT_DML_CONFIRMATION: &str = "You are about to execute a DML operation.\n\nStatement: <sql>\n\nThis operation may modify data in the database. Select 'confirm' to run it, or decline to cancel.";
 
 /// Placeholder for SQL in DML confirmation message
 pub const DML_SQL_PLACEHOLDER: &str = "<sql>";

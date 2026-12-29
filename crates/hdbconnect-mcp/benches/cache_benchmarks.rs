@@ -11,7 +11,7 @@
 
 use std::hint::black_box;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use hdbconnect_mcp::cache::{
@@ -315,6 +315,38 @@ fn bench_concurrent_access(c: &mut Criterion) {
         );
     }
 
+    group.bench_function("get_1mib_8_readers", |b| {
+        let rt = Runtime::new().unwrap();
+        let cache = InMemoryCache::new();
+        let key = create_test_key(0);
+        rt.block_on(cache.set(&key, &create_test_value(1 << 20), None))
+            .unwrap();
+
+        // Every reader does `iters` gets, so the reported time is that of one contended get.
+        b.to_async(&rt).iter_custom(|iters| {
+            let cache = cache.clone();
+            let key = key.clone();
+            async move {
+                let start = Instant::now();
+                let readers: Vec<_> = (0..8)
+                    .map(|_| {
+                        let cache = cache.clone();
+                        let key = key.clone();
+                        tokio::spawn(async move {
+                            for _ in 0..iters {
+                                let _ = black_box(cache.get(&key).await);
+                            }
+                        })
+                    })
+                    .collect();
+                for reader in readers {
+                    reader.await.unwrap();
+                }
+                start.elapsed()
+            }
+        });
+    });
+
     group.finish();
 }
 
@@ -362,6 +394,27 @@ fn bench_memory_overhead(c: &mut Criterion) {
             let v = value.clone();
             async move {
                 cache.set(&key, &v, None).await.unwrap();
+            }
+        });
+    });
+
+    let full_cache = InMemoryCache::new().with_max_entries(10_000);
+    rt.block_on(async {
+        for i in 0..10_000 {
+            full_cache
+                .set(&create_test_key(i), &value, None)
+                .await
+                .unwrap();
+        }
+    });
+    let next = std::sync::atomic::AtomicUsize::new(10_000);
+
+    group.bench_function("set_at_default_capacity", |b| {
+        b.to_async(&rt).iter(|| {
+            let key = create_test_key(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+            let (cache, value) = (&full_cache, &value);
+            async move {
+                cache.set(&key, value, None).await.unwrap();
             }
         });
     });

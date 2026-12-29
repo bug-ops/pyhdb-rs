@@ -62,7 +62,7 @@ IF a configuration value or a key of a configuration file is invalid or unknown 
 
 ### FR-003
 
-THE SYSTEM SHALL support stdio (default) and, with feature `http`, streamable HTTP at `/mcp` with `/health`, configurable bind address (default 127.0.0.1:8080) and CORS origin. `/health` needs no credentials and returns `status` and `version`; `/metrics` and `/mcp` are behind authentication. CORS allows GET, POST and DELETE with the MCP request headers and exposes `Mcp-Session-Id`; an invalid origin is a configuration error. A request header must arrive within 10 s. At most 512 connections are served; above that `/health` still answers and other requests get 503 with `Connection: close` (at most 32 such connections). At most 256 sessions exist, and with JWT authentication at most 32 per subject; an `initialize` above a limit gets 503 with `Retry-After`. A slot is reserved before the session is created and freed when creation fails, is cancelled or the session ends.
+THE SYSTEM SHALL support stdio (default) and, with feature `http`, streamable HTTP at `/mcp` with `/health`, configurable bind address (default 127.0.0.1:8080) and CORS origin. `/health` needs no credentials and returns `status` and `version`; `/metrics` and `/mcp` are behind authentication. CORS allows GET, POST and DELETE with the MCP request headers and exposes `Mcp-Session-Id`; an invalid origin is a configuration error. Unless the configured origin is `*`, a request to `/mcp` with another `Origin` gets 403 before any tool runs, and one without `Origin` is not affected; a configured origin of a scheme without a default port and without a port matches every port. A request header must arrive within 10 s. At most 512 connections are served; above that `/health` still answers and other requests get 503 with `Connection: close` (at most 32 such connections). At most 256 sessions exist, and with JWT authentication at most 32 per subject; an `initialize` above a limit gets 503 with `Retry-After`. A slot is reserved before the session is created and freed when creation fails, is cancelled or the session ends.
 
 **Priority**: must
 
@@ -77,6 +77,8 @@ WHEN the HTTP transport is exposed on a network THE SYSTEM SHALL accept requests
 WHEN SIGINT or SIGTERM arrives THE SYSTEM SHALL stop accepting requests, finish or cancel in-flight work within a bound, and exit. In-flight tool calls get 10 s and are answered; calls still running then, and new calls, receive a shutting-down error. Exit can follow the signal by about 11 s, so a supervisor's stop timeout must be longer.
 
 WHEN a client cancels a tool call THE SYSTEM SHALL end it and discard a connection with a running statement or open transaction. A commit that has started is not interrupted. A commit whose outcome cannot be established is logged as unknown. A driver panic during a call is answered with an internal error without the panic text, and the session is discarded.
+
+WHEN standard input of the stdio transport ends THE SYSTEM SHALL give running calls about 5 s and end those still running without a reply. The bound is shorter than after a signal because ending the input is how a client asks the server to exit. An `execute_dml`, or a `call_procedure` with `explicit_transaction`, that has not reached its commit commits nothing, except for what a procedure committed itself or changed with DDL. A `call_procedure` without `explicit_transaction`, and a commit already sent, have an unknown outcome.
 
 **Priority**: must
 
@@ -95,7 +97,7 @@ THE SYSTEM SHALL authenticate and authorize every network request according to t
 
 ### FR-007
 
-WHERE feature `cache` is enabled and configured THE SYSTEM SHALL cache metadata and query results with separate lifetimes, size bounds, and keys that isolate callers and policies. Enabling the cache SHALL require one documented setting; the backend defaults to memory. Keys and values together stay within `cache.max_total_bytes` (default 64 MiB); a larger value is not stored. Expired entries are evicted first, then the least recently used. Logs of cache keys carry no SQL. With JWT authentication the key scope includes subject, permission and tenant schema.
+WHERE feature `cache` is enabled and configured THE SYSTEM SHALL cache metadata and query results with separate lifetimes, size bounds, and keys that isolate callers and policies. Enabling the cache SHALL require one documented setting; the backend defaults to memory. Keys and values together stay within `cache.max_total_bytes` (default 64 MiB); a larger value is not stored. An entry whose lifetime exceeds the range of the clock does not expire. Expired entries are evicted first, then the least recently used. Logs of cache keys carry no SQL. With JWT authentication the key scope includes subject, permission and tenant schema.
 
 **Priority**: should
 
@@ -113,7 +115,7 @@ WHERE feature `telemetry` is enabled THE SYSTEM SHALL export traces over OTLP to
 
 ### FR-011
 
-THE SYSTEM SHALL write logs to stderr, optionally as JSON, keeping stdout for the stdio protocol and omitting credentials.
+THE SYSTEM SHALL write logs to stderr, optionally as JSON, keeping stdout for the stdio protocol and omitting credentials. Of the OTLP endpoint only scheme, host and port are shown, and nothing of it if an `@` follows the authority.
 
 **Priority**: must
 
@@ -125,7 +127,7 @@ THE SYSTEM SHALL ship a Dockerfile, Kubernetes manifests and a systemd unit that
 
 ### FR-013
 
-THE SYSTEM SHALL establish TLS to HANA, identity providers and telemetry collectors without panicking, preferring hybrid post-quantum key exchange.
+THE SYSTEM SHALL establish TLS to HANA, identity providers and telemetry collectors without panicking, preferring hybrid post-quantum key exchange. Sessions to HANA report application `hdbconnect-mcp` and the server version.
 
 **Priority**: must
 

@@ -11,7 +11,7 @@ use crate::constants::CACHE_SYSTEM_USER;
 
 /// Extract user identifier from `RequestContext` for cache key generation.
 ///
-/// The extraction follows the rmcp 0.14 extension propagation chain:
+/// The extraction follows the rmcp extension propagation chain:
 /// 1. HTTP middleware inserts `AuthenticatedUser` into request extensions
 /// 2. rmcp injects `http::request::Parts` into MCP extensions
 /// 3. This function extracts Parts, then `AuthenticatedUser` from nested extensions

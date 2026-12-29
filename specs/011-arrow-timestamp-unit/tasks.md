@@ -70,7 +70,7 @@ related:
 **Acceptance criteria**:
 - [x] Microsecond value compared with DB-API `datetime` for the same label
 - [x] `9999-12-31` read through Polars and pandas
-- [ ] All-null temporal benchmark back at the baseline, or the difference accepted (tracked in #539)
+- [ ] All-null temporal benchmark back at the baseline, or the difference accepted (tracked in #567)
 **Dependencies**: T003
 
 ## See Also

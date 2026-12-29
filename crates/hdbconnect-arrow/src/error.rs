@@ -22,16 +22,12 @@ type BoxError = Box<dyn StdError + Send + Sync>;
 ///
 /// # Example
 ///
-/// ```rust,ignore
-/// use hdbconnect_arrow::ArrowConversionError;
+/// ```
+/// use hdbconnect_arrow::types::hana::DecimalPrecision;
 ///
-/// fn handle_error(err: ArrowConversionError) {
-///     if err.is_unsupported_type() {
-///         eprintln!("Unsupported HANA type encountered");
-///     } else if err.is_schema_mismatch() {
-///         eprintln!("Schema mismatch detected");
-///     }
-/// }
+/// let error = DecimalPrecision::new(39).unwrap_err();
+/// assert!(error.is_invalid_precision());
+/// assert!(!error.is_schema_mismatch());
 /// ```
 #[derive(Debug)]
 pub struct ArrowConversionError {
@@ -374,7 +370,9 @@ impl ArrowConversionError {
     ///
     /// # Example
     ///
-    /// ```rust,ignore
+    /// ```
+    /// use hdbconnect_arrow::Result;
+    ///
     /// fn process_with_retry<T>(f: impl Fn() -> Result<T>) -> Result<T> {
     ///     for _ in 0..3 {
     ///         match f() {
@@ -385,6 +383,9 @@ impl ArrowConversionError {
     ///     }
     ///     f() // Final attempt
     /// }
+    ///
+    /// assert_eq!(process_with_retry(|| Ok(42))?, 42);
+    /// # Ok::<(), hdbconnect_arrow::ArrowConversionError>(())
     /// ```
     #[must_use]
     #[expect(clippy::match_same_arms, reason = "arms are grouped by error category")]

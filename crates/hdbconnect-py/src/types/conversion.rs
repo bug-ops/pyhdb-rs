@@ -1,12 +1,19 @@
 //! Conversion between Python and HANA types.
 
 use hdbconnect_arrow::HanaDate;
+use pyo3::PyTypeInfo;
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
+use pyo3::sync::PyOnceLock;
+use pyo3::types::{PyBytes, PyDate, PyDateTime, PyTime, PyType};
 
-use super::cache::{get_date_cls, get_datetime_cls, get_decimal_cls, get_time_cls};
 use super::temporal::{DayTicks, NANOS_PER_TICK, ORDINAL_OF_EPOCH, civil_date};
 use crate::error::PyHdbError;
+
+/// The `decimal.Decimal` class, which `PyO3` has no type of its own for.
+pub(super) fn decimal_class(py: Python<'_>) -> PyResult<&Bound<'_, PyType>> {
+    static DECIMAL: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+    DECIMAL.import(py, "decimal", "Decimal")
+}
 
 /// `datetime.date` of the day a HANA label names.
 ///
@@ -14,7 +21,7 @@ use crate::error::PyHdbError;
 /// day on the proleptic Gregorian one, so `1500-02-20` of HANA is `date(1500, 3, 1)`. The
 /// labels of the empty date and of the two days before 0001-01-03 read as `date(1, 1, 1)`.
 fn python_date<'py>(py: Python<'py>, label: &str) -> PyResult<Bound<'py, PyAny>> {
-    get_date_cls(py)?.call_method1("fromordinal", (day_of(label)?.days() + ORDINAL_OF_EPOCH,))
+    PyDate::type_object(py).call_method1("fromordinal", (day_of(label)?.days() + ORDINAL_OF_EPOCH,))
 }
 
 fn day_of(label: &str) -> PyResult<HanaDate> {
@@ -35,7 +42,7 @@ fn python_datetime<'py>(py: Python<'py>, label: &str) -> PyResult<Bound<'py, PyA
     let (year, month, day) = civil_date(date);
     let (hour, minute, second, microsecond) = ticks.clock();
     // One constructor call: this runs for every timestamp cell of a row-wise fetch.
-    get_datetime_cls(py)?.call1((year, month, day, hour, minute, second, microsecond))
+    PyDateTime::type_object(py).call1((year, month, day, hour, minute, second, microsecond))
 }
 
 /// `datetime.time` of an `HH:MM:SS` text; `24:00:00`, which HANA can store, has none.
@@ -50,7 +57,7 @@ fn python_time<'py>(py: Python<'py>, text: &str) -> PyResult<Bound<'py, PyAny>> 
     let (hour, minute, second, _) = time
         .ok_or_else(|| PyHdbError::data("the server sent a time that cannot be read"))?
         .clock();
-    get_time_cls(py)?.call1((hour, minute, second))
+    PyTime::type_object(py).call1((hour, minute, second))
 }
 
 /// Convert a HANA value to a Python object.
@@ -72,11 +79,7 @@ pub fn hana_value_to_python<'py>(
         HdbValue::STRING(s) => Ok(s.into_pyobject(py)?.clone().into_any()),
         HdbValue::BINARY(b) => Ok(PyBytes::new(py, b).clone().into_any()),
         // Decimal: convert to Python Decimal
-        HdbValue::DECIMAL(d) => {
-            let decimal_cls = get_decimal_cls(py)?;
-            let s = d.to_string();
-            decimal_cls.call1((s,))
-        }
+        HdbValue::DECIMAL(d) => decimal_class(py)?.call1((d.to_string(),)),
         HdbValue::DAYDATE(d) => python_date(py, &d.to_string()),
         HdbValue::SECONDTIME(t) => python_time(py, &t.to_string()),
         // Timestamp types: convert to Python datetime.datetime
@@ -184,7 +187,7 @@ mod tests {
                 ] {
                     clock.set_item(name, value)?;
                 }
-                let expected = get_datetime_cls(py)?
+                let expected = PyDateTime::type_object(py)
                     .call_method1("fromordinal", (hana_date.days() + ORDINAL_OF_EPOCH,))?
                     .call_method("replace", (), Some(&clock))?;
                 let actual = python_datetime(py, &label)?;

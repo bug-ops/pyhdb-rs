@@ -21,6 +21,8 @@ use crate::{Error, Result};
 /// assert!(AccessLevel::Read < AccessLevel::Execute);
 /// assert!(AccessLevel::Execute < AccessLevel::Write);
 /// ```
+///
+/// The variants are closed: matching them exhaustively is intended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AccessLevel {
     /// Catalog lookups and read-only queries.

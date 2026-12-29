@@ -765,7 +765,7 @@ class ArrowConfig:
 class ConnectionConfig:
     """Configuration for SAP HANA connection tuning.
 
-    Use with connect() or ConnectionPool() to customize connection behavior.
+    Use with connect() or ConnectionPoolBuilder.config() to customize connection behavior.
     All parameters have sensible defaults matching hdbconnect behavior.
 
     Example::
@@ -1403,7 +1403,7 @@ class Cursor:
     def execute(
         self,
         sql: str,
-        parameters: Sequence[Any] | dict[str, Any] | None = None,
+        parameters: Sequence[Any] | None = None,
     ) -> None:
         """Execute a SQL statement (query, DML or DDL).
 
@@ -1414,10 +1414,10 @@ class Cursor:
 
         Args:
             sql: SQL statement with ? placeholders for parameters
-            parameters: Optional parameters for parameterized queries (sequence or dict)
+            parameters: Optional sequence of parameters for parameterized queries
 
         Raises:
-            ProgrammingError: If SQL syntax is invalid
+            ProgrammingError: If SQL syntax is invalid or parameters is not a sequence
             OperationalError: If connection is closed
             DataError: If parameter types are invalid
 
@@ -1440,9 +1440,13 @@ class Cursor:
             seq_of_parameters: Sequence of parameter sequences for batch operations
 
         Raises:
-            ProgrammingError: If SQL syntax is invalid
+            ProgrammingError: If SQL syntax is invalid, or the rows or one of them are not
+                a sequence
             OperationalError: If connection is closed
             DataError: If parameter types are invalid
+            IntegrityError: If a row violates a constraint
+
+        The message of an error starts with "row N: " if the refused row is known.
 
         Example::
 

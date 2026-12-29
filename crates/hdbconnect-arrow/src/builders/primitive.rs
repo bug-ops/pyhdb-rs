@@ -12,8 +12,7 @@ use std::sync::Arc;
 
 use arrow_array::ArrayRef;
 use arrow_array::builder::{
-    ArrayBuilder, Float32Builder, Float64Builder, Int16Builder, Int32Builder, Int64Builder,
-    UInt8Builder,
+    Float32Builder, Float64Builder, Int16Builder, Int32Builder, Int64Builder, UInt8Builder,
 };
 
 use crate::Result;
@@ -41,6 +40,8 @@ macro_rules! impl_primitive_builder {
         #[derive(Debug)]
         pub struct $name {
             builder: $builder,
+            // Wide integer tables convert slower without this counter (cause unknown, see #539).
+            len: usize,
         }
 
         impl $name {
@@ -49,6 +50,7 @@ macro_rules! impl_primitive_builder {
             pub fn new(capacity: usize) -> Self {
                 Self {
                     builder: <$builder>::with_capacity(capacity),
+                    len: 0,
                 }
             }
 
@@ -84,19 +86,22 @@ macro_rules! impl_primitive_builder {
                         )));
                     }
                 }
+                self.len += 1;
                 Ok(())
             }
 
             fn append_null(&mut self) {
                 self.builder.append_null();
+                self.len += 1;
             }
 
             fn finish(&mut self) -> ArrayRef {
+                self.len = 0;
                 Arc::new(self.builder.finish())
             }
 
             fn len(&self) -> usize {
-                ArrayBuilder::len(&self.builder)
+                self.len
             }
 
             fn capacity(&self) -> Option<usize> {
@@ -160,6 +165,7 @@ mod tests {
         let result = builder.append_hana_value(&HdbValue::STRING("test".to_string()));
         assert!(result.is_err());
         assert!(result.unwrap_err().is_value_conversion());
+        assert_eq!(builder.len(), 0);
     }
 
     #[test]

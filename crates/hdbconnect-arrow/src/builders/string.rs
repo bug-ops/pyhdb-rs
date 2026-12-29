@@ -15,6 +15,7 @@ use arrow_array::builder::{
     LargeStringBuilder, StringBuilder,
 };
 use arrow_array::types::ByteArrayType;
+use arrow_schema::DataType;
 
 use crate::Result;
 use crate::traits::builder::HanaCompatibleBuilder;
@@ -345,12 +346,35 @@ impl FixedSizeBinaryBuilderWrapper {
     ///
     /// * `capacity` - Number of fixed-size binary values to pre-allocate
     /// * `byte_width` - Size of each binary value in bytes
-    #[must_use]
-    pub fn new(capacity: usize, byte_width: i32) -> Self {
-        Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns an unsupported Arrow type error for a negative `byte_width`, which
+    /// describes no `FixedSizeBinary` type.
+    ///
+    /// # Panics
+    ///
+    /// The `capacity * byte_width` bytes are allocated at once: a product that
+    /// cannot be allocated panics or aborts.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hdbconnect_arrow::builders::FixedSizeBinaryBuilderWrapper;
+    ///
+    /// assert!(FixedSizeBinaryBuilderWrapper::new(100, 16).is_ok());
+    /// assert!(FixedSizeBinaryBuilderWrapper::new(100, -1).is_err());
+    /// ```
+    pub fn new(capacity: usize, byte_width: i32) -> Result<Self> {
+        if byte_width < 0 {
+            return Err(crate::ArrowConversionError::unsupported_arrow_type(
+                DataType::FixedSizeBinary(byte_width),
+            ));
+        }
+        Ok(Self {
             builder: FixedSizeBinaryBuilder::with_capacity(capacity, byte_width),
             byte_width,
-        }
+        })
     }
 }
 
@@ -720,14 +744,14 @@ mod tests {
 
     #[test]
     fn test_fixed_size_binary_builder_new() {
-        let builder = FixedSizeBinaryBuilderWrapper::new(10, 4);
+        let builder = FixedSizeBinaryBuilderWrapper::new(10, 4).unwrap();
         assert_eq!(builder.len(), 0);
         assert_eq!(builder.byte_width, 4);
     }
 
     #[test]
     fn test_fixed_size_binary_builder_correct_size() {
-        let mut builder = FixedSizeBinaryBuilderWrapper::new(10, 4);
+        let mut builder = FixedSizeBinaryBuilderWrapper::new(10, 4).unwrap();
         builder
             .append_hana_value(&HdbValue::BINARY(vec![1, 2, 3, 4]))
             .unwrap();
@@ -742,7 +766,7 @@ mod tests {
 
     #[test]
     fn test_fixed_size_binary_builder_wrong_size_smaller() {
-        let mut builder = FixedSizeBinaryBuilderWrapper::new(10, 4);
+        let mut builder = FixedSizeBinaryBuilderWrapper::new(10, 4).unwrap();
         let result = builder.append_hana_value(&HdbValue::BINARY(vec![1, 2]));
         assert!(result.is_err());
         let err = result.unwrap_err();
@@ -752,14 +776,14 @@ mod tests {
 
     #[test]
     fn test_fixed_size_binary_builder_wrong_size_larger() {
-        let mut builder = FixedSizeBinaryBuilderWrapper::new(10, 4);
+        let mut builder = FixedSizeBinaryBuilderWrapper::new(10, 4).unwrap();
         let result = builder.append_hana_value(&HdbValue::BINARY(vec![1, 2, 3, 4, 5, 6]));
         assert!(result.is_err());
     }
 
     #[test]
     fn test_fixed_size_binary_builder_append_null() {
-        let mut builder = FixedSizeBinaryBuilderWrapper::new(10, 4);
+        let mut builder = FixedSizeBinaryBuilderWrapper::new(10, 4).unwrap();
         builder.append_null();
 
         let array = builder.finish();
@@ -772,7 +796,7 @@ mod tests {
 
     #[test]
     fn test_fixed_size_binary_builder_reject_non_binary() {
-        let mut builder = FixedSizeBinaryBuilderWrapper::new(10, 4);
+        let mut builder = FixedSizeBinaryBuilderWrapper::new(10, 4).unwrap();
         let result = builder.append_hana_value(&HdbValue::INT(42));
         assert!(result.is_err());
         assert!(result.unwrap_err().is_value_conversion());
@@ -781,18 +805,29 @@ mod tests {
     #[test]
     fn test_fixed_size_binary_builder_different_widths() {
         // Test with byte_width = 8
-        let mut builder8 = FixedSizeBinaryBuilderWrapper::new(10, 8);
+        let mut builder8 = FixedSizeBinaryBuilderWrapper::new(10, 8).unwrap();
         builder8
             .append_hana_value(&HdbValue::BINARY(vec![1, 2, 3, 4, 5, 6, 7, 8]))
             .unwrap();
         assert_eq!(builder8.len(), 1);
 
         // Test with byte_width = 16
-        let mut builder16 = FixedSizeBinaryBuilderWrapper::new(10, 16);
+        let mut builder16 = FixedSizeBinaryBuilderWrapper::new(10, 16).unwrap();
         builder16
             .append_hana_value(&HdbValue::BINARY(vec![0; 16]))
             .unwrap();
         assert_eq!(builder16.len(), 1);
+    }
+
+    #[test]
+    fn test_fixed_size_binary_builder_width_bounds() {
+        for byte_width in [-1, i32::MIN] {
+            let error = FixedSizeBinaryBuilderWrapper::new(10, byte_width).unwrap_err();
+            assert!(error.is_unsupported_arrow_type(), "{byte_width}");
+        }
+        for byte_width in [0, 70_000] {
+            assert!(FixedSizeBinaryBuilderWrapper::new(10, byte_width).is_ok());
+        }
     }
 
     #[test]

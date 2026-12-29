@@ -1,12 +1,16 @@
 //! Conversion of Python parameter values into values the driver can bind.
 
 use hdbconnect_arrow::HanaDate;
+use pyo3::PyTypeInfo;
 use pyo3::exceptions::{PyOverflowError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyByteArray, PyBytes, PyFloat, PyInt, PySequence, PyString};
+use pyo3::types::{
+    PyByteArray, PyBytes, PyDate, PyDateTime, PyFloat, PyInt, PySequence, PyString, PyTime,
+    PyTimeAccess,
+};
 use serde::{Serialize, Serializer};
 
-use super::cache::{get_date_cls, get_datetime_cls, get_decimal_cls, get_time_cls};
+use super::conversion::decimal_class;
 use super::refusal::BindRefusal;
 use super::target::{Binding, ParameterType, ValueClass};
 use super::temporal::{DayTicks, NANOS_PER_TICK, ORDINAL_OF_EPOCH};
@@ -189,7 +193,7 @@ impl From<Vec<SqlValue>> for ParameterRow {
 impl ParameterRow {
     /// Convert a Python sequence; nothing has been sent to the server if this fails.
     pub(crate) fn from_python(params: &Bound<'_, PyAny>) -> Result<Self, ConversionError> {
-        let sequence = params.cast::<PySequence>().map_err(PyErr::from)?;
+        let sequence = as_sequence(params)?;
         (0..sequence.len()?)
             .map(|i| {
                 python_to_sql(&sequence.get_item(i)?)
@@ -295,7 +299,7 @@ pub struct ParameterBatch(Vec<ParameterRow>);
 
 impl ParameterBatch {
     pub(crate) fn from_python(rows: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let sequence = rows.cast::<PySequence>()?;
+        let sequence = as_sequence(rows)?;
         (0..sequence.len()?)
             .map(|i| {
                 ParameterRow::from_python(&sequence.get_item(i)?)
@@ -310,6 +314,15 @@ impl ParameterBatch {
     }
 }
 
+/// The parameters of one execution, or the rows of a batch.
+fn as_sequence<'a, 'py>(
+    params: &'a Bound<'py, PyAny>,
+) -> Result<&'a Bound<'py, PySequence>, PyHdbError> {
+    params
+        .cast::<PySequence>()
+        .map_err(|_| PyHdbError::programming("parameters must be a sequence"))
+}
+
 /// The day of a `datetime.date`.
 fn python_date(obj: &Bound<'_, PyAny>) -> Result<HanaDate, ConversionError> {
     let ordinal: i32 = obj.call_method0("toordinal")?.extract()?;
@@ -317,6 +330,34 @@ fn python_date(obj: &Bound<'_, PyAny>) -> Result<HanaDate, ConversionError> {
         .checked_sub(ORDINAL_OF_EPOCH)
         .and_then(HanaDate::from_days)
         .ok_or_else(|| PyHdbError::data(BindRefusal::DateOutOfRange.to_string()).into())
+}
+
+/// Hour, minute, second and microsecond of a `datetime` or `time`.
+///
+/// The accessors of the base class give zero for an object that claims the class only through
+/// `__class__`, such as a proxy, so its fields are read by name.
+fn clock_fields(obj: &Bound<'_, PyAny>) -> PyResult<(u32, u32, u32, u32)> {
+    fn read(value: &impl PyTimeAccess) -> (u32, u32, u32, u32) {
+        (
+            value.get_hour().into(),
+            value.get_minute().into(),
+            value.get_second().into(),
+            value.get_microsecond(),
+        )
+    }
+    if let Ok(datetime) = obj.cast::<PyDateTime>() {
+        return Ok(read(datetime));
+    }
+    if let Ok(time) = obj.cast::<PyTime>() {
+        return Ok(read(time));
+    }
+    let field = |name: &str| obj.getattr(name)?.extract::<u32>();
+    Ok((
+        field("hour")?,
+        field("minute")?,
+        field("second")?,
+        field("microsecond")?,
+    ))
 }
 
 /// The day and time of a `datetime.datetime`; aware values are converted to UTC.
@@ -332,14 +373,9 @@ fn python_datetime(obj: &Bound<'_, PyAny>) -> Result<(HanaDate, DayTicks), Conve
             .getattr("utc")?;
         obj.call_method1("astimezone", (utc,))?
     };
-    let field = |name: &str| value.getattr(name)?.extract::<u32>();
-    let time = DayTicks::from_clock(
-        field("hour")?,
-        field("minute")?,
-        field("second")?,
-        field("microsecond")?,
-    )
-    .ok_or_else(|| PyHdbError::data("time of day is out of range"))?;
+    let (hour, minute, second, microsecond) = clock_fields(&value)?;
+    let time = DayTicks::from_clock(hour, minute, second, microsecond)
+        .ok_or_else(|| PyHdbError::data("time of day is out of range"))?;
     let time = with_nanoseconds(&value, time)?;
     Ok((python_date(&value)?, time))
 }
@@ -347,7 +383,7 @@ fn python_datetime(obj: &Bound<'_, PyAny>) -> Result<(HanaDate, DayTicks), Conve
 /// Add the nanoseconds a `datetime` subclass such as `pandas.Timestamp` holds beyond its
 /// microseconds.
 fn with_nanoseconds(obj: &Bound<'_, PyAny>, time: DayTicks) -> Result<DayTicks, ConversionError> {
-    if obj.get_type().is(&get_datetime_cls(obj.py())?) {
+    if obj.is_exact_instance_of::<PyDateTime>() {
         return Ok(time);
     }
     let Some(nanosecond) = obj.getattr_opt("nanosecond")? else {
@@ -363,11 +399,7 @@ fn with_nanoseconds(obj: &Bound<'_, PyAny>, time: DayTicks) -> Result<DayTicks, 
 
 /// Format a `datetime.time`, rejecting what HANA `TIME` cannot hold.
 fn format_time(obj: &Bound<'_, PyAny>) -> Result<String, ConversionError> {
-    let hour: u32 = obj.getattr("hour")?.extract()?;
-    let minute: u32 = obj.getattr("minute")?.extract()?;
-    let second: u32 = obj.getattr("second")?.extract()?;
-    let microsecond: u32 = obj.getattr("microsecond")?.extract()?;
-
+    let (hour, minute, second, microsecond) = clock_fields(obj)?;
     if microsecond > 0 {
         return Err(PyHdbError::data(
             "TIME has second precision; remove the microseconds from the value",
@@ -399,22 +431,24 @@ fn python_to_sql(obj: &Bound<'_, PyAny>) -> Result<SqlValue, ConversionError> {
     }
     let py = obj.py();
 
+    // `is_instance`, unlike a type check, accepts a proxy of these classes.
     // datetime before date: datetime is a subclass of date
-    if obj.is_instance(get_datetime_cls(py)?.as_any())? {
-        // `pandas.NaT` is a datetime subclass that, like NaN, is unequal to itself.
-        if !obj.get_type().is(&get_datetime_cls(py)?) && obj.ne(obj)? {
+    if obj.is_instance(&PyDateTime::type_object(py))? {
+        // `pandas.NaT` is a datetime subclass that, like NaN, is unequal to itself. It has no
+        // fields to read, so this check comes before the accessors.
+        if !obj.is_exact_instance_of::<PyDateTime>() && obj.ne(obj)? {
             return Ok(SqlValue::Null);
         }
         let (date, time) = python_datetime(obj)?;
         return Ok(SqlValue::DateTime { date, time });
     }
-    if obj.is_instance(get_date_cls(py)?.as_any())? {
+    if obj.is_instance(&PyDate::type_object(py))? {
         return Ok(SqlValue::Date(python_date(obj)?));
     }
-    if obj.is_instance(get_time_cls(py)?.as_any())? {
+    if obj.is_instance(&PyTime::type_object(py))? {
         return Ok(SqlValue::String(format_time(obj)?));
     }
-    if obj.is_instance(get_decimal_cls(py)?.as_any())? {
+    if obj.is_instance(decimal_class(py)?)? {
         return Ok(SqlValue::String(obj.str()?.extract()?));
     }
     // bool before int: bool is a subclass of int
@@ -670,6 +704,50 @@ mod tests {
                 python_to_sql(&timestamp(1)),
                 Err(ConversionError::Refused(_))
             );
+        });
+    }
+
+    /// `wrapt` and Django's `SimpleLazyObject` pass `isinstance` through `__class__` only.
+    #[test]
+    fn a_proxy_of_a_date_time_or_decimal_binds_like_the_value_itself() {
+        Python::initialize();
+        Python::attach(|py| {
+            let convert = |value: &str| {
+                let code = format!(
+                    "import datetime as dt, decimal
+class Proxy:
+    def __init__(self, wrapped):
+        self.wrapped = wrapped
+    __class__ = property(lambda self: type(self.wrapped))
+    def __getattr__(self, name):
+        return getattr(self.wrapped, name)
+    def __str__(self):
+        return str(self.wrapped)
+value = {value}"
+                );
+                format!("{:?}", python_to_sql(&evaluate(py, &code)))
+            };
+            for value in [
+                "dt.datetime(2024, 1, 2, 12, 30, 45, 123456)",
+                "dt.datetime(2024, 1, 2, 12, 30, 45, tzinfo=dt.timezone(dt.timedelta(hours=2)))",
+                "dt.date(2024, 1, 2)",
+                "dt.time(12, 30, 45)",
+                "decimal.Decimal('1.50')",
+            ] {
+                let expected = convert(value);
+                assert!(expected.starts_with("Ok("), "{value}: {expected}");
+                assert_eq!(convert(&format!("Proxy({value})")), expected, "{value}");
+            }
+            for value in [
+                "dt.time(12, 30, 45, 1)",
+                "dt.time(12, 30, tzinfo=dt.timezone.utc)",
+            ] {
+                let refused = convert(&format!("Proxy({value})"));
+                assert!(
+                    refused.starts_with("Err(Refused(Data("),
+                    "{value}: {refused}"
+                );
+            }
         });
     }
 

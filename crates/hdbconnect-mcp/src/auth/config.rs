@@ -14,6 +14,7 @@ use crate::bearer::BearerToken;
 
 /// Authentication mode
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub enum AuthMode {
     /// No authentication required (default for backward compatibility)
     #[default]
@@ -211,6 +212,7 @@ impl JwtConfig {
 
 /// How to map tenant ID to database schema
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub enum SchemaMappingStrategy {
     /// Use tenant ID directly as schema name (uppercase)
     #[default]

@@ -136,24 +136,28 @@ impl SchemaProfile {
 ///
 /// # Example
 ///
-/// ```rust,ignore
+/// ```rust,no_run
 /// use hdbconnect_arrow::conversion::HanaBatchProcessor;
 /// use hdbconnect_arrow::traits::streaming::BatchConfig;
+/// use hdbconnect_arrow::{ArrowTypeOptions, SchemaMapper};
 ///
-/// let schema = /* Arrow schema */;
-/// let config = BatchConfig::with_batch_size(10000);
-/// let mut processor = HanaBatchProcessor::new(Arc::new(schema), config)?;
+/// # async fn convert(mut result_set: hdbconnect_async::ResultSet) -> hdbconnect_arrow::Result<()> {
+/// let schema = SchemaMapper::schema_ref_from_result_set(&result_set, ArrowTypeOptions::default())?;
+/// let config = BatchConfig::with_batch_size(10_000);
+/// let mut processor = HanaBatchProcessor::new(schema, config)?;
 ///
-/// for row in result_set {
-///     if let Some(batch) = processor.process_row(row)? {
-///         // Process batch
+/// while let Some(row) = result_set.next_row().await? {
+///     if let Some(batch) = processor.process_row(&row)? {
+///         println!("{} rows", batch.num_rows());
 ///     }
 /// }
 ///
 /// // Don't forget to flush remaining rows
 /// if let Some(batch) = processor.flush()? {
-///     // Process final batch
+///     println!("{} rows", batch.num_rows());
 /// }
+/// # Ok(())
+/// # }
 /// ```
 pub struct HanaBatchProcessor {
     schema: SchemaRef,
@@ -303,11 +307,23 @@ impl HanaBatchProcessor {
     ///
     /// # Example
     ///
-    /// ```rust,ignore
-    /// use hdbconnect_arrow::traits::row::{MockRow, MockRowBuilder};
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use arrow_schema::{DataType, Field, Schema};
+    /// use hdbconnect_arrow::traits::row::MockRowBuilder;
+    /// use hdbconnect_arrow::{BatchConfig, HanaBatchProcessor};
+    ///
+    /// let schema = Arc::new(Schema::new(vec![
+    ///     Field::new("id", DataType::Int32, false),
+    ///     Field::new("name", DataType::Utf8, false),
+    /// ]));
+    /// let mut processor = HanaBatchProcessor::new(schema, BatchConfig::default())?;
     ///
     /// let row = MockRowBuilder::new().int(42).string("test").build();
-    /// let result = processor.process_row_generic(&row)?;
+    /// assert!(processor.process_row_generic(&row)?.is_none());
+    /// assert_eq!(processor.buffered_rows(), 1);
+    /// # Ok::<(), hdbconnect_arrow::ArrowConversionError>(())
     /// ```
     pub fn process_row_generic<R: RowLike>(&mut self, row: &R) -> Result<Option<RecordBatch>> {
         self.accept(row.len())?;

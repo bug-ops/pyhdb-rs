@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 use tower_http::cors::CorsLayer;
 use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
+use url::Url;
 
 use super::auth::{BearerAuth, bearer_auth_middleware};
 use super::numbers;
@@ -67,6 +68,7 @@ pub async fn run_http(
     if let Some(hosts) = http_config.allowed_hosts {
         config = config.with_allowed_hosts(hosts);
     }
+    config = config.with_allowed_origins(allowed_origin(&http_config.cors_origin));
 
     let max_body_bytes = config.max_request_body_bytes;
     let mcp_service =
@@ -157,6 +159,20 @@ async fn screen_numbers(request: Request, next: Next) -> Response {
     }
     next.run(Request::from_parts(parts, Body::from(bytes)))
         .await
+}
+
+/// The `Origin` the protocol layer accepts next to requests without one; `None` accepts all.
+fn allowed_origin(origin: &CorsOrigin) -> Option<String> {
+    let text = origin.as_str();
+    if text == "*" {
+        return None;
+    }
+    // The protocol layer lets an entry without a port match every port.
+    let default_port = Url::parse(text)
+        .ok()
+        .filter(|url| url.port().is_none())
+        .and_then(|url| url.port_or_known_default());
+    Some(default_port.map_or_else(|| text.to_owned(), |port| format!("{text}:{port}")))
 }
 
 fn build_cors_layer(origin: &CorsOrigin) -> Result<CorsLayer> {
@@ -322,6 +338,24 @@ mod tests {
                 allowed.split(',').any(|a| a == header),
                 "{header}: {allowed}"
             );
+        }
+    }
+
+    #[test]
+    fn the_origin_allow_list_names_the_port() {
+        for (configured, allowed) in [
+            ("*", None),
+            ("http://localhost:3000", Some("http://localhost:3000")),
+            ("http://localhost", Some("http://localhost:80")),
+            (
+                "https://app.example.com",
+                Some("https://app.example.com:443"),
+            ),
+            ("https://[::1]", Some("https://[::1]:443")),
+            ("tauri://localhost", Some("tauri://localhost")),
+        ] {
+            let origin = configured.parse::<CorsOrigin>().unwrap();
+            assert_eq!(allowed_origin(&origin).as_deref(), allowed, "{configured}");
         }
     }
 

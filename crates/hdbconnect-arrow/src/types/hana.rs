@@ -15,12 +15,14 @@ use crate::builders::decimal::{FLOATING_DECIMAL_PRECISION, FLOATING_DECIMAL_SCAL
 ///
 /// # Example
 ///
-/// ```rust,ignore
+/// ```
 /// use hdbconnect_arrow::types::hana::DecimalPrecision;
 ///
-/// let precision = DecimalPrecision::new(18)?; // OK
-/// let invalid = DecimalPrecision::new(0);     // Error
-/// let invalid = DecimalPrecision::new(39);    // Error
+/// let precision = DecimalPrecision::new(18)?;
+/// assert_eq!(precision.value(), 18);
+/// assert!(DecimalPrecision::new(0).is_err());
+/// assert!(DecimalPrecision::new(39).is_err());
+/// # Ok::<(), hdbconnect_arrow::ArrowConversionError>(())
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DecimalPrecision(u8);
@@ -71,12 +73,13 @@ impl TryFrom<u8> for DecimalPrecision {
 ///
 /// # Example
 ///
-/// ```rust,ignore
+/// ```
 /// use hdbconnect_arrow::types::hana::{DecimalPrecision, DecimalScale};
 ///
 /// let precision = DecimalPrecision::new(18)?;
-/// let scale = DecimalScale::new(2, precision)?;   // OK: 2 <= 18
-/// let invalid = DecimalScale::new(20, precision); // Error: 20 > 18
+/// assert_eq!(DecimalScale::new(2, precision)?.value(), 2);
+/// assert!(DecimalScale::new(20, precision).is_err());
+/// # Ok::<(), hdbconnect_arrow::ArrowConversionError>(())
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DecimalScale(i8);

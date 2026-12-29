@@ -172,9 +172,9 @@ impl BuilderFactory {
                 }
                 BuilderEnum::LargeBinary(Box::new(builder))
             }
-            DataType::FixedSizeBinary(size) if *size >= 0 => BuilderEnum::FixedSizeBinary(
-                Box::new(FixedSizeBinaryBuilderWrapper::new(rows, *size)),
-            ),
+            DataType::FixedSizeBinary(size) => BuilderEnum::FixedSizeBinary(Box::new(
+                FixedSizeBinaryBuilderWrapper::new(rows, *size)?,
+            )),
             other => return Err(ArrowConversionError::unsupported_arrow_type(other.clone())),
         })
     }

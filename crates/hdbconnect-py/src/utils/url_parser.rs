@@ -194,11 +194,14 @@ impl ParsedConnectionUrl {
     ///
     /// # Example
     ///
-    /// ```rust,ignore
+    /// ```
+    /// use hdbconnect::utils::ParsedConnectionUrl;
+    ///
     /// let parsed = ParsedConnectionUrl::parse("hdbsql://user:pass@host:30015/mydb")?;
     /// assert_eq!(parsed.host, "host");
     /// assert_eq!(parsed.port, 30015);
     /// assert_eq!(parsed.database, Some("mydb".to_string()));
+    /// # Ok::<(), hdbconnect::error::PyHdbError>(())
     /// ```
     pub fn parse(url: &str) -> Result<Self, PyHdbError> {
         let parsed =

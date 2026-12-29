@@ -16,11 +16,17 @@ use crate::types::hana::ArrowTypeOptions;
 ///
 /// # Example
 ///
-/// ```rust,ignore
+/// ```rust,no_run
+/// use hdbconnect_arrow::ArrowTypeOptions;
 /// use hdbconnect_arrow::schema::SchemaMapper;
 ///
-/// let schema = SchemaMapper::from_result_set(&result_set, ArrowTypeOptions::default())?;
-/// let fields = schema.fields();
+/// # fn map(result_set: &hdbconnect_async::ResultSet) -> hdbconnect_arrow::Result<()> {
+/// let schema = SchemaMapper::from_result_set(result_set, ArrowTypeOptions::default())?;
+/// for field in schema.fields() {
+///     println!("{}: {}", field.name(), field.data_type());
+/// }
+/// # Ok(())
+/// # }
 /// ```
 #[derive(Debug, Clone, Default)]
 pub struct SchemaMapper;

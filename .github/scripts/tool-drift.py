@@ -1,7 +1,8 @@
 """Report pinned tools that are older than their newest eligible release, and fail when any is.
 
-Covers the versions locked in .config/mise/mise.lock and the mise version of the setup-mise
-action. A release is eligible once it is as old as the Dependabot cooldown.
+Covers the versions locked in .config/mise/mise.lock, the mise version of the setup-mise action,
+the rustup and Rust versions of build-linux-binary.sh and the manylinux images of release.yml. A
+release is eligible once it is as old as the Dependabot cooldown.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ import re
 import subprocess
 import sys
 import tomllib
+import urllib.request
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -21,6 +23,9 @@ ROOT: Final = Path(__file__).resolve().parents[2]
 COOLDOWN_DAYS: Final = 7
 # Python stays on the floor of requires-python on purpose.
 PINNED_ON_PURPOSE: Final = frozenset({"python"})
+BUILD_SCRIPT: Final = ".github/scripts/build-linux-binary.sh"
+RELEASE_WORKFLOW: Final = ".github/workflows/release.yml"
+MANYLINUX_IMAGES: Final = ("manylinux_2_28_x86_64", "manylinux_2_28_aarch64")
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,7 +43,8 @@ class Pin:
 
 
 def _order(version: str) -> tuple[int, ...]:
-    return tuple(int(part) for part in version.split("."))
+    # Image tags add a rebuild number to their date: 2026.12.19-1.
+    return tuple(int(part) for part in re.split(r"[.-]", version))
 
 
 def _output(*command: str) -> str:
@@ -46,18 +52,55 @@ def _output(*command: str) -> str:
     return result.stdout.strip()
 
 
-def _newest_mise_release() -> str:
-    # mise cannot apply a release age to itself, so the releases come from GitHub.
+def _cooled_down(released: datetime) -> bool:
+    return released <= datetime.now(UTC) - timedelta(days=COOLDOWN_DAYS)
+
+
+def _newest_github_release(repository: str) -> str:
     releases: list[dict[str, object]] = json.loads(
-        _output("gh", "api", "repos/jdx/mise/releases?per_page=100")
+        _output("gh", "api", f"repos/{repository}/releases?per_page=100")
     )
-    cutoff = datetime.now(UTC) - timedelta(days=COOLDOWN_DAYS)
     eligible = (
         str(release["tag_name"]).removeprefix("v")
         for release in releases
         if not release["draft"]
         and not release["prerelease"]
-        and datetime.fromisoformat(str(release["published_at"])) <= cutoff
+        and _cooled_down(datetime.fromisoformat(str(release["published_at"])))
+    )
+    return max(eligible, key=_order)
+
+
+def _newest_rustup_release() -> str:
+    # rustup has no GitHub releases: its versions are tags, dated by the tagged commit.
+    tags: list[dict[str, object]] = json.loads(
+        _output("gh", "api", "repos/rust-lang/rustup/tags?per_page=100")
+    )
+    names = (str(tag["name"]) for tag in tags)
+    versions = (name for name in names if re.fullmatch(r"\d+\.\d+\.\d+", name))
+    for version in sorted(versions, key=_order, reverse=True):
+        committed = _output(
+            "gh",
+            "api",
+            f"repos/rust-lang/rustup/commits/{version}",
+            "--jq",
+            ".commit.committer.date",
+        )
+        if _cooled_down(datetime.fromisoformat(committed)):
+            return version
+    msg = "no eligible rustup tag"
+    raise LookupError(msg)
+
+
+def _newest_image_tag(image: str) -> str:
+    url = f"https://quay.io/api/v1/repository/pypa/{image}/tag/?onlyActiveTags=true&limit=100"
+    with urllib.request.urlopen(url, timeout=30) as response:
+        # The newest tags come first, so one page is enough.
+        tags: list[dict[str, object]] = json.load(response)["tags"]
+    eligible = (
+        str(tag["name"])
+        for tag in tags
+        if re.fullmatch(r"\d{4}\.\d{2}\.\d{2}-\d+", str(tag["name"]))
+        and _cooled_down(datetime.fromtimestamp(float(str(tag["start_ts"])), UTC))
     )
     return max(eligible, key=_order)
 
@@ -69,23 +112,46 @@ def _locked_versions() -> dict[str, str]:
     return {tool: str(entries[0]["version"]) for tool, entries in tools.items()}
 
 
-def _mise_pin() -> Pin:
-    action = (ROOT / ".github/actions/setup-mise/action.yml").read_text(encoding="utf-8")
-    pinned = re.search(r"^\s+version: (\S+)$", action, re.MULTILINE)
-    if pinned is None:
-        msg = "no mise version in .github/actions/setup-mise/action.yml"
+def _pinned(path: str, pattern: str) -> str:
+    match = re.search(pattern, (ROOT / path).read_text(encoding="utf-8"), re.MULTILINE)
+    if match is None:
+        msg = f"no pin matching {pattern!r} in {path}"
         raise LookupError(msg)
-    return Pin("mise", pinned[1], _newest_mise_release())
+    return match[1]
 
 
 def _pins() -> list[Pin]:
+    # mise cannot apply a release age to itself, so its releases come from GitHub.
+    mise = Pin(
+        "mise",
+        _pinned(".github/actions/setup-mise/action.yml", r"^\s+version: (\S+)$"),
+        _newest_github_release("jdx/mise"),
+    )
     age = f"{COOLDOWN_DAYS}d"
     tools = [
         Pin(tool, pinned, _output("mise", "latest", "--minimum-release-age", age, tool))
         for tool, pinned in _locked_versions().items()
         if tool not in PINNED_ON_PURPOSE
     ]
-    return [_mise_pin(), *tools]
+    rustup = Pin(
+        "rustup",
+        _pinned(BUILD_SCRIPT, r"^rustup_version=(\S+)$"),
+        _newest_rustup_release(),
+    )
+    rust = Pin(
+        "rust",
+        _pinned(BUILD_SCRIPT, r"^export RUSTUP_TOOLCHAIN=(\S+)$"),
+        _newest_github_release("rust-lang/rust"),
+    )
+    images = [
+        Pin(
+            image,
+            _pinned(RELEASE_WORKFLOW, rf"quay\.io/pypa/{image}:(\S+?)@sha256:"),
+            _newest_image_tag(image),
+        )
+        for image in MANYLINUX_IMAGES
+    ]
+    return [mise, *tools, rustup, rust, *images]
 
 
 def main() -> int:

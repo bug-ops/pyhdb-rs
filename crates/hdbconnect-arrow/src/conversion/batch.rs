@@ -32,12 +32,20 @@ use crate::traits::streaming::BatchConfig;
 ///
 /// # Example
 ///
-/// ```rust,ignore
+/// ```rust,no_run
 /// use hdbconnect_arrow::conversion::rows_to_record_batch;
+/// use hdbconnect_arrow::{ArrowTypeOptions, SchemaMapper};
 ///
-/// let rows = vec![/* HANA rows */];
-/// let schema = Arc::new(/* Arrow schema */);
+/// # async fn convert(mut result_set: hdbconnect_async::ResultSet) -> hdbconnect_arrow::Result<()> {
+/// let schema = SchemaMapper::schema_ref_from_result_set(&result_set, ArrowTypeOptions::default())?;
+/// let mut rows = Vec::new();
+/// while let Some(row) = result_set.next_row().await? {
+///     rows.push(row);
+/// }
 /// let batch = rows_to_record_batch(&rows, schema)?;
+/// println!("{} rows", batch.num_rows());
+/// # Ok(())
+/// # }
 /// ```
 pub fn rows_to_record_batch(
     rows: &[hdbconnect_async::Row],

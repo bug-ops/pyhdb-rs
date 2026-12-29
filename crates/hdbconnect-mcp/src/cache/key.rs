@@ -43,6 +43,7 @@ impl CacheNamespace {
 
 /// Whose data an entry holds. Keys of different scopes never match.
 #[derive(Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum CacheScope {
     /// Callers that are not told apart.
     Shared,
@@ -71,6 +72,7 @@ impl fmt::Debug for CacheScope {
 
 /// What was asked for, compared verbatim.
 #[derive(Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum CacheEntry {
     /// The list of schemas.
     SchemaList,

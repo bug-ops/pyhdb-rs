@@ -14,7 +14,6 @@
 //! The cache is not thread-safe; a connection keeps it behind a `parking_lot::Mutex`.
 
 use std::num::NonZeroUsize;
-use std::time::Instant;
 
 use lru::LruCache;
 
@@ -25,37 +24,6 @@ pub type StatementCache = PreparedStatementCache<InRuntime<hdbconnect_async::Pre
 
 /// Default number of prepared statements to cache per connection.
 pub const DEFAULT_CACHE_CAPACITY: usize = 16;
-
-/// Cached prepared statement with execution metadata.
-///
-/// Wraps the actual prepared statement handle with usage statistics
-/// for monitoring and debugging.
-#[derive(Debug)]
-pub struct CachedPreparedStatement<S> {
-    /// The actual prepared statement handle.
-    pub statement: S,
-    /// Number of times this statement has been executed.
-    pub use_count: u64,
-    /// Timestamp of last use.
-    pub last_used: Instant,
-}
-
-impl<S> CachedPreparedStatement<S> {
-    /// Creates a new cached statement wrapper.
-    pub fn new(statement: S) -> Self {
-        Self {
-            statement,
-            use_count: 1,
-            last_used: Instant::now(),
-        }
-    }
-
-    /// Records a use of this statement, updating metadata.
-    pub fn record_use(&mut self) {
-        self.use_count += 1;
-        self.last_used = Instant::now();
-    }
-}
 
 /// Cache statistics snapshot.
 ///
@@ -98,49 +66,21 @@ impl Default for CacheStatistics {
 /// # Type Parameters
 ///
 /// * `S` - The prepared statement type (sync or async variant)
-///
-/// # Example
-///
-/// ```ignore
-/// use hdbconnect::PreparedStatement;
-///
-/// let mut cache = PreparedStatementCache::<PreparedStatement>::new(16);
-///
-/// // Insert a prepared statement
-/// let stmt = connection.prepare("SELECT * FROM users WHERE id = ?")?;
-/// cache.insert("SELECT * FROM users WHERE id = ?".to_string(), stmt);
-///
-/// // Later, retrieve and execute
-/// if let Some(cached) = cache.get_mut("SELECT * FROM users WHERE id = ?") {
-///     cached.statement.execute(&(42,))?;
-/// }
-/// ```
 #[derive(Debug)]
 pub struct PreparedStatementCache<S> {
-    cache: LruCache<String, CachedPreparedStatement<S>>,
-    capacity: usize,
+    cache: LruCache<String, S>,
     hits: u64,
     misses: u64,
     evictions: u64,
 }
 
 impl<S> PreparedStatementCache<S> {
-    /// Creates a new cache with the specified capacity.
+    /// Creates an empty cache that holds at most `capacity` statements.
     ///
-    /// # Arguments
-    ///
-    /// * `capacity` - Maximum number of statements to cache. If 0, uses default.
-    ///
-    /// # Panics
-    ///
-    /// Panics if capacity is 0 after defaulting (should not happen with default).
-    pub fn new(capacity: usize) -> Self {
-        const DEFAULT: NonZeroUsize = NonZeroUsize::new(DEFAULT_CACHE_CAPACITY).unwrap();
-        let cap = NonZeroUsize::new(capacity).unwrap_or(DEFAULT);
-        let capacity = cap.get();
+    /// A connection that caches nothing has no cache, so there is no capacity of zero.
+    pub fn new(capacity: NonZeroUsize) -> Self {
         Self {
-            cache: LruCache::new(cap),
-            capacity,
+            cache: LruCache::new(capacity),
             hits: 0,
             misses: 0,
             evictions: 0,
@@ -148,8 +88,8 @@ impl<S> PreparedStatementCache<S> {
     }
 
     /// Returns the maximum capacity of the cache.
-    pub const fn capacity(&self) -> usize {
-        self.capacity
+    pub fn capacity(&self) -> usize {
+        self.cache.cap().get()
     }
 
     /// Returns the current number of cached statements.
@@ -193,27 +133,7 @@ impl<S> PreparedStatementCache<S> {
 
     /// Checks if a statement is in the cache without updating LRU order.
     pub fn contains(&self, sql: &str) -> bool {
-        self.cache.peek(sql).is_some()
-    }
-
-    /// Gets a mutable reference to a cached statement, updating LRU order.
-    ///
-    /// Updates hit/miss statistics and the statement's use count.
-    /// Returns `None` and increments miss count if not found.
-    pub fn get_mut(&mut self, sql: &str) -> Option<&mut CachedPreparedStatement<S>> {
-        if let Some(cached) = self.cache.get_mut(sql) {
-            self.hits += 1;
-            cached.record_use();
-            Some(cached)
-        } else {
-            self.misses += 1;
-            None
-        }
-    }
-
-    /// Peeks at a cached statement without updating LRU order or statistics.
-    pub fn peek(&self, sql: &str) -> Option<&CachedPreparedStatement<S>> {
-        self.cache.peek(sql)
+        self.cache.contains(sql)
     }
 
     /// Inserts a new prepared statement into the cache.
@@ -226,17 +146,16 @@ impl<S> PreparedStatementCache<S> {
     /// * `sql` - The SQL string used as cache key
     /// * `statement` - The prepared statement handle to cache
     pub fn insert(&mut self, sql: String, statement: S) -> Option<S> {
-        let evicted = if self.cache.len() >= self.capacity {
-            self.cache.pop_lru().map(|(_, cached)| {
+        let evicted = if self.cache.len() >= self.capacity() {
+            self.cache.pop_lru().map(|(_, statement)| {
                 self.evictions += 1;
-                cached.statement
+                statement
             })
         } else {
             None
         };
 
-        let cached = CachedPreparedStatement::new(statement);
-        self.cache.put(sql, cached);
+        self.cache.put(sql, statement);
         evicted
     }
 
@@ -261,7 +180,7 @@ impl<S> PreparedStatementCache<S> {
     /// Useful for invalidating stale statements after schema changes.
     /// Returns the removed statement if it was present.
     pub fn remove(&mut self, sql: &str) -> Option<S> {
-        self.cache.pop(sql).map(|cached| cached.statement)
+        self.cache.pop(sql)
     }
 
     /// Clears all cached statements.
@@ -272,8 +191,8 @@ impl<S> PreparedStatementCache<S> {
         let mut statements = Vec::with_capacity(self.cache.len());
 
         // Drain all entries from the cache
-        while let Some((_, cached)) = self.cache.pop_lru() {
-            statements.push(cached.statement);
+        while let Some((_, statement)) = self.cache.pop_lru() {
+            statements.push(statement);
         }
 
         self.hits = 0;
@@ -286,7 +205,7 @@ impl<S> PreparedStatementCache<S> {
     pub fn stats(&self) -> CacheStatistics {
         CacheStatistics {
             size: self.cache.len(),
-            capacity: self.capacity,
+            capacity: self.capacity(),
             hits: self.hits,
             misses: self.misses,
             evictions: self.evictions,
@@ -312,9 +231,20 @@ mod tests {
         }
     }
 
+    fn cache<S>(capacity: usize) -> PreparedStatementCache<S> {
+        PreparedStatementCache::new(NonZeroUsize::new(capacity).unwrap())
+    }
+
+    /// Check a statement out and back in, as a session does for one execution.
+    fn reuse(cache: &mut PreparedStatementCache<MockStatement>, sql: &str) {
+        if let Some(statement) = cache.checkout(sql) {
+            cache.insert(sql.to_string(), statement);
+        }
+    }
+
     #[test]
     fn test_cache_new() {
-        let cache = PreparedStatementCache::<MockStatement>::new(16);
+        let cache = cache::<MockStatement>(16);
         assert_eq!(cache.capacity(), 16);
         assert!(cache.is_empty());
         assert_eq!(cache.len(), 0);
@@ -322,42 +252,36 @@ mod tests {
 
     #[test]
     fn test_cache_default_capacity() {
-        let cache = PreparedStatementCache::<MockStatement>::new(DEFAULT_CACHE_CAPACITY);
-        assert_eq!(cache.capacity(), DEFAULT_CACHE_CAPACITY);
-    }
-
-    #[test]
-    fn test_cache_zero_capacity_uses_default() {
-        let cache = PreparedStatementCache::<MockStatement>::new(0);
+        let cache = cache::<MockStatement>(DEFAULT_CACHE_CAPACITY);
         assert_eq!(cache.capacity(), DEFAULT_CACHE_CAPACITY);
     }
 
     #[test]
     fn test_cache_insert_and_get() {
-        let mut cache = PreparedStatementCache::new(10);
+        let mut cache = cache(10);
 
         cache.insert("SELECT 1".to_string(), MockStatement::new("SELECT 1"));
         assert_eq!(cache.len(), 1);
         assert!(!cache.is_empty());
 
-        let cached = cache.get_mut("SELECT 1");
-        assert!(cached.is_some());
-        assert_eq!(cached.unwrap().statement.sql, "SELECT 1");
+        let statement = cache.checkout("SELECT 1");
+        assert!(statement.is_some());
+        assert_eq!(statement.unwrap().sql, "SELECT 1");
     }
 
     #[test]
     fn test_cache_hit_miss_stats() {
-        let mut cache = PreparedStatementCache::new(10);
+        let mut cache = cache(10);
 
         cache.insert("SELECT 1".to_string(), MockStatement::new("SELECT 1"));
 
         // Hit
-        let _ = cache.get_mut("SELECT 1");
+        let _ = cache.checkout("SELECT 1");
         assert_eq!(cache.hits(), 1);
         assert_eq!(cache.misses(), 0);
 
         // Miss
-        let _ = cache.get_mut("SELECT 2");
+        let _ = cache.checkout("SELECT 2");
         assert_eq!(cache.hits(), 1);
         assert_eq!(cache.misses(), 1);
 
@@ -366,14 +290,14 @@ mod tests {
 
     #[test]
     fn test_cache_lru_eviction() {
-        let mut cache = PreparedStatementCache::new(2);
+        let mut cache = cache(2);
 
         cache.insert("SELECT 1".to_string(), MockStatement::new("SELECT 1"));
         cache.insert("SELECT 2".to_string(), MockStatement::new("SELECT 2"));
         assert_eq!(cache.len(), 2);
 
-        // Access SELECT 1 to make it recently used
-        let _ = cache.get_mut("SELECT 1");
+        // Use SELECT 1 to make it recently used
+        reuse(&mut cache, "SELECT 1");
 
         // Insert SELECT 3, should evict SELECT 2 (least recently used)
         let evicted = cache.insert("SELECT 3".to_string(), MockStatement::new("SELECT 3"));
@@ -389,7 +313,7 @@ mod tests {
 
     #[test]
     fn test_cache_remove() {
-        let mut cache = PreparedStatementCache::new(10);
+        let mut cache = cache(10);
 
         cache.insert("SELECT 1".to_string(), MockStatement::new("SELECT 1"));
         assert_eq!(cache.len(), 1);
@@ -402,11 +326,11 @@ mod tests {
 
     #[test]
     fn test_cache_clear() {
-        let mut cache = PreparedStatementCache::new(10);
+        let mut cache = cache(10);
 
         cache.insert("SELECT 1".to_string(), MockStatement::new("SELECT 1"));
         cache.insert("SELECT 2".to_string(), MockStatement::new("SELECT 2"));
-        let _ = cache.get_mut("SELECT 1");
+        reuse(&mut cache, "SELECT 1");
 
         let cleared = cache.clear();
         assert_eq!(cleared.len(), 2);
@@ -418,12 +342,12 @@ mod tests {
 
     #[test]
     fn test_cache_stats() {
-        let mut cache = PreparedStatementCache::new(10);
+        let mut cache = cache(10);
 
         cache.insert("SELECT 1".to_string(), MockStatement::new("SELECT 1"));
         cache.insert("SELECT 2".to_string(), MockStatement::new("SELECT 2"));
-        let _ = cache.get_mut("SELECT 1"); // hit
-        let _ = cache.get_mut("SELECT 3"); // miss
+        reuse(&mut cache, "SELECT 1"); // hit
+        let _ = cache.checkout("SELECT 3"); // miss
 
         let stats = cache.stats();
         assert_eq!(stats.size, 2);
@@ -436,7 +360,7 @@ mod tests {
 
     #[test]
     fn test_cache_contains_without_lru_update() {
-        let mut cache = PreparedStatementCache::new(2);
+        let mut cache = cache(2);
 
         cache.insert("SELECT 1".to_string(), MockStatement::new("SELECT 1"));
         cache.insert("SELECT 2".to_string(), MockStatement::new("SELECT 2"));
@@ -451,54 +375,8 @@ mod tests {
     }
 
     #[test]
-    fn test_cache_peek_without_lru_update() {
-        let mut cache = PreparedStatementCache::new(2);
-
-        cache.insert("SELECT 1".to_string(), MockStatement::new("SELECT 1"));
-        cache.insert("SELECT 2".to_string(), MockStatement::new("SELECT 2"));
-
-        // peek() should not update LRU order or stats
-        let peeked = cache.peek("SELECT 1");
-        assert!(peeked.is_some());
-        assert_eq!(cache.hits(), 0);
-        assert_eq!(cache.misses(), 0);
-
-        // Insert SELECT 3, should evict SELECT 1 (still LRU since peek doesn't update)
-        let evicted = cache.insert("SELECT 3".to_string(), MockStatement::new("SELECT 3"));
-        assert!(evicted.is_some());
-        assert_eq!(evicted.unwrap().sql, "SELECT 1");
-    }
-
-    #[test]
-    fn test_cached_statement_use_count() {
-        let mut cache = PreparedStatementCache::new(10);
-
-        cache.insert("SELECT 1".to_string(), MockStatement::new("SELECT 1"));
-
-        // Initial use_count is 1
-        {
-            let cached = cache.peek("SELECT 1").unwrap();
-            assert_eq!(cached.use_count, 1);
-        }
-
-        // After get_mut, use_count should be 2
-        let _ = cache.get_mut("SELECT 1");
-        {
-            let cached = cache.peek("SELECT 1").unwrap();
-            assert_eq!(cached.use_count, 2);
-        }
-
-        // After another get_mut, use_count should be 3
-        let _ = cache.get_mut("SELECT 1");
-        {
-            let cached = cache.peek("SELECT 1").unwrap();
-            assert_eq!(cached.use_count, 3);
-        }
-    }
-
-    #[test]
     fn test_hit_rate_zero_when_empty() {
-        let cache = PreparedStatementCache::<MockStatement>::new(10);
+        let cache = cache::<MockStatement>(10);
         assert_eq!(cache.hit_rate(), 0.0);
     }
 
@@ -547,27 +425,5 @@ mod tests {
             hit_rate: 0.667,
         };
         assert_eq!(stats1, stats2);
-    }
-
-    #[test]
-    fn test_cached_statement_new() {
-        let stmt = MockStatement::new("SELECT 1");
-        let cached = CachedPreparedStatement::new(stmt);
-
-        assert_eq!(cached.use_count, 1);
-        assert_eq!(cached.statement.sql, "SELECT 1");
-    }
-
-    #[test]
-    fn test_cached_statement_record_use() {
-        let stmt = MockStatement::new("SELECT 1");
-        let mut cached = CachedPreparedStatement::new(stmt);
-        let first_use = cached.last_used;
-
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        cached.record_use();
-
-        assert_eq!(cached.use_count, 2);
-        assert!(cached.last_used >= first_use);
     }
 }

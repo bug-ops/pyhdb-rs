@@ -13,17 +13,27 @@ use hdbconnect_async::HdbValue;
 ///
 /// # Example
 ///
-/// ```rust,ignore
-/// use hdbconnect_arrow::traits::row::{RowLike, MockRow};
+/// ```
+/// use std::sync::Arc;
 ///
-/// // Create mock rows for testing
+/// use arrow_schema::{DataType, Field, Schema};
+/// use hdbconnect_arrow::traits::row::{MockRow, RowLike};
+/// use hdbconnect_arrow::{BatchConfig, HanaBatchProcessor};
+/// use hdbconnect_async::HdbValue;
+///
 /// let row = MockRow::new(vec![
 ///     HdbValue::INT(42),
 ///     HdbValue::STRING("hello".to_string()),
 /// ]);
+/// assert_eq!(row.len(), 2);
 ///
-/// // Use in processor (requires process_row to accept RowLike)
+/// let schema = Arc::new(Schema::new(vec![
+///     Field::new("id", DataType::Int32, false),
+///     Field::new("name", DataType::Utf8, false),
+/// ]));
+/// let mut processor = HanaBatchProcessor::new(schema, BatchConfig::default())?;
 /// processor.process_row_generic(&row)?;
+/// # Ok::<(), hdbconnect_arrow::ArrowConversionError>(())
 /// ```
 pub trait RowLike {
     /// Number of columns in this row.
@@ -66,9 +76,9 @@ impl RowLike for Vec<HdbValue<'static>> {
 ///
 /// # Example
 ///
-/// ```rust,ignore
+/// ```
+/// use hdbconnect_arrow::traits::row::{MockRow, RowLike};
 /// use hdbconnect_async::HdbValue;
-/// use hdbconnect_arrow::traits::row::MockRow;
 ///
 /// let row = MockRow::new(vec![
 ///     HdbValue::INT(1),
@@ -128,8 +138,8 @@ impl std::ops::Index<usize> for MockRow {
 ///
 /// # Example
 ///
-/// ```rust,ignore
-/// use hdbconnect_arrow::traits::row::MockRowBuilder;
+/// ```
+/// use hdbconnect_arrow::traits::row::{MockRowBuilder, RowLike};
 ///
 /// let row = MockRowBuilder::new()
 ///     .int(42)
@@ -233,13 +243,15 @@ impl MockRowBuilder {
     ///
     /// # Example
     ///
-    /// ```rust,ignore
-    /// use hdbconnect_arrow::traits::row::MockRowBuilder;
+    /// ```
+    /// use hdbconnect_arrow::traits::row::{MockRowBuilder, RowLike};
     ///
     /// let row = MockRowBuilder::new()
     ///     .decimal_str("123.45")
     ///     .decimal_str("999.99")
     ///     .build();
+    ///
+    /// assert_eq!(row.len(), 2);
     /// ```
     ///
     /// # Panics

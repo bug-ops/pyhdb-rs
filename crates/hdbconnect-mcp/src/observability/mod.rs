@@ -14,6 +14,8 @@ pub use metrics::{
 };
 #[cfg(feature = "telemetry")]
 pub use telemetry::init_telemetry;
+use tracing_subscriber::Layer;
+use tracing_subscriber::registry::LookupSpan;
 
 use crate::Result;
 use crate::config::TelemetryConfig;
@@ -41,31 +43,32 @@ pub fn init_observability(config: &TelemetryConfig) -> Result<()> {
 /// Initialize basic logging without OpenTelemetry
 #[cfg(not(feature = "telemetry"))]
 fn init_basic_logging(config: &TelemetryConfig) {
+    use tracing_subscriber::EnvFilter;
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
-    use tracing_subscriber::{EnvFilter, Layer};
 
     // `log_level` already reflects `RUST_LOG` and the command line, in that order.
     let filter = EnvFilter::new(config.log_level.as_str());
 
-    // Write logs to stderr to avoid mixing with JSON-RPC on stdout
-    let fmt_layer = if config.json_logs {
-        tracing_subscriber::fmt::layer()
-            .json()
-            .with_writer(std::io::stderr)
-            .with_target(true)
-            .boxed()
-    } else {
-        tracing_subscriber::fmt::layer()
-            .with_writer(std::io::stderr)
-            .with_target(true)
-            .boxed()
-    };
-
     tracing_subscriber::registry()
         .with(filter)
-        .with(fmt_layer)
+        .with(fmt_layer(config))
         .init();
+}
+
+/// The log output, on stderr so that it does not mix with JSON-RPC on stdout.
+fn fmt_layer<S>(config: &TelemetryConfig) -> Box<dyn Layer<S> + Send + Sync>
+where
+    S: tracing::Subscriber + for<'span> LookupSpan<'span>,
+{
+    let layer = tracing_subscriber::fmt::layer()
+        .with_writer(std::io::stderr)
+        .with_target(true);
+    if config.json_logs {
+        layer.json().boxed()
+    } else {
+        layer.boxed()
+    }
 }
 
 /// Shutdown observability stack

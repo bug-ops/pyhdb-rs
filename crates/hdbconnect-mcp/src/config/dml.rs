@@ -11,6 +11,7 @@ use crate::{ConfigError, Error};
 /// DML operation type
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "UPPERCASE")]
+#[non_exhaustive]
 pub enum DmlOperation {
     /// `INSERT`.
     Insert,

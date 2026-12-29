@@ -1,8 +1,9 @@
 //! Authentication and authorization module
 //!
-//! Provides JWT/OIDC authentication, tenant resolution, and RBAC as a library API. The
-//! `hdbconnect-mcp` binary does not validate JWT or OIDC tokens; an embedding application adds
-//! `jwt_auth_middleware` (feature `http`) or calls [`JwtValidator`] itself.
+//! Provides JWT/OIDC authentication, tenant resolution, and RBAC. Built with the features
+//! `auth` and `http`, the `hdbconnect-mcp` binary validates tokens once an `[auth]` table or an
+//! `MCP_AUTH_*` variable is set. An embedding application adds `jwt_auth_middleware` (feature
+//! `http`) or calls [`JwtValidator`] itself.
 //!
 //! # Features
 //!
@@ -10,7 +11,8 @@
 //! - Post-quantum ML-DSA-44/65/87 tokens (JWK type `AKP`) verified via `aws-lc-rs`
 //! - OIDC discovery support via `openidconnect` crate
 //! - JWKS fetching with automatic key rotation
-//! - Tenant schema resolution from JWT claims; the MCP tools do not restrict queries to it
+//! - Tenant schema resolution from JWT claims; under access control the server keeps a tenant-bound
+//!   caller within that schema
 //! - Optional role-based access control
 //!
 //! # OIDC Support
@@ -23,10 +25,10 @@
 //!
 //! # Multi-User Cache Safety
 //!
-//! With `jwt_auth_middleware` in place, cache keys include the user returned by
-//! `extract_user_id()`, which keeps cached results of different users apart.
-//! The `CacheKey::query_result()` method requires `user_id` parameter for
-//! multi-tenant deployments.
+//! The [`CacheScope`](crate::cache::CacheScope) of a key keeps callers apart. Under the access
+//! control of the binary it holds the subject, the access level and the tenant schema. With
+//! `jwt_auth_middleware` alone, query results are kept per user, as returned by
+//! `extract_user_id()`, and metadata is shared.
 //!
 //! # User Context Extraction
 //!

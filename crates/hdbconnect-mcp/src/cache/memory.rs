@@ -195,7 +195,10 @@ impl CacheProvider for InMemoryCache {
 
         let stored = Stored {
             value: value.to_vec(),
-            expires_at: ttl.or(self.default_ttl).map(|ttl| Instant::now() + ttl),
+            // An expiry beyond the clock's range never comes.
+            expires_at: ttl
+                .or(self.default_ttl)
+                .and_then(|ttl| Instant::now().checked_add(ttl)),
         };
 
         let mut store = self.store.lock();
@@ -243,6 +246,15 @@ mod tests {
         put(&cache, "own", Some(Duration::from_mins(1))).await;
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(!holds(&cache, "default").await);
+        assert!(holds(&cache, "own").await);
+    }
+
+    #[tokio::test]
+    async fn a_ttl_beyond_the_range_of_the_clock_never_expires() {
+        let cache = InMemoryCache::new().with_default_ttl(Duration::MAX);
+        put(&cache, "default", None).await;
+        put(&cache, "own", Some(Duration::MAX)).await;
+        assert!(holds(&cache, "default").await);
         assert!(holds(&cache, "own").await);
     }
 

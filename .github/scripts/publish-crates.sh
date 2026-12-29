@@ -1,7 +1,18 @@
 #!/usr/bin/env bash
 # Publish every publishable workspace crate whose version is not in the crates.io index yet, so
-# that a rerun of a partly published release finishes it. Needs CARGO_REGISTRY_TOKEN.
+# that a rerun of a partly published release finishes it: publish-crates.sh verify|publish
+# `verify` builds the packaged crates and uploads nothing. `publish` uploads them without building,
+# so that no build script runs next to CARGO_REGISTRY_TOKEN, which only it needs.
 set -euo pipefail
+
+case ${1:-} in
+    verify) mode=--dry-run ;;
+    publish) mode=--no-verify ;;
+    *)
+        echo "usage: publish-crates.sh verify|publish" >&2
+        exit 2
+        ;;
+esac
 
 index=https://index.crates.io
 entry=$(mktemp)
@@ -35,4 +46,4 @@ if ((${#pending[@]} == 0)); then
     echo "nothing to publish"
     exit 0
 fi
-cargo publish --locked "${pending[@]}"
+cargo publish --locked "$mode" "${pending[@]}"

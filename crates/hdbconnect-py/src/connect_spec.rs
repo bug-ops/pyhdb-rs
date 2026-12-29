@@ -1,6 +1,7 @@
 //! The one recipe for opening a connection, shared by `connect()`, both connection
 //! builders and the pool.
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use hdbconnect_async::{ConnectParams, Connection, ConnectionConfiguration, ServerCerts};
@@ -111,12 +112,13 @@ impl ConnectSpecBuilder {
         if let Some(holdability) = self.holdability {
             config.set_cursor_holdability(holdability.into());
         }
-        let cache_size = self
-            .config
-            .as_ref()
-            .map_or(DEFAULT_CACHE_CAPACITY, |config| {
-                config.statement_cache_size()
-            });
+        let cache_size = NonZeroUsize::new(
+            self.config
+                .as_ref()
+                .map_or(DEFAULT_CACHE_CAPACITY, |config| {
+                    config.statement_cache_size()
+                }),
+        );
         Ok(ConnectSpec {
             host,
             port: self.port,
@@ -144,7 +146,8 @@ pub struct ConnectSpec {
     tls: Option<ResolvedTls>,
     config: ConnectionConfiguration,
     application: ApplicationInfo,
-    cache_size: usize,
+    /// `None` when statement caching is disabled.
+    cache_size: Option<NonZeroUsize>,
     client_locale: Option<ClientLocale>,
     no_compression: bool,
 }
