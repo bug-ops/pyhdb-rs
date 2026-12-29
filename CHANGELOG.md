@@ -37,6 +37,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - HTTP `/mcp` answers 403 to an `Origin` other than the configured one, unless it is `*`
   - `TransportMode`, `DmlOperation`, `AuthMode`, `SchemaMappingStrategy`, `InvalidBearerToken`, `CacheBackend`, `CacheScope`, `CacheEntry`, `SchemaFilter`, `PingStatus`, `ProcedureStatus` and `DmlStatus` are `#[non_exhaustive]`
   - The `Config` getters that duplicated public fields are removed (#568)
+- **`hdbconnect-arrow`**: `traits::row::MockRow` and `MockRowBuilder` require the `test-utils` feature (#578)
+- **`hdbconnect-mcp`**: `Error::RelationNotFound.name` is a `CatalogName` (#578)
 
 ### Added
 
@@ -49,13 +51,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Cancellation of tool calls, tracing spans, connection and session limits (#550)
 - **CI**: tool drift report, lockfile audit, release dry run (#550)
 - **Docs**: `hdbconnect-arrow` API examples compile as doc tests (#568)
+- **`pyhdb-rs`**: `Cursor.rowcounts` and `AsyncCursor.rowcounts` report the affected rows of each `executemany` parameter row (#578)
+- **Formal**: three scalar kernels of `hdbconnect-arrow` are extracted with Aeneas and proved to refine their Lean models (#578)
+- **CI**: doc tests run in CI and in `mise run ci` (#578)
 
 ### Changed
 
-- **Build**: Lean 4.37.1, updated tools, hardened systemd and Kubernetes samples (#550)
+- **Build**: updated tools, hardened systemd and Kubernetes samples (#550)
 - **`hdbconnect-mcp`**: HANA sessions report the application name and version; `rmcp` is built without default features; the README states what happens to running calls when stdio input closes (#568)
 - **Release**: crates are verified in a job without a publishing token; Linux MCP binaries are built with a pinned, checksum-verified rustup and Rust version (#568)
 - **CI**: the tool drift report covers the release build pins; the Safety Review Audit workflow is removed (#568)
+- **Build**: Lean 4.36.0 instead of 4.37.1, the release Aeneas supports (#578)
+- **`pyhdb-rs`**: binding timezone-aware datetimes uses less CPU (#578)
 
 ### Fixed
 
@@ -73,6 +80,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A cache TTL too large for the clock no longer panics
   - The DML confirmation no longer asks to type `yes`; the `describe_table` not-found message keeps schema and name apart (#568)
 - **Docs**: stale Python and MCP doc examples are corrected (#568)
+- **`hdbconnect-mcp`**
+  - Small leading rows cause smaller later fetches than before, at the cost of up to five more round trips (#578)
+  - HANA sessions report which tool uses them as the application source (#578)
+  - A CORS origin written with its default port is accepted (#578)
+  - Clearer messages for a rejected exporter endpoint and a `describe_table` name that is not found (#578)
 
 ## [0.7.0] - 2026-12-21
 

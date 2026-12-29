@@ -1,0 +1,21 @@
+name = "hdbExtracted"
+defaultTargets = ["HdbExtracted"]
+
+[leanOptions]
+autoImplicit = false
+relaxedAutoImplicit = false
+
+# Mathlib arrives only through Aeneas, so it stays out of the formal/ package (formal-build).
+[[require]]
+name = "hdb"
+path = ".."
+
+# Unpacked from the release archive pinned in tools.toml by scripts/fetch-tools.sh.
+[[require]]
+name = "aeneas"
+path = ".lake/aeneas/backends/lean"
+
+[[lean_lib]]
+name = "HdbExtracted"
+roots = ["HdbExtracted", "Generated", "External", "Spec", "Proofs"]
+globs = ["HdbExtracted", "Generated.+", "External.+", "Spec.+", "Proofs.+"]

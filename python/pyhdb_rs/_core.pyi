@@ -1394,6 +1394,22 @@ class Cursor:
         ...
 
     @property
+    def rowcounts(self) -> tuple[int, ...] | None:
+        """Affected rows of each input row of the last batch, in input order.
+
+        Set by a successful executemany or executemany_arrow, where the counts add up
+        to rowcount; empty Arrow data gives (). None before any batch, after any other
+        statement, after a failure, and when the server did not send exactly one count
+        per row. A count of 0 means that the row changed nothing or that the server did
+        not say.
+
+        The tuple is built on the first read and then reused. Until the next statement
+        the cursor keeps 4 bytes per input row, and at least 8 more once read, which
+        matters for very large Arrow data.
+        """
+        ...
+
+    @property
     def arraysize(self) -> int:
         """Number of rows to fetch with fetchmany()."""
         ...
@@ -2025,6 +2041,11 @@ class AsyncCursor:
     ) -> list[tuple[str, int, None, int | None, int | None, int | None, bool]] | None: ...
     @property
     def rowcount(self) -> int: ...
+    @property
+    def rowcounts(self) -> tuple[int, ...] | None:
+        """Affected rows of each input row of the last batch; see Cursor.rowcounts."""
+        ...
+
     @property
     def arraysize(self) -> int: ...
     @arraysize.setter

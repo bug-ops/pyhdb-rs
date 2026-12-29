@@ -2,24 +2,6 @@
 
 These tests verify the async API surface and basic functionality.
 Integration tests require a running HANA instance.
-
-TODO(TEST): Add unit tests that don't require HANA:
-  - test_connect_raises_without_async - verify RuntimeError when async unavailable
-  - test_create_pool_raises_without_async - verify RuntimeError when async unavailable
-  - test_invalid_url_raises_interface_error - verify error for malformed URLs
-
-TODO(TEST): Add integration tests (require HANA):
-  - test_connection_with_statement_cache - verify cache is used
-  - test_connection_autocommit_false - verify manual commit/rollback
-  - test_execute_arrow_batch_size - verify custom batch sizes
-  - test_execute_arrow_large_result - verify memory handling
-  - test_cursor_description_after_execute - verify column metadata
-  - test_cursor_fetchone_returns_none - verify stub returns None
-  - test_cursor_fetchmany_returns_empty - verify stub returns empty list
-  - test_cursor_async_iteration - verify __aiter__/__anext__ protocol
-  - test_connection_rollback - verify rollback behavior
-  - test_concurrent_connections - verify multiple async connections
-  - test_connection_context_manager_exception - verify cleanup on exception
 """
 
 import os

@@ -2,22 +2,6 @@
 
 These tests verify pool configuration and behavior.
 Integration tests require a running HANA instance.
-
-TODO(TEST): Add unit tests that don't require HANA:
-  - test_invalid_url_raises_error - verify error handling for bad URLs
-  - test_pool_zero_max_size_error - verify error for max_size=0
-
-TODO(TEST): Add integration tests (require HANA):
-  - test_pool_exhaustion_wait - verify waiting when pool is exhausted
-  - test_pool_connection_health_check - verify health check on recycle
-  - test_pool_acquire_timeout - verify timeout when pool exhausted
-  - test_pooled_connection_rollback - verify rollback behavior
-  - test_pooled_connection_execute_arrow - verify Arrow result
-  - test_pooled_connection_cursor_execute - verify cursor through pool
-  - test_pool_concurrent_acquire_release - verify thread safety
-  - test_pool_close_returns_connections - verify all connections returned
-  - test_pool_status_during_operations - verify status updates
-  - test_pool_after_close_raises_error - verify error on closed pool
 """
 
 import os

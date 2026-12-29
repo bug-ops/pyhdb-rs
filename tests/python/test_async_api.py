@@ -362,6 +362,19 @@ class TestAioModuleAll:
         assert "PoolStatus" in aio.__all__
 
 
+class TestAsyncConnectErrors:
+    """Tests for async connect function error handling."""
+
+    @pytest.mark.asyncio
+    async def test_connect_invalid_url_raises_interface_error(self) -> None:
+        """Test that an invalid URL raises InterfaceError."""
+        import pyhdb_rs
+        from pyhdb_rs import aio
+
+        with pytest.raises(pyhdb_rs.InterfaceError):
+            await aio.connect("invalid://url")
+
+
 class TestCreatePoolErrors:
     """Tests for create_pool function error handling."""
 

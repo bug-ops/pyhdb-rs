@@ -13,18 +13,22 @@ use serde_json::{Value, json};
 use tokio::time::Instant;
 use tracing::Instrument;
 
+use crate::access::Tool;
 use crate::constants::{MAX_RESPONSE_BYTES, MAX_VALUE_BYTES};
 use crate::pool::{Pool, SessionLease};
 use crate::{Error, PoolError};
 
-/// Get a connection from the pool.
-pub async fn get_connection(pool: &Pool) -> crate::Result<SessionLease> {
+/// Get a connection from the pool, which HANA shows as working for `tool`.
+pub async fn get_connection(pool: &Pool, tool: Tool) -> crate::Result<SessionLease> {
     let started = Instant::now();
     let result = Box::pin(pool.get())
         .instrument(tracing::info_span!("pool_wait"))
         .await;
     record_pool(pool, started.elapsed(), result.is_err());
-    result.map(SessionLease::new).map_err(pool_error)
+    let lease = result.map(SessionLease::new).map_err(pool_error)?;
+    // Sent along with the next request, so it costs no round trip.
+    lease.set_application_source(tool.name()).await;
+    Ok(lease)
 }
 
 #[cfg(feature = "metrics")]
@@ -230,8 +234,12 @@ impl ResponseBudget {
         result_set: ResultSet,
         max_rows: usize,
     ) -> crate::Result<(Vec<Vec<Value>>, bool)> {
-        self.convert_rows(max_rows, Fetching { conn, result_set })
-            .await
+        let source = Fetching {
+            conn,
+            result_set,
+            asked: None,
+        };
+        self.convert_rows(max_rows, source).await
     }
 
     async fn convert_rows<'a, S>(
@@ -298,13 +306,18 @@ trait RowSource {
 struct Fetching<'a> {
     conn: &'a Connection,
     result_set: ResultSet,
+    /// What the session was last told, so that it is locked only for a change.
+    asked: Option<u32>,
 }
 
 impl RowSource for Fetching<'_> {
     type Row = Row;
 
     async fn next_row(&mut self, fetch_size: u32) -> Result<Option<Row>, HdbError> {
-        self.conn.set_fetch_size(fetch_size).await;
+        if self.asked != Some(fetch_size) {
+            self.conn.set_fetch_size(fetch_size).await;
+            self.asked = Some(fetch_size);
+        }
         self.result_set.next_row().await
     }
 }
@@ -326,9 +339,18 @@ where
 
 /// Rows to fetch next: what the budget still holds, judged by the `read` rows that took
 /// `used` bytes, and no more than one past `max_rows`, which tells that the result is longer.
+///
+/// The average misjudges rows that are far wider than those before them, so one fetch also
+/// asks for no more than the largest power of two among the rows already read. That bounds
+/// the damage early in a result only: after about a thousand narrow rows one fetch can still
+/// buffer [`MAX_FETCH_ROWS`] wide ones, which can be hundreds of megabytes.
 fn fetch_size(remaining: usize, used: usize, read: usize, max_rows: usize) -> u32 {
+    let cap = read
+        .max(FIRST_FETCH_ROWS)
+        .isolate_highest_one()
+        .min(MAX_FETCH_ROWS);
     let affordable = used.checked_div(read).map_or(FIRST_FETCH_ROWS, |row_size| {
-        (remaining / row_size.max(1)).clamp(1, MAX_FETCH_ROWS)
+        (remaining / row_size.max(1)).clamp(1, cap)
     });
     let wanted = max_rows.saturating_add(1).saturating_sub(read);
     u32::try_from(affordable.min(wanted).max(1)).unwrap_or(u32::MAX)
@@ -411,6 +433,8 @@ where
 #[cfg(test)]
 #[expect(clippy::approx_constant, reason = "3.14 is arbitrary test data")]
 mod tests {
+    use std::collections::VecDeque;
+
     use super::*;
 
     #[tokio::test]
@@ -550,9 +574,89 @@ mod tests {
         assert_eq!(fetch_size(MAX_RESPONSE_BYTES, 0, 0, 5), 6);
         assert_eq!(fetch_size(1000, 3200, 32, usize::MAX), 10);
         assert_eq!(fetch_size(50, 3200, 32, usize::MAX), 1);
-        assert_eq!(fetch_size(MAX_RESPONSE_BYTES, 32, 32, usize::MAX), 1024);
         assert_eq!(fetch_size(MAX_RESPONSE_BYTES, 32, 32, 40), 9);
         assert_eq!(fetch_size(MAX_RESPONSE_BYTES, 32, 32, 32), 1);
+        // The cap is the largest power of two among the rows read.
+        for (read, size) in [
+            (1, 32),
+            (32, 32),
+            (63, 32),
+            (64, 64),
+            (1000, 512),
+            (5000, 1024),
+        ] {
+            assert_eq!(
+                fetch_size(MAX_RESPONSE_BYTES, read, read, usize::MAX),
+                size,
+                "{read}"
+            );
+        }
+    }
+
+    /// A result set that hands out rows of the given widths and records the bytes of
+    /// every fetch.
+    struct Buffered<'a> {
+        widths: std::vec::IntoIter<usize>,
+        buffer: VecDeque<usize>,
+        fetched: &'a mut Vec<usize>,
+    }
+
+    impl RowSource for Buffered<'_> {
+        type Row = [HdbValue<'static>; 1];
+
+        fn next_row(
+            &mut self,
+            fetch_size: u32,
+        ) -> impl Future<Output = Result<Option<Self::Row>, HdbError>> + Send {
+            if self.buffer.is_empty() {
+                self.buffer
+                    .extend(self.widths.by_ref().take(fetch_size as usize));
+                if !self.buffer.is_empty() {
+                    self.fetched.push(self.buffer.iter().sum());
+                }
+            }
+            let row = self.buffer.pop_front();
+            std::future::ready(Ok(row.map(|width| [HdbValue::STRING("x".repeat(width))])))
+        }
+    }
+
+    /// Bytes per fetch of reading rows of `widths` under the default row limit.
+    async fn fetched_bytes(widths: Vec<usize>) -> Vec<usize> {
+        let mut fetched = Vec::new();
+        let source = Buffered {
+            widths: widths.into_iter(),
+            buffer: VecDeque::new(),
+            fetched: &mut fetched,
+        };
+        let mut budget = ResponseBudget::new(Duration::from_mins(1));
+        budget.convert_rows(10_000, source).await.unwrap();
+        fetched
+    }
+
+    #[tokio::test]
+    async fn a_wide_first_row_keeps_the_fetches_small() {
+        let widths = std::iter::once(1_000_000)
+            .chain(std::iter::repeat_n(50, 10_000))
+            .collect();
+        let fetched = fetched_bytes(widths).await;
+        assert!(fetched.len() <= 15, "{fetched:?}");
+        assert!(
+            fetched.iter().all(|&bytes| bytes < 1_100_000),
+            "{fetched:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wide_rows_after_the_first_batch_are_not_fetched_at_once() {
+        let widths = std::iter::repeat_n(1, 32)
+            .chain(std::iter::repeat_n(200_000, 1_000))
+            .collect();
+        let fetched = fetched_bytes(widths).await;
+        assert_eq!(fetched.len(), 3, "{fetched:?}");
+        assert!(
+            fetched.iter().all(|&bytes| bytes <= 32 * 200_000),
+            "{fetched:?}"
+        );
     }
 
     #[test]

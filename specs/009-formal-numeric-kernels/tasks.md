@@ -17,8 +17,8 @@ related:
 > [!info] References
 > **Spec**: [[009-formal-numeric-kernels/spec|spec]]
 > **Plan**: [[009-formal-numeric-kernels/plan|plan]]
-> **Total tasks**: 22
-> T001-T015 (phase 1, #411) are implemented and verified (gate at L2: 7 requirements, 51 checks proved, 0 `sorry`; reviewer approved). T016-T022 (phase 2, #417 and #419) are done and shipped in #428. L3 is #418 and has no tasks here. Deviations: [[009-formal-numeric-kernels/plan#11. Deviations|plan section 11]].
+> **Total tasks**: 23
+> T001-T015 (phase 1, #411) are implemented and verified (gate at L2: 7 requirements, 51 checks proved, 0 `sorry`; reviewer approved). T016-T022 (phase 2, #417 and #419) are done and shipped in #428. L3 (#418) is T023. Deviations: [[009-formal-numeric-kernels/plan#11. Deviations|plan section 11]].
 
 ## Progress
 
@@ -44,6 +44,7 @@ related:
 - [x] T020: kernel moves and date kernel in Rust, harness and port
 - [x] T021: statement approval and L2 proofs of phase 2
 - [x] T022: CHANGELOG, README and spec sync of phase 2
+- [ ] T023: L3 extraction of three kernels
 
 ```mermaid
 graph TD
@@ -301,3 +302,15 @@ graph TD
 **Dependencies**: T021
 **Files**: `CHANGELOG.md`, READMEs, `specs/`
 **Complexity**: low
+
+### T023: L3 extraction of three kernels (#418)
+
+**Spec reference**: FR-009-011, [[009-formal-numeric-kernels/spec#L3: extracted kernels]]
+**Acceptance criteria**:
+- [x] `days_from_civil`, `divide_half_even` and `rescale_i128` extracted with no Rust change; refinement statements proved, no `sorry`, no axioms beyond the core set; witnesses run the extracted code
+- [x] `formal:extract` and `formal:verify` tasks, `formal-extract*` jobs, isolation check covering `formal-extract-verify`
+- [x] Statements and trusted models approved by the user, approval recorded by the lead
+- [ ] `formal.yml` green on the branch
+**Files**: `formal/Extracted/`, `.config/mise/`, `.github/`
+**Complexity**: high
+

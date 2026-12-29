@@ -21,8 +21,8 @@ from typing import Final
 
 ROOT: Final = Path(__file__).resolve().parents[2]
 COOLDOWN_DAYS: Final = 7
-# Python stays on the floor of requires-python on purpose.
-PINNED_ON_PURPOSE: Final = frozenset({"python"})
+# Python stays on the floor of requires-python; Lean follows the release that Aeneas is built with.
+PINNED_ON_PURPOSE: Final = frozenset({"lean", "python"})
 BUILD_SCRIPT: Final = ".github/scripts/build-linux-binary.sh"
 RELEASE_WORKFLOW: Final = ".github/workflows/release.yml"
 MANYLINUX_IMAGES: Final = ("manylinux_2_28_x86_64", "manylinux_2_28_aarch64")

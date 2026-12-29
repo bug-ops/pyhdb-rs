@@ -14,8 +14,10 @@ use crate::cursor::description::ColumnDescription;
 use crate::error::PyHdbError;
 use crate::reader::PyRecordBatchReader;
 use crate::runtime::{InRuntime, blocking};
-use crate::session::{Executed, OpenResult, Session, SlotHandle, no_result_set};
-use crate::statement::{StatementOutcome, build_description, description_list};
+use crate::session::{Executed, Ingested, OpenResult, Session, SlotHandle, no_result_set};
+use crate::statement::{
+    RowCounts, StatementOutcome, build_description, description_list, total_row_count,
+};
 use crate::types::arrow_params::ArrowParameterStream;
 use crate::types::hana_value_to_python;
 use crate::types::params::{ParameterBatch, ParameterRow};
@@ -37,6 +39,7 @@ struct CursorData {
     results: Option<Results>,
     description: Option<Vec<ColumnDescription>>,
     rowcount: i64,
+    per_row: Option<Arc<RowCounts>>,
 }
 
 impl CursorData {
@@ -45,6 +48,7 @@ impl CursorData {
             results: None,
             description: None,
             rowcount: -1,
+            per_row: None,
         }
     }
 }
@@ -80,11 +84,18 @@ impl PyCursor {
 
     /// Store what the server returned for the executed statement.
     fn apply(&self, executed: Executed) -> Result<(), PyHdbError> {
-        let Executed { outcome, statement } = executed;
+        let Executed {
+            outcome,
+            statement,
+            per_row,
+        } = executed;
         let (open, from_procedure) = match outcome {
             StatementOutcome::Rows(result_set) => (OpenResult::rows(result_set, statement), false),
-            StatementOutcome::RowCount(count) => {
-                self.data.lock().rowcount = count;
+            StatementOutcome::RowCount(counts) => {
+                let mut data = self.data.lock();
+                data.rowcount = total_row_count(&counts);
+                data.per_row = per_row.map(Arc::new);
+                drop(data);
                 return Ok(());
             }
             StatementOutcome::Success => return Ok(()),
@@ -102,6 +113,7 @@ impl PyCursor {
             }),
             description,
             rowcount: -1,
+            per_row: None,
         };
         let previous = std::mem::replace(&mut *self.data.lock(), data);
         drop(previous);
@@ -142,6 +154,22 @@ impl PyCursor {
     #[getter]
     fn rowcount(&self) -> i64 {
         self.data.lock().rowcount
+    }
+
+    /// Affected rows of each input row of the last batch, in input order.
+    ///
+    /// Set by a successful `executemany` or `executemany_arrow`, where the counts add up
+    /// to `rowcount`; empty Arrow data gives `()`. `None` before any batch, after any other
+    /// statement, after a failure, and when the server did not send exactly one count per
+    /// row. A count of 0 means that the row changed nothing or that the server did not say.
+    /// The tuple is built on the first read and then reused. Until the next statement the
+    /// cursor keeps 4 bytes per input row, and at least 8 more once read, which matters for
+    /// very large Arrow data.
+    #[getter]
+    fn rowcounts<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyTuple>>> {
+        // Not under the lock: building the tuple can run Python code.
+        let counts = self.data.lock().per_row.clone();
+        counts.map(|counts| counts.tuple(py)).transpose()
     }
 
     /// Column descriptions from the last query.
@@ -196,11 +224,11 @@ impl PyCursor {
     /// Columns bind to the `?` placeholders in order. Rows are sent in chunks of at most
     /// 10,000 rows or 16 MiB of converted values; under autocommit each chunk commits on
     /// its own, so turn autocommit off to apply all rows or none. `rowcount` is the number
-    /// of affected rows. Integer columns are refused for date and time parameters.
-    /// Dictionary columns are bound as their values. An integer or float column value that
-    /// a `DOUBLE` or `REAL` parameter cannot hold exactly raises `DataError`; decimal and
-    /// text values are rounded to the nearest float, and raise `DataError` when out of their
-    /// range. A float bound to a `DECIMAL` parameter is sent as its shortest round-trip
+    /// of affected rows and `rowcounts` has the count of each row. Integer columns are refused for
+    /// date and time parameters. Dictionary columns are bound as their values. An integer or float
+    /// column value that a `DOUBLE` or `REAL` parameter cannot hold exactly raises `DataError`;
+    /// decimal and text values are rounded to the nearest float, and raise `DataError` when out of
+    /// their range. A float bound to a `DECIMAL` parameter is sent as its shortest round-trip
     /// text; NaN and infinity raise `DataError`.
     ///
     /// Args:
@@ -226,8 +254,12 @@ impl PyCursor {
     ) -> PyResult<()> {
         self.reset();
         let stream = ArrowParameterStream::from_python(data)?;
-        let rowcount = blocking(py, self.session.execute_arrow_batches(sql, stream))??;
-        self.data.lock().rowcount = rowcount;
+        let Ingested { rowcount, per_row } =
+            blocking(py, self.session.execute_arrow_batches(sql, stream))??;
+        let mut data = self.data.lock();
+        data.rowcount = rowcount;
+        data.per_row = per_row.map(Arc::new);
+        drop(data);
         Ok(())
     }
 
@@ -414,9 +446,11 @@ impl PyCursor {
     ) -> PyResult<PyRecordBatchReader> {
         self.reset();
         let row = parameters.map(ParameterRow::from_python).transpose()?;
-        let Executed { outcome, statement } = blocking(py, self.session.execute(sql, row))??;
-        if let StatementOutcome::RowCount(count) = outcome {
-            self.data.lock().rowcount = count;
+        let Executed {
+            outcome, statement, ..
+        } = blocking(py, self.session.execute(sql, row))??;
+        if let StatementOutcome::RowCount(counts) = &outcome {
+            self.data.lock().rowcount = total_row_count(counts);
         }
         let Some(result_set) = outcome.into_result_set()? else {
             return Ok(PyRecordBatchReader::empty());

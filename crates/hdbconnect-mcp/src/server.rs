@@ -236,7 +236,7 @@ impl ServerHandler {
     }
 
     async fn fetch_schemas(&self, tenant: Option<&TenantSchema>) -> crate::Result<SchemaList> {
-        let conn = get_connection(&self.pool).await?;
+        let conn = get_connection(&self.pool, Tool::ListSchemas).await?;
         let max = self.effective_limit(None);
         // A filter drops rows after they are read, so only without one can the limit apply.
         let wanted = match (&self.config.schema_filter, tenant) {
@@ -255,7 +255,7 @@ impl ServerHandler {
         schema: Option<&CatalogName>,
         tenant: Option<&TenantSchema>,
     ) -> crate::Result<TableList> {
-        let conn = get_connection(&self.pool).await?;
+        let conn = get_connection(&self.pool, Tool::ListTables).await?;
         let catalog = self.catalog(&conn, tenant);
         let schema = catalog.schema(schema).await?;
         let max = self.effective_limit(None);
@@ -271,7 +271,7 @@ impl ServerHandler {
         pattern: Option<&CatalogName>,
         tenant: Option<&TenantSchema>,
     ) -> crate::Result<ProcedureList> {
-        let conn = get_connection(&self.pool).await?;
+        let conn = get_connection(&self.pool, Tool::ListProcedures).await?;
         let catalog = self.catalog(&conn, tenant);
         let schema = catalog.schema(schema).await?;
         let max = self.effective_limit(None);
@@ -292,7 +292,7 @@ impl ServerHandler {
         schema: Option<&CatalogName>,
         tenant: Option<&TenantSchema>,
     ) -> crate::Result<ProcedureSchema> {
-        let conn = get_connection(&self.pool).await?;
+        let conn = get_connection(&self.pool, Tool::DescribeProcedure).await?;
         let catalog = self.catalog(&conn, tenant);
         let (schema, name) = catalog.procedure(schema, procedure).await?;
         let parameters = catalog.procedure_parameters(&schema, &name).await?;
@@ -304,7 +304,7 @@ impl ServerHandler {
     }
 
     async fn fetch_query(&self, sql: &str, max_rows: usize) -> crate::Result<QueryResult> {
-        let mut conn = get_connection(&self.pool).await?;
+        let mut conn = get_connection(&self.pool, Tool::ExecuteSql).await?;
         // Anything but a proven query can leave state on the session, such as its schema.
         if Script::parse(sql)
             .and_then(|script| script.require_read_only())
@@ -390,7 +390,7 @@ impl ServerHandler {
         let CheckedDml { operation, schema } = checked;
 
         let started = Instant::now();
-        let mut conn = get_connection(&self.pool).await?;
+        let mut conn = get_connection(&self.pool, Tool::ExecuteDml).await?;
 
         if let Some(ref schema) = schema {
             conn.discard_on_return();
@@ -796,7 +796,7 @@ impl ServerHandler {
     )]
     async fn ping(&self) -> Result<Json<PingResult>, ErrorData> {
         let start = Instant::now();
-        let conn = get_connection(&self.pool).await?;
+        let conn = get_connection(&self.pool, Tool::Ping).await?;
         conn.run(
             DbOperation::Query,
             self.query_guard.execute(conn.query(HEALTH_CHECK_QUERY)),
@@ -877,7 +877,7 @@ impl ServerHandler {
         let key = Self::metadata_key(caller.as_ref(), entry);
         let ttl = self.config.cache.ttl.schema;
         let table = cached_or_fetch(self.cache.as_ref(), &key, ttl, || async {
-            let conn = get_connection(&self.pool).await?;
+            let conn = get_connection(&self.pool, Tool::DescribeTable).await?;
             self.catalog(&conn, tenant)
                 .relation(schema.as_ref(), &params.table)
                 .await
@@ -1049,7 +1049,7 @@ impl ServerHandler {
         }
 
         let started = Instant::now();
-        let mut conn = get_connection(&self.pool).await?;
+        let mut conn = get_connection(&self.pool, Tool::CallProcedure).await?;
         if params.explicit_transaction {
             conn.begin_transaction().await;
         }

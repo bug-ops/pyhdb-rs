@@ -6,14 +6,16 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use pyo3::prelude::*;
-use pyo3::types::PyList;
+use pyo3::types::{PyList, PyTuple};
 
 use super::future_into_py;
 use super::session_source::SessionSource;
 use crate::cursor::description::ColumnDescription;
 use crate::error::PyHdbError;
-use crate::session::{Executed, Session};
-use crate::statement::{StatementOutcome, build_description, description_list};
+use crate::session::{Executed, Ingested, Session};
+use crate::statement::{
+    RowCounts, StatementOutcome, build_description, description_list, total_row_count,
+};
 use crate::types::arrow_params::ArrowParameterStream;
 use crate::types::params::{ParameterBatch, ParameterRow};
 use crate::utils::procedure_call;
@@ -22,6 +24,7 @@ use crate::utils::procedure_call;
 struct LastStatement {
     description: Option<Vec<ColumnDescription>>,
     rowcount: i64,
+    per_row: Option<Arc<RowCounts>>,
 }
 
 impl Default for LastStatement {
@@ -29,21 +32,27 @@ impl Default for LastStatement {
         Self {
             description: None,
             rowcount: -1,
+            per_row: None,
         }
     }
 }
 
 /// Remember the outcome, discarding any result set so the statement can be reused.
 fn settle(session: &Session, executed: Executed) -> LastStatement {
-    let Executed { outcome, statement } = executed;
+    let Executed {
+        outcome,
+        statement,
+        per_row,
+    } = executed;
     let last = match &outcome {
         StatementOutcome::Rows(result_set) => LastStatement {
             description: Some(build_description(result_set)),
             ..LastStatement::default()
         },
-        StatementOutcome::RowCount(rowcount) => LastStatement {
-            rowcount: *rowcount,
-            ..LastStatement::default()
+        StatementOutcome::RowCount(counts) => LastStatement {
+            description: None,
+            rowcount: total_row_count(counts),
+            per_row: per_row.map(Arc::new),
         },
         StatementOutcome::Success | StatementOutcome::Multiple(_) => LastStatement::default(),
     };
@@ -105,6 +114,14 @@ impl AsyncPyCursor {
     #[getter]
     fn rowcount(&self) -> i64 {
         self.last.lock().rowcount
+    }
+
+    /// Affected rows of each input row of the last batch; see `Cursor.rowcounts`.
+    #[getter]
+    fn rowcounts<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyTuple>>> {
+        // Not under the lock: building the tuple can run Python code.
+        let counts = self.last.lock().per_row.clone();
+        counts.map(|counts| counts.tuple(py)).transpose()
     }
 
     #[getter]
@@ -173,10 +190,12 @@ impl AsyncPyCursor {
         let stream = ArrowParameterStream::from_python(data)?;
         let last = Arc::clone(&self.last);
         self.source.run(py, |lease| async move {
-            let rowcount = lease.session.execute_arrow_batches(&sql, stream).await?;
+            let Ingested { rowcount, per_row } =
+                lease.session.execute_arrow_batches(&sql, stream).await?;
             *last.lock() = LastStatement {
                 description: None,
                 rowcount,
+                per_row: per_row.map(Arc::new),
             };
             Ok(())
         })

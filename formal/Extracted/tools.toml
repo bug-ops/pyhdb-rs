@@ -1,0 +1,17 @@
+# The only source of the extraction toolchain versions and download pins; read by
+# scripts/fetch-tools.sh and scripts/fetch-mathlib.sh.
+# The Aeneas archive carries the matching Charon and the Aeneas Lean library.
+aeneas_tag = "nightly-2026.12.14-b89ab1e"
+aeneas_commit = "b89ab1eb38812ae8d668fae9974bbb92ca3eb37f"
+sha256_linux_x86_64 = "c7f37e5b603cc3c8051f91eb0f2a2a52fc3980d58c838622ea7bc2ef25108061"
+sha256_macos_aarch64 = "4010869075a5644a9ef77c7d7833d8f9bf2e06b79eca74fd56bd24731d98dc85"
+rust_toolchain = "nightly-2026-11-25"
+# SHA-256 of that nightly's channel manifest (dist/<date>/channel-rust-nightly.toml). Renew only
+# together with rust_toolchain, by running scripts/fetch-tools.sh and copying the digest it prints.
+# If the digest changes without a new rust_toolchain, stop and investigate; never re-pin.
+rust_manifest_sha256 = "d43691d820fcf0ac966c0dc2452dc2507b1c29292bcd584aed77b7cc367738a7"
+# SHA-256 of the `sha256sum` lines, in name order, of the .ltar files that the Mathlib cache serves
+# for the L3 package, taken on first use. Renew only together with a new Mathlib revision in
+# lake-manifest.json, by running scripts/fetch-mathlib.sh and copying the digest it prints. If the
+# digest changes without a new revision, stop and investigate; never re-pin.
+mathlib_cache_sha256 = "b02f9a6f91d78ce58950b83b7486a8fd700f6fcefcfc2fbbdaa65cc82bd0e2ba"

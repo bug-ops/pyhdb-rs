@@ -10,6 +10,7 @@ use rmcp::ErrorData;
 use thiserror::Error;
 
 use crate::config::DmlOperation;
+use crate::identifier::CatalogName;
 
 /// A failure reported by the HANA driver.
 ///
@@ -253,14 +254,15 @@ pub enum Error {
 
     /// No table or view of that name is visible.
     #[error(
-        "No table or view \"{name}\" found in schema \"{schema}\"{hint}",
+        "No table or view \"{shown}\" found in schema \"{schema}\"{hint}",
+        shown = .name.quoted().unwrap_or(.name.as_str()),
         hint = schema_hint(.name)
     )]
     RelationNotFound {
         /// Schema that was searched.
         schema: String,
-        /// Requested relation name, without the quotes the caller may have written.
-        name: String,
+        /// Requested relation name, as the caller wrote it.
+        name: CatalogName,
     },
 
     /// The MCP transport failed.
@@ -344,8 +346,10 @@ pub enum Error {
 }
 
 /// What a caller who wrote the schema into the name has to do instead.
-fn schema_hint(name: &str) -> &'static str {
-    if name.contains('.') {
+fn schema_hint(name: &CatalogName) -> &'static str {
+    // ASSUMPTION: `"S"."T"` is a qualified name rather than a quoted one, so it keeps the hint.
+    let one_quoted_name = name.quoted().is_some_and(|inner| !inner.contains('"'));
+    if !one_quoted_name && name.as_str().contains('.') {
         ". Give the schema in the `schema` argument, not as part of the name"
     } else {
         ""
@@ -478,7 +482,7 @@ mod tests {
         let missing = |name: &str| {
             Error::RelationNotFound {
                 schema: "APP".to_owned(),
-                name: name.to_owned(),
+                name: CatalogName::try_from(name.to_owned()).unwrap(),
             }
             .to_string()
         };
@@ -491,6 +495,11 @@ mod tests {
             "No table or view \"APP.T\" found in schema \"APP\". \
              Give the schema in the `schema` argument, not as part of the name"
         );
+        assert_eq!(
+            missing("\"a.b\""),
+            "No table or view \"a.b\" found in schema \"APP\""
+        );
+        assert!(missing("\"APP\".\"T\"").ends_with("not as part of the name"));
     }
 
     #[test]

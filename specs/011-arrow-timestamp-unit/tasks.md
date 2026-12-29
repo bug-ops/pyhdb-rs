@@ -23,7 +23,7 @@ related:
 - [x] T002: Arrow schema options and microsecond conversion
 - [x] T003: Python surface
 - [x] T004: range error hint and documentation
-- [ ] T005: remaining verification
+- [x] T005: remaining verification
 
 ---
 
@@ -70,7 +70,7 @@ related:
 **Acceptance criteria**:
 - [x] Microsecond value compared with DB-API `datetime` for the same label
 - [x] `9999-12-31` read through Polars and pandas
-- [ ] All-null temporal benchmark back at the baseline, or the difference accepted (tracked in #567)
+- [x] All-null temporal benchmark back at the baseline, or the difference accepted (passed on Apple Silicon; x86_64 not measured, #570)
 **Dependencies**: T003
 
 ## See Also

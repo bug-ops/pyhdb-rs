@@ -155,11 +155,16 @@ impl CatalogName {
         &self.0
     }
 
+    /// The text between the double quotes, if the caller wrote the name in them.
+    pub(crate) fn quoted(&self) -> Option<&str> {
+        self.0.strip_circumfix('"', '"')
+    }
+
     /// The spellings to look up, the preferred one first.
     ///
     /// Unquoted names fold to upper case like in SQL, but an exact match wins.
     pub(crate) fn spellings(&self) -> [String; 2] {
-        self.0.strip_circumfix('"', '"').map_or_else(
+        self.quoted().map_or_else(
             || [self.0.clone(), self.0.to_uppercase()],
             |exact| [exact.to_string(), exact.to_string()],
         )

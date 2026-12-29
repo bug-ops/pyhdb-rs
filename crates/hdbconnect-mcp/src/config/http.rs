@@ -12,7 +12,8 @@ use crate::{ConfigError, Error};
 /// The browser origin that may call the server: `*` or `scheme://host[:port]`.
 ///
 /// Browsers compare the text byte for byte, so only the serialized form of an origin is
-/// accepted: a path, a trailing slash or a default port would never match.
+/// accepted: a path or a trailing slash would never match. The one exception is the default
+/// port of the scheme, which may be written and is dropped.
 ///
 /// # Examples
 ///
@@ -21,6 +22,10 @@ use crate::{ConfigError, Error};
 ///
 /// assert!("https://app.example.com".parse::<CorsOrigin>().is_ok());
 /// assert!("https://app.example.com/".parse::<CorsOrigin>().is_err());
+///
+/// let origin: CorsOrigin = "https://app.example.com:443".parse()?;
+/// assert_eq!(origin.as_str(), "https://app.example.com");
+/// # Ok::<(), hdbconnect_mcp::Error>(())
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CorsOrigin(Cow<'static, str>);
@@ -43,8 +48,13 @@ impl FromStr for CorsOrigin {
     type Err = Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if s == "*" || is_serialized_origin(s) {
-            return Ok(Self(Cow::Owned(s.to_string())));
+        let origin = if s == "*" {
+            Some(s.to_string())
+        } else {
+            serialized_origin(s)
+        };
+        if let Some(origin) = origin {
+            return Ok(Self(Cow::Owned(origin)));
         }
         // The value is not echoed, as a URL can carry credentials.
         Err(ConfigError::unusable(
@@ -55,22 +65,34 @@ impl FromStr for CorsOrigin {
     }
 }
 
-fn is_serialized_origin(text: &str) -> bool {
-    let Ok(url) = Url::parse(text) else {
-        return false;
-    };
+/// The origin that `text` stands for, spelled as a browser sends it.
+fn serialized_origin(text: &str) -> Option<String> {
+    let url = Url::parse(text).ok()?;
     let origin = url.origin();
     if origin.is_tuple() {
-        return origin.ascii_serialization() == text;
+        let serialized = origin.ascii_serialization();
+        return spells(text, &serialized, &url).then_some(serialized);
     }
     // Other schemes, as used by desktop applications, have no tuple origin.
-    url.host_str().is_some()
+    let bare = url.host_str().is_some()
         && url.username().is_empty()
         && url.password().is_none()
         && url.path().is_empty()
         && url.query().is_none()
         && url.fragment().is_none()
-        && url.as_str() == text
+        && url.as_str() == text;
+    bare.then(|| text.to_string())
+}
+
+/// Whether `text` is `shown`, the `scheme://host[:port]` of `url`, possibly followed by the
+/// default port of the scheme.
+pub(super) fn spells(text: &str, shown: &str, url: &Url) -> bool {
+    text.strip_prefix(shown).is_some_and(|rest| {
+        rest.is_empty()
+            || url
+                .port_or_known_default()
+                .is_some_and(|port| rest == format!(":{port}"))
+    })
 }
 
 /// Settings of the HTTP transport beyond its listen address.
@@ -105,13 +127,24 @@ mod tests {
     }
 
     #[test]
+    fn a_written_default_port_is_dropped() {
+        for (written, stored) in [
+            ("https://example.com:443", "https://example.com"),
+            ("http://[::1]:80", "http://[::1]"),
+        ] {
+            assert_eq!(written.parse::<CorsOrigin>().unwrap().as_str(), stored);
+        }
+    }
+
+    #[test]
     fn text_that_no_browser_sends_is_rejected() {
         for origin in [
             "",
             "null",
             "localhost:3000",
             "http://localhost:3000/",
-            "https://example.com:443",
+            "https://example.com:443/",
+            "https://example.com:0443",
             "HTTPS://example.com",
             "https://user:pw@example.com",
             "https://example.com/app",

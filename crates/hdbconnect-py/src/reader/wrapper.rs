@@ -209,7 +209,9 @@ impl PyRecordBatchReader {
         executed: Executed,
         config: ReaderConfig,
     ) -> Result<Self, PyHdbError> {
-        let Executed { outcome, statement } = executed;
+        let Executed {
+            outcome, statement, ..
+        } = executed;
         let Some(result_set) = outcome.into_result_set()? else {
             return Ok(Self::empty());
         };

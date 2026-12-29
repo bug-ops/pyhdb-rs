@@ -18,7 +18,7 @@ related:
 # Feature: Formal verification of numeric and temporal kernels (#411, #417, #419)
 
 > [!info] Metadata
-> **Issues**: #411 (phase 1: D1-D4, T1-T3), #417 (phase 2: D5-D7, the DECIMAL parameter checks), #419 (the hybrid calendar of HANA date labels); L3 stays deferred (#418)
+> **Issues**: #411 (phase 1: D1-D4, T1-T3), #417 (phase 2: D5-D7, the DECIMAL parameter checks), #419 (the hybrid calendar of HANA date labels); L3 for `days_from_civil`, `divide_half_even` and `rescale_i128` (#418)
 > **Extends**: [[004-arrow-conversion/spec|004]], [[005-python-dbapi/spec|005]]
 > **Baseline**: version 0.6.0, `hdbconnect_impl` 0.33.0, `bigdecimal` 0.4.11
 > **Evidence**: no live SAP HANA was available. Display formats (A1), the calendar (A2) and the server side of the wire format (A7) are established by reading and by offline ports of the upstream code; they are not observed on a server.
@@ -38,7 +38,7 @@ The decimal and temporal kernels have machine-checked specifications (Lean 4, le
 ### Out of Scope
 
 > [!warning] Deferred
-> - **L3** (#418): extraction of `kernels/*.rs` to Lean (Aeneas) to prove Rust panic-freedom. Until then panic-freedom of the Rust kernels is evidenced by types and differential tests only.
+> - **L3** beyond `days_from_civil`, `divide_half_even` and `rescale_i128` (see section 3): panic-freedom of the other Rust kernels is evidenced by types and differential tests only.
 > - Float text overflow (`float_text_overflows`, the range check of `REAL` and `DOUBLE` text): not modelled; #417 asks for the `DECIMAL` checks only.
 > - The removal of the 112-bit workaround once the driver encodes 113 bits (#394): the model states the present behaviour (A7); the constants `mantissaBits` and `intactBits` change with it.
 
@@ -226,8 +226,14 @@ WHEN CI runs on a change that touches the formal package, the kernels, the model
 
 **Priority**: must
 
+L3 is judged nightly (`.github/workflows/formal.yml`), not on pull requests: it downloads Aeneas and Mathlib.
+
 > [!note]
 > FR-009-011 is infrastructure and carries no `Formal` tag.
+
+### L3: extracted kernels
+
+The package `formal/Extracted/` proves that the Aeneas translation of three kernels returns, without panic or overflow, the result of the L2 model: `daysFromCivilRefines`, `divideHalfEvenRefines` (powers `10^0` to `10^38`) and `rescaleI128Refines` (`Spec/Kernels.lean`). The result holds relative to the Charon and Aeneas translation and to seven trusted models of standard-library functions (`External/FunsExternal.lean`). Statements, trusted models and witnesses need an approval record bound to their digest and to the L2 digest. The Aeneas release and the Rust nightly are pinned by URL and SHA-256 in `formal/Extracted/tools.toml`, not in the mise config. Lean is held at the version that the Aeneas release requires.
 
 ## 4. Non-Functional Requirements
 
@@ -315,7 +321,7 @@ The gate is fetched from a pinned commit of the upstream repository, verified to
 | SC-001 | Formal requirements with statements approved and proved at L2 (gate result) | 10 of 10 |
 | SC-002 | Rust kernel vs Lean oracle divergences over the differential suite (5000 cases per property in CI, 20000 nightly) | 0 |
 | SC-003 | `lake build --wfail` warnings; `sorry`; axioms beyond the core set | 0 |
-| SC-004 | Panics of the kernels on any input of the argument types (differential and offline tests; proof is L3, deferred) | 0 |
+| SC-004 | Panics of the kernels on inputs in their domain. Proved at L3: `days_from_civil` on every valid date with a year of 1 to 9999; `divide_half_even` on every `i128` mantissa with a divisor `10^k`, `k` from 0 to 38 (no other divisor is covered, and a zero divisor panics); `rescale_i128` on every `i128` mantissa and `i64` scale difference. Every other kernel: differential and offline tests only | 0 |
 
 ## 9. Agent Boundaries
 

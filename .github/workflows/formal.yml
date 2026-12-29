@@ -1,6 +1,7 @@
 # Nightly formal verification with more differential cases than on pull requests. It also catches
-# changes outside .github/formal-paths.txt (dependency and toolchain drift). Spec 009; L3 extraction
-# is out of scope.
+# changes outside .github/formal-paths.txt (dependency and toolchain drift). The formal-extract*
+# jobs are L3 (formal/Extracted): proofs about the kernels as extracted by Charon and Aeneas. They
+# download Aeneas and Mathlib, so they run here only. Spec 009.
 name: formal
 
 on:
@@ -122,3 +123,92 @@ jobs:
           PROPTEST_CASES: "20000"
           RUSTC_WRAPPER: sccache
           SCCACHE_GHA_ENABLED: "true"
+
+  # Runs project proof code, so nothing it reports is a verdict; see formal-extract-verify.
+  formal-extract:
+    name: formal-extract
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-mise
+        with:
+          install-args: lean python uv
+      - name: Re-extract the kernels and build the L3 proofs
+        run: mise run formal:extract
+        env:
+          PROOFS_EXPORT: ${{ runner.temp }}/proofs.ndjson
+          EXTRACT_EVENTS_DIR: ${{ runner.temp }}/formal-events
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: formal-proofs-l3
+          path: ${{ runner.temp }}/proofs.ndjson
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+      - name: Upload drift event
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: formal-events-l3
+          path: ${{ runner.temp }}/formal-events
+          if-no-files-found: ignore
+
+  # Fresh runner: no cache, never builds or elaborates a proof module. Fails until the L3 statements
+  # have an approval record.
+  formal-extract-verify:
+    name: formal-extract-verify
+    needs: [formal-extract]
+    # Also after a failed build: the missing export then fails the check.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-mise
+        with:
+          install-args: lean python uv
+      - name: Fetch the gate scripts, Charon, Aeneas and Mathlib
+        run: |
+          mise run formal:fetch-gate
+          mise run formal:venv
+          bash formal/Extracted/scripts/fetch-tools.sh
+          bash formal/Extracted/scripts/fetch-mathlib.sh
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          name: formal-proofs-l3
+          path: ${{ runner.temp }}/formal-proofs-l3
+      - name: Check axioms and the L3 approval
+        run: bash formal/Extracted/scripts/check-axioms.sh verify --export "$RUNNER_TEMP/formal-proofs-l3/proofs.ndjson" --base origin/main
+
+  # The L3 scripts must reject what they claim to reject.
+  formal-extract-test:
+    name: formal-extract-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-mise
+        with:
+          install-args: lean python uv
+      - name: Fetch the gate scripts, Charon, Aeneas and Mathlib
+        run: |
+          mise run formal:fetch-gate
+          mise run formal:venv
+          bash formal/Extracted/scripts/fetch-tools.sh
+          bash formal/Extracted/scripts/fetch-mathlib.sh
+      - name: Test the L3 gates
+        working-directory: formal/Extracted
+        run: |
+          lake build
+          for suite in approval mathlib rustup axioms; do
+            bash scripts/test-gates.sh "$suite"
+          done

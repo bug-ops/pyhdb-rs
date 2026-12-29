@@ -15,11 +15,11 @@ use std::path::{Path, PathBuf};
 #[cfg(all(feature = "auth", feature = "http"))]
 pub(crate) use auth::AuthSettings;
 pub(crate) use builder::Redacted;
-#[cfg(feature = "telemetry")]
-pub(crate) use builder::redacted_endpoint;
 pub use builder::{
     Config, ConfigBuilder, LogFilter, TelemetryConfig, TransportConfig, TransportMode,
 };
+#[cfg(feature = "telemetry")]
+pub(crate) use builder::{RedactedEndpoint, redacted_endpoint};
 pub use dml::{AllowedOperations, DmlConfig, DmlOperation};
 pub use http::{CorsOrigin, HttpConfig};
 pub use procedure::ProcedureConfig;

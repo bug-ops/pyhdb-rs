@@ -19,7 +19,7 @@ use tokio::sync::watch;
 
 use crate::error::{PyHdbError, map_batch_error};
 use crate::runtime::{InRuntime, block_on};
-use crate::statement::StatementOutcome;
+use crate::statement::{RowCounts, StatementOutcome, total_row_count};
 use crate::tls::TrustDir;
 use crate::types::arrow_params::{ArrowParameterStream, BoundParameterStream};
 use crate::types::params::{ParameterBatch, ParameterRow};
@@ -57,6 +57,16 @@ pub struct Executed {
     pub(crate) outcome: StatementOutcome,
     /// Held back while the statement's result set is still to be read.
     pub(crate) statement: Option<CheckedOut>,
+    /// Set only by a batch whose reply had one count per row.
+    pub(crate) per_row: Option<RowCounts>,
+}
+
+/// What the chunks of one `executemany_arrow` affected.
+#[derive(Debug)]
+pub struct Ingested {
+    pub(crate) rowcount: i64,
+    /// `None` if the reply of any chunk lacked one count per row.
+    pub(crate) per_row: Option<RowCounts>,
 }
 
 /// Unread results of a sync cursor or reader.
@@ -454,7 +464,11 @@ impl Session {
             self.check_in(statement);
             None
         };
-        Executed { outcome, statement }
+        Executed {
+            outcome,
+            statement,
+            per_row: None,
+        }
     }
 
     /// Execute a statement, preparing it (through the cache) if it has parameters.
@@ -472,6 +486,7 @@ impl Session {
             return Ok(Executed {
                 outcome,
                 statement: None,
+                per_row: None,
             });
         };
         let mut checked_out = self.check_out(&connection, sql).await?;
@@ -513,7 +528,12 @@ impl Session {
             .execute_batch()
             .await
             .map_err(|error| map_batch_error(&error, 0, row_count))?;
-        Ok(self.settle(response.into(), checked_out))
+        let outcome = StatementOutcome::from(response);
+        let per_row = outcome.row_counts(row_count);
+        Ok(Executed {
+            per_row,
+            ..self.settle(outcome, checked_out)
+        })
     }
 
     /// Execute a DML statement over Arrow data, one batch per chunk, and return the
@@ -524,12 +544,15 @@ impl Session {
         &self,
         sql: &str,
         stream: ArrowParameterStream,
-    ) -> Result<i64, PyHdbError> {
+    ) -> Result<Ingested, PyHdbError> {
         IngestVerb::parse(sql)?;
         self.ensure_open()?;
         let (stream, has_rows) = off_runtime(stream, ArrowParameterStream::has_rows).await?;
         if !has_rows {
-            return Ok(0);
+            return Ok(Ingested {
+                rowcount: 0,
+                per_row: Some(RowCounts::empty()),
+            });
         }
         let connection = self.statement_connection().await?;
         let mut checked_out = self.check_out(&connection, sql).await?;
@@ -548,6 +571,7 @@ impl Session {
             }
         };
         let mut total = 0_i64;
+        let mut per_row = Some(RowCounts::empty());
         let mut sent = 0_usize;
         loop {
             // Nothing of a refused chunk was added, so the statement stays usable.
@@ -582,12 +606,25 @@ impl Session {
                 .execute_batch()
                 .await
                 .map_err(|error| map_batch_error(&error, earlier_rows, row_count))?;
-            if let StatementOutcome::RowCount(count) = response.into() {
-                total = total.saturating_add(count);
+            let outcome = StatementOutcome::from(response);
+            per_row = per_row
+                .zip(outcome.row_counts(row_count))
+                .map(|(mut all, chunk)| {
+                    all.append(chunk);
+                    all
+                });
+            if let StatementOutcome::RowCount(counts) = outcome {
+                total = total.saturating_add(total_row_count(&counts));
             }
         }
         self.check_in(checked_out);
-        Ok(total)
+        if let Some(counts) = &mut per_row {
+            counts.shrink_to_fit();
+        }
+        Ok(Ingested {
+            rowcount: total,
+            per_row,
+        })
     }
 }
 

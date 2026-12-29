@@ -12,14 +12,14 @@
 //! # Example
 //!
 //! Rows of a result set go through [`HanaBatchProcessor::process_row`]; this example
-//! converts `MockRow`s, which need no server.
+//! converts rows built in memory, which need no server.
 //!
 //! ```
 //! use std::sync::Arc;
 //!
 //! use arrow_schema::{DataType, Field, Schema};
-//! use hdbconnect_arrow::traits::row::MockRowBuilder;
 //! use hdbconnect_arrow::{BatchConfig, HanaBatchProcessor};
+//! use hdbconnect_async::HdbValue;
 //!
 //! # fn main() -> hdbconnect_arrow::Result<()> {
 //! let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
@@ -27,7 +27,7 @@
 //!
 //! let mut converted = 0;
 //! for id in 0..5 {
-//!     let row = MockRowBuilder::new().int(id).build();
+//!     let row = vec![HdbValue::INT(id)];
 //!     if let Some(batch) = processor.process_row_generic(&row)? {
 //!         converted += batch.num_rows();
 //!     }

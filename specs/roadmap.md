@@ -100,7 +100,7 @@ The issue tracker is authoritative for scope, priority and acceptance. Tick an i
 - [ ] MCP: #422, #447 ([[008-mcp-server-runtime/spec|008]])
 - [ ] MCP: #439
 - [ ] Python: #443 ([[010-python-315-free-threaded/spec|010]])
-- [ ] Formal: #418 ([[009-formal-numeric-kernels/spec|009]])
+- [ ] Formal: #418, L3 for three kernels ([[009-formal-numeric-kernels/spec|009]])
 
 ## See Also
 

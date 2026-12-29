@@ -295,7 +295,7 @@ impl HanaBatchProcessor {
 
     /// Process a single row using the generic `RowLike` trait.
     ///
-    /// This method enables unit testing with `MockRow` instead of requiring
+    /// This method enables unit testing with rows built in memory instead of requiring
     /// a HANA connection.
     ///
     /// Returns `Ok(Some(batch))` when a batch is ready, `Ok(None)` when more
@@ -311,8 +311,8 @@ impl HanaBatchProcessor {
     /// use std::sync::Arc;
     ///
     /// use arrow_schema::{DataType, Field, Schema};
-    /// use hdbconnect_arrow::traits::row::MockRowBuilder;
     /// use hdbconnect_arrow::{BatchConfig, HanaBatchProcessor};
+    /// use hdbconnect_async::HdbValue;
     ///
     /// let schema = Arc::new(Schema::new(vec![
     ///     Field::new("id", DataType::Int32, false),
@@ -320,7 +320,7 @@ impl HanaBatchProcessor {
     /// ]));
     /// let mut processor = HanaBatchProcessor::new(schema, BatchConfig::default())?;
     ///
-    /// let row = MockRowBuilder::new().int(42).string("test").build();
+    /// let row = vec![HdbValue::INT(42), HdbValue::STRING("test".to_string())];
     /// assert!(processor.process_row_generic(&row)?.is_none());
     /// assert_eq!(processor.buffered_rows(), 1);
     /// # Ok::<(), hdbconnect_arrow::ArrowConversionError>(())
