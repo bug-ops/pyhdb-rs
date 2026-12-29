@@ -8,6 +8,9 @@ use crate::{ConfigError, Error};
 /// Default maximum value size: 1MB
 pub const DEFAULT_MAX_VALUE_SIZE: usize = 1_048_576;
 
+/// Default maximum of the key and value bytes of all entries together: 64 MB
+pub const DEFAULT_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+
 /// Cache backend type
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CacheBackend {
@@ -37,6 +40,7 @@ impl FromStr for CacheBackend {
 
 /// Cache TTL configuration
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct CacheTtlConfig {
     /// Default TTL for unspecified cache entries
     pub default: Duration,
@@ -65,22 +69,15 @@ impl Default for CacheTtlConfig {
 
 /// Cache configuration.
 ///
-/// # Deployment Considerations
+/// # Who shares an entry
 ///
-/// The cache is designed for **single-user MCP deployments** where all queries
-/// run under the same database user or service account. Cache keys do not
-/// include user context.
-///
-/// **Multi-User Limitation**: In multi-tenant deployments with per-user database
-/// permissions, cached results from one user may be served to another user,
-/// potentially bypassing row-level security. For such environments, either:
-/// - Disable the cache feature
-/// - Implement user-scoped cache keys at the application layer
-/// - Use only for metadata caching (table lists, schemas) which is typically not user-sensitive
-///
-/// For typical single-user MCP scenarios (personal AI assistant, service account),
-/// the cache is safe and provides significant performance benefits.
+/// [`CacheScope`](super::CacheScope) tells entries apart. With JWT authentication of the
+/// server every entry, catalog data included, belongs to one subject with its access level
+/// and tenant schema. Otherwise all clients share the catalog data, and they share query
+/// results too unless the application that embeds the library identifies the users. What
+/// they share is what the database user of the server may see.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct CacheConfig {
     /// Whether caching is enabled
     pub enabled: bool,
@@ -92,6 +89,8 @@ pub struct CacheConfig {
     pub max_entries: Option<usize>,
     /// Maximum size of a single cached value in bytes (default: 1MB)
     pub max_value_size: usize,
+    /// Key and value bytes all entries may hold together (default: 64MB).
+    pub max_total_bytes: usize,
 }
 
 impl Default for CacheConfig {
@@ -102,6 +101,7 @@ impl Default for CacheConfig {
             ttl: CacheTtlConfig::default(),
             max_entries: Some(10000),
             max_value_size: DEFAULT_MAX_VALUE_SIZE,
+            max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
         }
     }
 }
@@ -120,6 +120,7 @@ impl CacheConfig {
             },
             max_entries: Some(10000),
             max_value_size: DEFAULT_MAX_VALUE_SIZE,
+            max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
         }
     }
 }
@@ -181,6 +182,7 @@ mod tests {
         assert_eq!(config.backend, CacheBackend::Memory);
         assert_eq!(config.max_entries, Some(10000));
         assert_eq!(config.max_value_size, DEFAULT_MAX_VALUE_SIZE);
+        assert_eq!(config.max_total_bytes, DEFAULT_MAX_TOTAL_BYTES);
     }
 
     #[test]

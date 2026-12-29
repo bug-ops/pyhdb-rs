@@ -57,6 +57,7 @@ impl std::fmt::Display for DmlOperation {
 
 /// Allowed DML operation types
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct AllowedOperations {
     /// Whether `INSERT` is allowed.
     pub insert: bool,
@@ -133,13 +134,14 @@ const DEFAULT_MAX_AFFECTED_ROWS: NonZeroU32 = NonZeroU32::new(1000).unwrap();
 
 /// DML operations configuration
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct DmlConfig {
     /// Allow DML operations (INSERT, UPDATE, DELETE). Default: false
     pub allow_dml: bool,
     /// Require user confirmation before executing DML. Default: true
     pub require_confirmation: bool,
-    /// Maximum affected rows allowed (None = unlimited). Default: 1000
-    pub max_affected_rows: Option<NonZeroU32>,
+    /// Maximum affected rows allowed. Default: 1000
+    pub max_affected_rows: NonZeroU32,
     /// Require WHERE clause for UPDATE/DELETE. Default: true
     pub require_where_clause: bool,
     /// Allowed DML operations. Default: all
@@ -159,7 +161,7 @@ impl DmlConfig {
         Self {
             allow_dml: false,
             require_confirmation: true,
-            max_affected_rows: Some(DEFAULT_MAX_AFFECTED_ROWS),
+            max_affected_rows: DEFAULT_MAX_AFFECTED_ROWS,
             require_where_clause: true,
             allowed_operations: AllowedOperations::all(),
         }
@@ -223,7 +225,7 @@ mod tests {
         let config = DmlConfig::default();
         assert!(!config.allow_dml);
         assert!(config.require_confirmation);
-        assert_eq!(config.max_affected_rows, NonZeroU32::new(1000));
+        assert_eq!(config.max_affected_rows.get(), 1000);
         assert!(config.require_where_clause);
         assert!(config.allowed_operations.insert);
         assert!(config.allowed_operations.update);
@@ -235,7 +237,7 @@ mod tests {
         let config = DmlConfig::new();
         assert!(!config.allow_dml);
         assert!(config.require_confirmation);
-        assert_eq!(config.max_affected_rows, NonZeroU32::new(1000));
+        assert_eq!(config.max_affected_rows.get(), 1000);
         assert!(config.require_where_clause);
         assert!(config.allowed_operations.insert);
         assert!(config.allowed_operations.update);

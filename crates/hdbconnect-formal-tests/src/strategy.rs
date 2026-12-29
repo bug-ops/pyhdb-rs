@@ -579,6 +579,14 @@ pub fn temporal_edges(kind: TemporalKind) -> Vec<String> {
                     "1970-01-01T00:00:00.00000000",
                     "1970-01-01 00:00:00",
                     "2026-02-30T24:00:00",
+                    "0000-01-01T00:00:00",
+                    "0001-01-02T00:00:00",
+                    "0001-01-03T00:00:00",
+                    "1500-02-20T12:00:00",
+                    "1582-10-04T23:59:59.9999999",
+                    "1582-10-10T00:00:00",
+                    "1582-10-15T00:00:00",
+                    "1969-12-31T23:59:59.9999999",
                 ]
                 .map(str::to_owned),
             )
@@ -645,16 +653,26 @@ pub fn temporal_request() -> BoxedStrategy<Request> {
         Just(TemporalKind::Time),
         Just(TemporalKind::Datetime)
     ]
-    .prop_flat_map(|kind| {
-        let text = prop_oneof![
-            4 => temporal_bases(kind),
-            4 => temporal_bases(kind).prop_flat_map(|text| mutations(&text)),
-            1 => "\\PC{0,30}",
-        ];
-        (Just(kind), text)
-    })
+    .prop_flat_map(|kind| (Just(kind), temporal_text(kind)))
     .prop_map(|(kind, text)| Request::ParseTemporal(TemporalInput { kind, text }))
     .boxed()
+}
+
+/// Valid renders, edges, their single-position mutations and arbitrary short text of `kind`.
+fn temporal_text(kind: TemporalKind) -> BoxedStrategy<String> {
+    prop_oneof![
+        4 => temporal_bases(kind),
+        4 => temporal_bases(kind).prop_flat_map(|text| mutations(&text)),
+        1 => "\\PC{0,30}",
+    ]
+    .boxed()
+}
+
+/// Requests for the microsecond timestamp of the datetime texts.
+pub fn timestamp_micros_request() -> BoxedStrategy<Request> {
+    temporal_text(TemporalKind::Datetime)
+        .prop_map(|text| Request::TimestampMicros(TextInput { text }))
+        .boxed()
 }
 
 #[cfg(test)]
@@ -775,6 +793,14 @@ mod tests {
     }
 
     #[test]
+    fn test_timestamp_micros_strategy_reaches_every_outcome() {
+        let classes = outcome_classes(&timestamp_micros_request(), 6_000);
+        for expected in ["value", "invalid_Malformed", "invalid_Date", "invalid_Time"] {
+            assert!(classes.contains(expected), "{classes:?}");
+        }
+    }
+
+    #[test]
     fn test_decimal_text_reaches_long_text_with_late_nonzero_digits() {
         let late = |text: &String| {
             let mantissa = text.split(['e', 'E']).next().unwrap_or_default();
@@ -830,6 +856,7 @@ mod tests {
             round_request(),
             convert_request(),
             temporal_request(),
+            timestamp_micros_request(),
             parse_decimal_request(),
             driver_encode_request(),
             shortened_request(),

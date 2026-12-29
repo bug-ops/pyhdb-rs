@@ -65,6 +65,7 @@ from pyhdb_rs._core import (
     OperationalError,
     ProgrammingError,
     RecordBatchReader,
+    TimestampUnit,
     TlsConfig,
     Warning,
     # Version
@@ -112,6 +113,7 @@ __all__ = [
     "CursorHoldability",
     "DecimalRounding",
     "RecordBatchReader",
+    "TimestampUnit",
     "TlsConfig",
     # Module attributes
     "apilevel",

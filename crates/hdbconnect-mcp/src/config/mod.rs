@@ -2,37 +2,63 @@
 //!
 //! Supports configuration loading with precedence: CLI > env > file > defaults
 
+mod auth;
 mod builder;
 mod dml;
 mod env;
 mod file;
+mod http;
 mod procedure;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+#[cfg(all(feature = "auth", feature = "http"))]
+pub(crate) use auth::AuthSettings;
 pub(crate) use builder::Redacted;
 pub use builder::{
     Config, ConfigBuilder, LogFilter, TelemetryConfig, TransportConfig, TransportMode,
 };
 pub use dml::{AllowedOperations, DmlConfig, DmlOperation};
+pub use http::{CorsOrigin, HttpConfig};
 pub use procedure::ProcedureConfig;
 
 use crate::Result;
+
+/// A configuration read from the file and the environment.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct LoadedConfig {
+    /// Builder holding the file and environment layers.
+    pub builder: ConfigBuilder,
+    /// The configuration file that was read, for the caller to report once it logs.
+    pub file: Option<PathBuf>,
+}
 
 /// Load the configuration file and apply the environment on top of it.
 ///
 /// Command line arguments rank above both: apply them to the returned builder.
 /// Without an explicit `path` the standard locations are searched.
-pub fn load_config(path: Option<&Path>) -> Result<ConfigBuilder> {
-    let found = path.map_or_else(file::find_config_file, |p| Some(p.to_path_buf()));
+///
+/// # Errors
+///
+/// [`crate::Error::Config`] if the file cannot be read or parsed, holds an unknown key or a
+/// key that its location may not set, if a working-directory file would be loaded in place of
+/// one with an `[auth]` table, or if an environment variable is invalid.
+pub fn load_config(path: Option<&Path>) -> Result<LoadedConfig> {
+    let found = match path {
+        Some(path) => Some((path.to_path_buf(), file::FileTrust::Operator)),
+        None => file::find_config_file()?,
+    };
 
-    let mut builder = ConfigBuilder::new();
-    if let Some(path) = found {
-        tracing::info!("Loading configuration from {}", path.display());
-        builder = file::load_from_file(&path, builder)?;
-    }
+    let builder = match &found {
+        Some((path, trust)) => file::load_from_file(path, *trust, ConfigBuilder::new())?,
+        None => ConfigBuilder::new(),
+    };
 
-    env::load_from_env(builder)
+    Ok(LoadedConfig {
+        builder: env::load_from_env(builder)?,
+        file: found.map(|(path, _)| path),
+    })
 }
 
 #[cfg(test)]
@@ -53,11 +79,12 @@ mod tests {
         let config_path = dir.path().join("config.toml");
 
         let mut file = std::fs::File::create(&config_path).unwrap();
+        writeln!(file, "[connection]").unwrap();
         writeln!(file, r#"url = "hdbsql://user:pass@localhost:30015""#).unwrap();
         writeln!(file, r"pool_size = 5").unwrap();
 
-        let result = load_config(Some(&config_path));
-        assert!(result.is_ok());
+        let loaded = load_config(Some(&config_path)).unwrap();
+        assert_eq!(loaded.file.as_deref(), Some(config_path.as_path()));
     }
 
     #[test]

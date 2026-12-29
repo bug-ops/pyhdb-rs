@@ -15,13 +15,21 @@ use std::time::Duration;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use hdbconnect_mcp::cache::{
-    CacheBackend, CacheConfig, CacheKey, CacheProvider, InMemoryCache, NoopCache, TracedCache,
-    create_cache,
+    CacheBackend, CacheConfig, CacheEntry, CacheKey, CacheProvider, CacheScope, InMemoryCache,
+    NoopCache, TracedCache, create_cache,
 };
 use tokio::runtime::Runtime;
 
+fn table_key(schema: &str, table: &str) -> CacheKey {
+    let entry = CacheEntry::TableSchema {
+        schema: Some(schema.to_owned()),
+        table: table.to_owned(),
+    };
+    CacheKey::new(CacheScope::Shared, entry)
+}
+
 fn create_test_key(index: usize) -> CacheKey {
-    CacheKey::table_schema(Some("bench_schema"), &format!("table_{index}"))
+    table_key("bench_schema", &format!("table_{index}"))
 }
 
 fn create_test_value(size: usize) -> Vec<u8> {
@@ -129,44 +137,6 @@ fn bench_inmemory_throughput(c: &mut Criterion) {
     group.bench_function("get_miss", |b| {
         b.to_async(&rt).iter(|| async {
             let _ = black_box(cache.get(&miss_key).await);
-        });
-    });
-
-    // Delete - use a pre-populated cache and delete different keys each iteration
-    let cache_for_delete = InMemoryCache::new();
-    rt.block_on(async {
-        for i in 0..10000 {
-            let key = create_test_key(i);
-            cache_for_delete.set(&key, &value, None).await.unwrap();
-        }
-    });
-    let delete_counter = std::sync::atomic::AtomicUsize::new(0);
-
-    group.bench_function("delete", |b| {
-        b.to_async(&rt).iter(|| async {
-            let i = delete_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 10000;
-            let key = create_test_key(i);
-            let _ = cache_for_delete.delete(&key).await;
-        });
-    });
-
-    // Exists check
-    let cache = InMemoryCache::new();
-    let key = create_test_key(0);
-    let value = create_test_value(100);
-    rt.block_on(async {
-        cache.set(&key, &value, None).await.unwrap();
-    });
-
-    group.bench_function("exists_hit", |b| {
-        b.to_async(&rt).iter(|| async {
-            let _ = black_box(cache.exists(&key).await);
-        });
-    });
-
-    group.bench_function("exists_miss", |b| {
-        b.to_async(&rt).iter(|| async {
-            let _ = black_box(cache.exists(&miss_key).await);
         });
     });
 
@@ -403,26 +373,17 @@ fn bench_key_operations(c: &mut Criterion) {
     let mut group = c.benchmark_group("key_operations");
 
     group.bench_function("key_creation_table_schema", |b| {
-        b.iter(|| black_box(CacheKey::table_schema(Some("schema"), "table")));
+        b.iter(|| black_box(table_key("schema", "table")));
     });
 
     group.bench_function("key_creation_query_result", |b| {
         b.iter(|| {
-            black_box(CacheKey::query_result(
-                "SELECT * FROM users WHERE id = 1",
-                Some(100),
-                "_benchmark",
-            ))
+            let entry = CacheEntry::Query {
+                sql: "SELECT * FROM users WHERE id = 1".to_owned(),
+                limit: Some(100),
+            };
+            black_box(CacheKey::new(CacheScope::Shared, entry))
         });
-    });
-
-    let key = CacheKey::table_schema(Some("schema"), "table");
-    group.bench_function("key_to_string", |b| {
-        b.iter(|| black_box(key.to_key_string()));
-    });
-
-    group.bench_function("key_namespace_prefix", |b| {
-        b.iter(|| black_box(key.namespace_prefix()));
     });
 
     group.finish();
@@ -432,89 +393,23 @@ fn bench_create_cache_factory(c: &mut Criterion) {
     let mut group = c.benchmark_group("factory");
 
     group.bench_function("create_noop", |b| {
-        let config = CacheConfig {
-            enabled: true,
-            backend: CacheBackend::Noop,
-            ..Default::default()
-        };
+        let mut config = CacheConfig::new();
+        config.enabled = true;
+        config.backend = CacheBackend::Noop;
         b.iter(|| black_box(create_cache(&config)));
     });
 
     group.bench_function("create_memory", |b| {
-        let config = CacheConfig {
-            enabled: true,
-            backend: CacheBackend::Memory,
-            max_entries: Some(1000),
-            ..Default::default()
-        };
+        let mut config = CacheConfig::new();
+        config.enabled = true;
+        config.max_entries = Some(1000);
         b.iter(|| black_box(create_cache(&config)));
     });
 
     group.bench_function("create_disabled", |b| {
-        let config = CacheConfig {
-            enabled: false,
-            ..Default::default()
-        };
+        let config = CacheConfig::new();
         b.iter(|| black_box(create_cache(&config)));
     });
-
-    group.finish();
-}
-
-fn bench_delete_by_prefix(c: &mut Criterion) {
-    let rt = Runtime::new().unwrap();
-    let mut group = c.benchmark_group("delete_by_prefix");
-    group.sample_size(30);
-
-    for num_entries in [10, 100, 1000] {
-        group.bench_with_input(
-            BenchmarkId::new("entries", num_entries),
-            &num_entries,
-            |b, &num_entries| {
-                let value = create_test_value(100);
-                b.to_async(&rt).iter(|| {
-                    let value = value.clone();
-                    async move {
-                        let cache = InMemoryCache::new();
-                        for i in 0..num_entries {
-                            let key = create_test_key(i);
-                            cache.set(&key, &value, None).await.unwrap();
-                        }
-                        cache.delete_by_prefix("tbl_schema").await.unwrap();
-                    }
-                });
-            },
-        );
-    }
-
-    group.finish();
-}
-
-fn bench_stats(c: &mut Criterion) {
-    let rt = Runtime::new().unwrap();
-    let mut group = c.benchmark_group("stats");
-
-    for num_entries in [10, 100, 1000] {
-        let cache = InMemoryCache::new();
-        let value = create_test_value(100);
-
-        rt.block_on(async {
-            for i in 0..num_entries {
-                let key = create_test_key(i);
-                cache.set(&key, &value, None).await.unwrap();
-            }
-        });
-
-        group.bench_with_input(
-            BenchmarkId::new("compute_stats", num_entries),
-            &num_entries,
-            |b, _| {
-                b.to_async(&rt).iter(|| async {
-                    let _ = black_box(cache.stats().await);
-                });
-            },
-        );
-    }
 
     group.finish();
 }
@@ -528,7 +423,5 @@ criterion_group!(
     bench_memory_overhead,
     bench_key_operations,
     bench_create_cache_factory,
-    bench_delete_by_prefix,
-    bench_stats,
 );
 criterion_main!(benches);

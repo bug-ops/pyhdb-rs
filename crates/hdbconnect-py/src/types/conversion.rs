@@ -2,10 +2,10 @@
 
 use hdbconnect_arrow::HanaDate;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict};
+use pyo3::types::PyBytes;
 
 use super::cache::{get_date_cls, get_datetime_cls, get_decimal_cls, get_time_cls};
-use super::temporal::{DayTicks, NANOS_PER_TICK, ORDINAL_OF_EPOCH};
+use super::temporal::{DayTicks, NANOS_PER_TICK, ORDINAL_OF_EPOCH, civil_date};
 use crate::error::PyHdbError;
 
 /// `datetime.date` of the day a HANA label names.
@@ -32,15 +32,25 @@ fn python_datetime<'py>(py: Python<'py>, label: &str) -> PyResult<Bound<'py, PyA
         .ok()
         .and_then(DayTicks::new)
         .ok_or_else(unreadable)?;
+    let (year, month, day) = civil_date(date);
     let (hour, minute, second, microsecond) = ticks.clock();
-    let midnight =
-        get_datetime_cls(py)?.call_method1("fromordinal", (date.days() + ORDINAL_OF_EPOCH,))?;
-    let clock = PyDict::new(py);
-    clock.set_item("hour", hour)?;
-    clock.set_item("minute", minute)?;
-    clock.set_item("second", second)?;
-    clock.set_item("microsecond", microsecond)?;
-    midnight.call_method("replace", (), Some(&clock))
+    // One constructor call: this runs for every timestamp cell of a row-wise fetch.
+    get_datetime_cls(py)?.call1((year, month, day, hour, minute, second, microsecond))
+}
+
+/// `datetime.time` of an `HH:MM:SS` text; `24:00:00`, which HANA can store, has none.
+fn python_time<'py>(py: Python<'py>, text: &str) -> PyResult<Bound<'py, PyAny>> {
+    let mut fields = text.split(':').map(str::parse::<u32>);
+    let time = match (fields.next(), fields.next(), fields.next(), fields.next()) {
+        (Some(Ok(hour)), Some(Ok(minute)), Some(Ok(second)), None) => {
+            DayTicks::from_clock(hour, minute, second, 0)
+        }
+        _ => None,
+    };
+    let (hour, minute, second, _) = time
+        .ok_or_else(|| PyHdbError::data("the server sent a time that cannot be read"))?
+        .clock();
+    get_time_cls(py)?.call1((hour, minute, second))
 }
 
 /// Convert a HANA value to a Python object.
@@ -68,39 +78,23 @@ pub fn hana_value_to_python<'py>(
             decimal_cls.call1((s,))
         }
         HdbValue::DAYDATE(d) => python_date(py, &d.to_string()),
-        // Time: convert to Python datetime.time
-        HdbValue::SECONDTIME(t) => {
-            let time_cls = get_time_cls(py)?;
-            // SecondTime displays as "HH:MM:SS"
-            let s = t.to_string();
-            let parts: Vec<&str> = s.split(':').collect();
-            if parts.len() == 3 {
-                // Fallback to midnight on parse failure
-                let hour: u32 = parts[0].parse().unwrap_or(0);
-                let minute: u32 = parts[1].parse().unwrap_or(0);
-                let second: u32 = parts[2].parse().unwrap_or(0);
-                time_cls.call1((hour, minute, second))
-            } else {
-                // Fallback to string for non-standard formats
-                Ok(s.into_pyobject(py)?.clone().into_any())
-            }
-        }
+        HdbValue::SECONDTIME(t) => python_time(py, &t.to_string()),
         // Timestamp types: convert to Python datetime.datetime
         HdbValue::LONGDATE(ts) => python_datetime(py, &ts.to_string()),
         HdbValue::SECONDDATE(sd) => python_datetime(py, &sd.to_string()),
         // LOB types: materialize and convert to Python str/bytes
         HdbValue::ASYNC_CLOB(clob) => {
-            let content = crate::runtime::blocking(py, clob.clone().into_string())
+            let content = crate::runtime::blocking(py, clob.clone().into_string())?
                 .map_err(|e| PyHdbError::data(format!("CLOB read failed: {e}")))?;
             Ok(content.into_pyobject(py)?.clone().into_any())
         }
         HdbValue::ASYNC_NCLOB(nclob) => {
-            let content = crate::runtime::blocking(py, nclob.clone().into_string())
+            let content = crate::runtime::blocking(py, nclob.clone().into_string())?
                 .map_err(|e| PyHdbError::data(format!("NCLOB read failed: {e}")))?;
             Ok(content.into_pyobject(py)?.clone().into_any())
         }
         HdbValue::ASYNC_BLOB(blob) => {
-            let content = crate::runtime::blocking(py, blob.clone().into_bytes())
+            let content = crate::runtime::blocking(py, blob.clone().into_bytes())?
                 .map_err(|e| PyHdbError::data(format!("BLOB read failed: {e}")))?;
             Ok(PyBytes::new(py, &content).clone().into_any())
         }
@@ -114,6 +108,9 @@ pub fn hana_value_to_python<'py>(
 
 #[cfg(test)]
 mod tests {
+    use proptest::proptest;
+    use pyo3::types::PyDict;
+
     use super::*;
 
     fn text(value: &Bound<'_, PyAny>) -> String {
@@ -141,6 +138,61 @@ mod tests {
             assert!(python_date(py, "1582-10-10").is_err());
             assert!(python_date(py, "garbage").is_err());
         });
+    }
+
+    #[test]
+    fn time_texts_are_read_or_refused() {
+        Python::initialize();
+        Python::attach(|py| {
+            for (time, expected) in [("00:00:00", "00:00:00"), ("23:59:59", "23:59:59")] {
+                assert_eq!(text(&python_time(py, time).unwrap()), expected, "{time}");
+            }
+            for bad in [
+                "24:00:00",
+                "00:60:00",
+                "00:00",
+                "00:00:00:00",
+                "aa:00:00",
+                "",
+            ] {
+                assert!(python_time(py, bad).is_err(), "{bad}");
+            }
+        });
+    }
+
+    proptest! {
+        /// The one constructor call gives what `fromordinal` followed by `replace` gave.
+        #[test]
+        fn timestamps_equal_the_day_of_their_label_with_the_clock_set(
+            (year, month, day) in (1_u32..=9999, 1_u32..=12, 1_u32..=31),
+            (hour, minute, second) in (0_u32..24, 0_u32..60, 0_u32..60),
+            microsecond in 0_u32..1_000_000,
+        ) {
+            let date = format!("{year:04}-{month:02}-{day:02}");
+            let Ok(hana_date) = date.parse::<HanaDate>() else {
+                return Ok(());
+            };
+            let label = format!("{date}T{hour:02}:{minute:02}:{second:02}.{microsecond:06}0");
+            Python::initialize();
+            Python::attach(|py| {
+                let clock = PyDict::new(py);
+                for (name, value) in [
+                    ("hour", hour),
+                    ("minute", minute),
+                    ("second", second),
+                    ("microsecond", microsecond),
+                ] {
+                    clock.set_item(name, value)?;
+                }
+                let expected = get_datetime_cls(py)?
+                    .call_method1("fromordinal", (hana_date.days() + ORDINAL_OF_EPOCH,))?
+                    .call_method("replace", (), Some(&clock))?;
+                let actual = python_datetime(py, &label)?;
+                assert!(actual.eq(&expected)?, "{label}: {actual} != {expected}");
+                PyResult::Ok(())
+            })
+            .unwrap();
+        }
     }
 
     #[test]

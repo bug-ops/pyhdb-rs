@@ -1,22 +1,34 @@
 //! Type definitions for MCP tools
 
-use rmcp::handler::server::wrapper::Json;
-use rmcp::{ErrorData, elicit_safe};
+use rmcp::elicit_safe;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::config::DmlOperation;
 use crate::identifier::{CatalogName, QualifiedName};
 
-/// Result type for MCP tool handlers returning structured JSON data
-pub type ToolResult<T> = Result<Json<T>, ErrorData>;
+/// Outcome of a health check; a failed one is reported as an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum PingStatus {
+    /// The database answered.
+    Ok,
+}
+
+/// Outcome of a procedure call; a failed one is reported as an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ProcedureStatus {
+    /// The procedure ran.
+    Success,
+}
 
 /// Connection health check result
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct PingResult {
-    /// Connection status: "ok" or "error"
-    #[schemars(description = "Connection status: ok or error")]
-    pub status: String,
+    /// Connection status
+    #[schemars(description = "Connection status; failures are reported as errors")]
+    pub status: PingStatus,
     /// Query latency in milliseconds
     #[schemars(description = "Query latency in milliseconds")]
     pub latency_ms: u64,
@@ -187,7 +199,9 @@ pub struct ExecuteDmlParams {
 
     /// Force execution without confirmation (requires elevated permissions).
     #[serde(default)]
-    #[schemars(description = "Skip confirmation prompt (use with caution)")]
+    #[schemars(
+        description = "Skip confirmation prompt (use with caution). Ignored when the server authenticates its callers"
+    )]
     pub force: bool,
 }
 
@@ -213,11 +227,6 @@ pub struct DmlResult {
     /// Execution status
     #[schemars(description = "Execution status; failures are reported as errors")]
     pub status: DmlStatus,
-
-    /// Optional message (e.g., warning about row limit)
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[schemars(description = "Additional message or warning")]
-    pub message: Option<String>,
 }
 
 /// DML confirmation elicitation
@@ -319,10 +328,6 @@ pub struct ProcedureSchema {
     /// List of parameters
     #[schemars(description = "List of procedure parameters")]
     pub parameters: Vec<ProcedureParameter>,
-    /// Number of expected result sets (if determinable)
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[schemars(description = "Number of result sets returned")]
-    pub result_set_count: Option<u32>,
 }
 
 /// Parameters for listing procedures
@@ -374,7 +379,9 @@ pub struct CallProcedureParams {
     pub explicit_transaction: bool,
     /// Skip confirmation prompt
     #[serde(default)]
-    #[schemars(description = "Skip confirmation prompt (use with caution)")]
+    #[schemars(
+        description = "Skip confirmation prompt (use with caution). Ignored when the server authenticates its callers"
+    )]
     pub force: bool,
 }
 
@@ -420,8 +427,8 @@ pub struct ProcedureResult {
     #[schemars(description = "Executed procedure name")]
     pub procedure: String,
     /// Execution status
-    #[schemars(description = "Status: success or error")]
-    pub status: String,
+    #[schemars(description = "Execution status; failures are reported as errors")]
+    pub status: ProcedureStatus,
     /// Result sets returned by procedure
     #[schemars(description = "Result sets from procedure")]
     pub result_sets: Vec<ProcedureResultSet>,
@@ -474,25 +481,13 @@ mod tests {
             operation: DmlOperation::Insert,
             affected_rows: 5,
             status: DmlStatus::Success,
-            message: None,
         };
 
-        let json = serde_json::to_string(&result).unwrap();
-        assert!(json.contains("INSERT"));
-        assert!(json.contains('5'));
-        assert!(json.contains("success"));
-        assert!(!json.contains("message"));
-
-        let result_with_message = DmlResult {
-            operation: DmlOperation::Delete,
-            affected_rows: 100,
-            status: DmlStatus::Success,
-            message: Some("Deleted old records".to_string()),
-        };
-
-        let json = serde_json::to_string(&result_with_message).unwrap();
-        assert!(json.contains("message"));
-        assert!(json.contains("Deleted old records"));
+        let json = serde_json::to_value(&result).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"operation": "INSERT", "affected_rows": 5, "status": "success"})
+        );
     }
 
     #[test]
@@ -637,7 +632,7 @@ mod tests {
     fn test_procedure_result_serialization() {
         let result = ProcedureResult {
             procedure: "GET_USER".to_string(),
-            status: "success".to_string(),
+            status: ProcedureStatus::Success,
             result_sets: vec![ProcedureResultSet {
                 index: 0,
                 columns: vec!["ID".to_string(), "NAME".to_string()],

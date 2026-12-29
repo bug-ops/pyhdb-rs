@@ -3,6 +3,7 @@
 use std::future::Future;
 use std::time::Duration;
 
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -33,6 +34,15 @@ impl Drain {
             () = self.cut_off.cancelled() => None,
             output = call => Some(output),
         }
+    }
+
+    /// Run `task` on the runtime, detached from the call that started it, and have
+    /// [`finish`](Self::finish) wait for it.
+    pub fn spawn<T: Send + 'static>(
+        &self,
+        task: impl Future<Output = T> + Send + 'static,
+    ) -> JoinHandle<T> {
+        self.calls.spawn(task)
     }
 
     /// Cut off every call that is still running.
@@ -76,6 +86,15 @@ mod tests {
         };
         let (finished, ()) = tokio::join!(running, shutdown);
         assert!(finished.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_spawned_task_outlives_its_caller_and_is_waited_for() {
+        let drain = Drain::default();
+        let started = tokio::time::Instant::now();
+        drop(drain.spawn(tokio::time::sleep(Duration::from_secs(3))));
+        drain.finish(Duration::from_secs(10)).await;
+        assert_eq!(started.elapsed(), Duration::from_secs(3) + FLUSH_DELAY);
     }
 
     #[tokio::test(start_paused = true)]

@@ -40,6 +40,14 @@ cargo add hdbconnect-arrow
 > [!IMPORTANT]
 > Requires Rust 1.100 or later.
 
+## Upgrading to 0.8
+
+- [Schema functions](#schema-mapping) take `ArrowTypeOptions` instead of `FloatingDecimalType`.
+- `BatchConfig`, `BuilderKind`, `BuilderEnum`, `SchemaProfile`, `FloatingDecimalType` and `DecimalRounding` are `#[non_exhaustive]`: a `match` on one of these enums needs a wildcard arm, and a `BatchConfig` comes from its constructors and setters, not from a struct expression.
+- Removed: `LendingBatchIterator`, `BatchProcessor`, `StreamingProcessor`, `FromHanaValue`, `SchemaFromHana`, `TypeCategory`, `HanaCompatibleBuilder::reset`, and `with_capacity` of `StringBuilderWrapper` and `LargeStringBuilderWrapper`.
+- A `HanaBatchProcessor` that could not convert a row refuses every later call.
+- The `profiling` feature installs no global allocator. See [Profiling Support](#profiling-support).
+
 ## Upgrading to 0.7
 
 - The minimum Rust version is 1.100.
@@ -80,12 +88,14 @@ fn process_results(result_set: hdbconnect::ResultSet) -> Result<()> {
 }
 ```
 
+An error names the column that failed, never the value. A row that cannot be converted leaves the processor failed: it emits no further batch, and every later call returns an error. A row with the wrong number of columns is refused without that effect.
+
 ### Schema mapping
 
 Schema functions return a `Result`: a column type with no Arrow mapping is refused when the schema is built. `BLOCATOR` is refused this way (`ArrowConversionError`, unsupported type 31).
 
 ```rust,ignore
-use hdbconnect_arrow::{FloatingDecimalType, SchemaMapper, hana_type_to_arrow};
+use hdbconnect_arrow::{ArrowTypeOptions, SchemaMapper, hana_type_to_arrow};
 use hdbconnect::TypeId;
 
 // Convert individual types
@@ -93,27 +103,42 @@ let arrow_type = hana_type_to_arrow(
     TypeId::DECIMAL,
     Some(18),
     Some(2),
-    FloatingDecimalType::default(),
+    ArrowTypeOptions::default(),
 )?;
 // Returns: DataType::Decimal128(18, 2)
 
 // Map a whole result set
-let schema = SchemaMapper::from_result_set(&result_set, FloatingDecimalType::default())?;
+let schema = SchemaMapper::from_result_set(&result_set, ArrowTypeOptions::default())?;
 ```
 
-The same applies to `hana_field_to_arrow`, `FieldMetadataExt::{to_arrow_field, arrow_data_type}` and the `SchemaMapper` constructors.
+`hana_field_to_arrow`, `FieldMetadataExt::{to_arrow_field, arrow_data_type}` and the `SchemaMapper` constructors take the same `ArrowTypeOptions`.
 
 ### Decimal options
 
-Floating `DECIMAL` columns map to `Decimal256(76,38)` by default. To get `Decimal128(38,s)`, pass the type to the schema mapping. To round values finer than the column scale instead of failing, set `DecimalRounding::HalfEven` on the `BatchConfig`:
+Floating `DECIMAL` columns map to `Decimal256(76,38)` by default. To get `Decimal128(38,s)`, select it in the `ArrowTypeOptions` of the schema mapping. To round values finer than the column scale instead of failing, set `DecimalRounding::HalfEven` on the `BatchConfig`:
 
 ```rust,ignore
-use hdbconnect_arrow::{BatchConfig, DecimalRounding, FloatingDecimalType, SchemaMapper};
+use hdbconnect_arrow::{
+    ArrowTypeOptions, BatchConfig, DecimalRounding, FloatingDecimalType, SchemaMapper,
+};
 
-let floating = FloatingDecimalType::decimal128(6)?;
-let schema = SchemaMapper::schema_ref_from_result_set(&result_set, floating)?;
+let options = ArrowTypeOptions::default().with_floating(FloatingDecimalType::decimal128(6)?);
+let schema = SchemaMapper::schema_ref_from_result_set(&result_set, options)?;
 let config = BatchConfig::default().decimal_rounding(DecimalRounding::HalfEven);
 ```
+
+### Timestamp unit
+
+`SECONDDATE` and `LONGDATE` columns map to `Timestamp(Nanosecond)`, which covers 1677-09-21 to 2262-04-11; a value outside that range is an error. Select `TimestampUnit::Microsecond` to hold every day from year 1 to 9999, such as `9999-12-31`:
+
+```rust,ignore
+use hdbconnect_arrow::{ArrowTypeOptions, SchemaMapper, TimestampUnit};
+
+let options = ArrowTypeOptions::default().with_timestamp_unit(TimestampUnit::Microsecond);
+let schema = SchemaMapper::schema_ref_from_result_set(&result_set, options)?;
+```
+
+The microsecond unit drops the seventh fraction digit of a `LONGDATE`, toward the earlier instant, and reads dates before 1582-10-15 on the Julian calendar, as for `DAYDATE`.
 
 ### Custom batch size
 
@@ -148,23 +173,19 @@ The crate is optimized for high-throughput data transfer with several performanc
 - **Enum-based dispatch** — Eliminates vtable overhead by replacing `Box<dyn HanaCompatibleBuilder>` with `BuilderEnum`, resulting in ~10-20% performance improvement through better cache locality and monomorphized dispatch
 - **Homogeneous loop hoisting** — Detects schemas where all columns share the same type and hoists the dispatch match outside the row loop for +4-8% throughput on wide tables (100+ columns)
 - **Zero-copy decimal conversion** — Uses `Cow::Borrowed` to avoid cloning BigInt during decimal conversion, improving decimal throughput by +222% (55 → 177 Melem/s) and saving 8MB per 1M decimals
-- **String capacity pre-sizing** — Extracts max_length from HANA field metadata to pre-allocate optimal buffer sizes, reducing reallocation overhead by 2-3x per string column
+- **String capacity pre-sizing** — The first batch reserves `max_length` for every row, up to `BatchConfig::string_capacity`; each later batch is sized from what the previous one used
 - **Batch processing** — Configurable batch sizes to balance memory usage and throughput
-- **Builder reuse** — Builders reset between batches, eliminating repeated allocations
 
 > [!TIP]
-> For large result sets, use `LendingBatchIterator` to stream data with constant memory usage.
+> For large result sets, handle each batch as `process_row` returns it, so that only one batch is buffered.
 
 ### Profiling Support
 
-Enable the optional `profiling` feature flag to integrate [dhat](https://docs.rs/dhat) heap profiler:
+The optional `profiling` feature adds helpers for the [dhat](https://docs.rs/dhat) heap profiler. The library installs no global allocator: the program that profiles declares `dhat::Alloc` itself, as [`examples/heap_profile.rs`](examples/heap_profile.rs) does:
 
-```toml
-[dependencies]
-hdbconnect-arrow = { version = "0.7", features = ["profiling"] }
+```bash
+cargo run --profile release-with-debug -p hdbconnect-arrow --example heap_profile --features profiling,test-utils -- analytics
 ```
-
-This enables allocation tracking with zero impact on release builds through conditional compilation. See `src/profiling.rs` for usage examples.
 
 ## Ecosystem integration
 
@@ -306,7 +327,7 @@ hdbconnect-arrow = { version = "0.7", features = ["test-utils", "profiling"] }
 | BLOB, BINTEXT | LargeBinary | Large binary |
 | DAYDATE | Date32 | Days since 1970-01-01; see [Dates before 1583](#dates-before-1583) |
 | SECONDTIME | Time64(Nanosecond) | |
-| SECONDDATE, LONGDATE | Timestamp(Nanosecond) | Out-of-range values are errors |
+| SECONDDATE, LONGDATE | Timestamp(Nanosecond) | Out-of-range values are errors; [`Timestamp(Microsecond)`](#timestamp-unit) on request |
 | BOOLEAN | Boolean | |
 | GEOMETRY, POINT | Binary | WKB format |
 | BLOCATOR | not supported | Refused when the schema is built |
@@ -349,7 +370,8 @@ The DECIMAL rescaling, rounding and parameter fit checks and the date and time c
 - **`BatchConfig`** — Configuration for batch processing (uses `NonZeroUsize` for type-safe batch size)
 - **`SchemaMapper`** — Maps HANA result set metadata to Arrow schemas
 - **`BuilderFactory`** — Creates appropriate Arrow array builders for HANA types
-- **`TypeCategory`** — Centralized HANA type classification enum
+- **`ArrowTypeOptions`**, **`TimestampUnit`**, **`FloatingDecimalType`** — The Arrow types a schema built from HANA metadata uses
+- **`Identifier`**, **`InvalidIdentifier`** — A name that may be written into SQL text, and the error for one that may not
 - **`HanaDate`**, **`TemporalError`** — A date as HANA counts it (hybrid Julian/Gregorian calendar) and the error for a label that does not exist
 
 </details>
@@ -367,9 +389,6 @@ The DECIMAL rescaling, rounding and parameter fit checks and the date and time c
 <summary><strong>Traits</strong></summary>
 
 - **`HanaCompatibleBuilder`** — Trait for Arrow builders that accept HANA values
-- **`FromHanaValue`** — Sealed trait for type-safe value conversion
-- **`BatchProcessor`** — Core batch processing interface
-- **`LendingBatchIterator`** — GAT-based streaming iterator for large result sets
 - **`RowLike`** — Row abstraction for testing without HANA connection
 
 </details>
@@ -380,12 +399,12 @@ The DECIMAL rescaling, rounding and parameter fit checks and the date and time c
 When `test-utils` feature is enabled:
 
 ```rust,ignore
-use hdbconnect_arrow::{MockRow, MockRowBuilder};
+use hdbconnect_arrow::MockRowBuilder;
 
 let row = MockRowBuilder::new()
-    .push_i64(42)
-    .push_string("test")
-    .push_null()
+    .bigint(42)
+    .string("test")
+    .null()
     .build();
 ```
 

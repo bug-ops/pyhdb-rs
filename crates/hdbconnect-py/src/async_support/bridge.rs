@@ -24,6 +24,7 @@ use pyo3_async_runtimes::tokio::get_runtime;
 use tokio::task::{JoinError, JoinHandle};
 
 use crate::error::PyHdbError;
+use crate::runtime::contain;
 
 /// Bound of the wait at exit, so that a stuck delivery cannot hang the interpreter.
 const EXIT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -150,7 +151,7 @@ impl ContextExt for Bridge {
 /// Convert a Rust future into a Python awaitable on the running event loop.
 ///
 /// Use this instead of `pyo3_async_runtimes::tokio::future_into_py`, whose deliveries the
-/// `atexit` hook cannot wait for.
+/// `atexit` hook cannot wait for. A panic of `fut` is raised as `DataError`.
 pub fn future_into_py<F, T>(py: Python<'_>, fut: F) -> PyResult<Bound<'_, PyAny>>
 where
     F: Future<Output = PyResult<T>> + Send + 'static,
@@ -159,7 +160,7 @@ where
     if IN_FLIGHT.is_closed() {
         return Err(PyHdbError::operational("interpreter is shutting down").into());
     }
-    generic::future_into_py::<Bridge, F, T>(py, fut)
+    generic::future_into_py::<Bridge, _, T>(py, async move { contain(fut).await? })
 }
 
 #[pyfunction]

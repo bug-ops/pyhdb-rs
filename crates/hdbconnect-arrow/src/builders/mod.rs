@@ -25,5 +25,6 @@ pub use string::{
     LargeStringBuilderWrapper, StringBuilderWrapper,
 };
 pub use temporal::{
-    Date32BuilderWrapper, Time64NanosecondBuilderWrapper, TimestampNanosecondBuilderWrapper,
+    Date32BuilderWrapper, Time64NanosecondBuilderWrapper, TimestampMicrosecondBuilderWrapper,
+    TimestampNanosecondBuilderWrapper,
 };

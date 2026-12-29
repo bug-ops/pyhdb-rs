@@ -15,44 +15,57 @@ use crate::traits::builder::HanaCompatibleBuilder;
 use crate::traits::row::RowLike;
 use crate::traits::streaming::BatchConfig;
 
-/// Append a HANA value to a builder, handling NULL values.
-#[inline]
-fn append_value_to_builder<B: HanaCompatibleBuilder>(
-    builder: &mut B,
-    value: &hdbconnect_async::HdbValue,
-) -> Result<()> {
-    match value {
-        hdbconnect_async::HdbValue::NULL => {
-            builder.append_null();
-            Ok(())
+/// Appends one value, handling NULL, and returns from the row if that fails.
+///
+/// A macro because [`BuilderEnum`] and the concrete builders share no trait. Every `match` arm
+/// tests its own result: one test after the `match` made single-column conversion slower.
+macro_rules! append_value {
+    ($builder:expr, $value:expr, $schema:expr, $column:expr) => {{
+        let appended = match $value {
+            hdbconnect_async::HdbValue::NULL => {
+                $builder.append_null();
+                Ok(())
+            }
+            value => $builder.append_hana_value(value),
+        };
+        if let Err(error) = appended {
+            return Err(column_error(error, &$schema, $column));
         }
-        v => builder.append_hana_value(v),
-    }
+    }};
 }
 
-/// Append one value through enum dispatch.
-#[inline]
-fn append_value(builder: &mut BuilderEnum, value: &hdbconnect_async::HdbValue) -> Result<()> {
-    match value {
-        hdbconnect_async::HdbValue::NULL => {
-            builder.append_null();
-            Ok(())
-        }
-        v => builder.append_hana_value(v),
-    }
+/// Names the column of a failed append, out of the per-value loop.
+#[cold]
+#[inline(never)]
+fn column_error(
+    error: crate::ArrowConversionError,
+    schema: &SchemaRef,
+    column: usize,
+) -> crate::ArrowConversionError {
+    error.in_column(schema.field(column).name())
 }
 
 /// Column loop with the concrete builder type of a homogeneous schema hoisted out.
 macro_rules! specialize_homogeneous_loop {
     ($self:expr, $row:expr, $variant:ident, $b:ident => $concrete:expr) => {{
         for (i, builder) in $self.builders.iter_mut().enumerate() {
+            let value = $row.get(i);
             match builder {
-                BuilderEnum::$variant($b) => append_value_to_builder($concrete, $row.get(i))?,
-                other => append_value(other, $row.get(i))?,
+                BuilderEnum::$variant($b) => append_value!($concrete, value, $self.schema, i),
+                other => append_value!(other, value, $self.schema, i),
             }
         }
         Ok(())
     }};
+}
+
+/// Whether the builders still hold whole rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProcessorState {
+    /// The column count lives here so that a row is admitted by one `match`.
+    Open { columns: usize },
+    /// A row or a batch failed: the columns may differ in length.
+    Failed,
 }
 
 /// Schema profile for processor optimization.
@@ -60,6 +73,7 @@ macro_rules! specialize_homogeneous_loop {
 /// Classifies schemas as homogeneous (all columns same type) or mixed
 /// to enable specialized processing paths.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum SchemaProfile {
     /// All columns share the same type.
     Homogeneous {
@@ -115,6 +129,11 @@ impl SchemaProfile {
 /// Buffers rows until `batch_size` is reached, then emits a `RecordBatch`.
 /// Uses enum-based dispatch to eliminate vtable overhead.
 ///
+/// A row that cannot be converted, or a batch that cannot be assembled, leaves the processor
+/// failed: the rows buffered so far are not emitted, and every later
+/// [`process_row`](Self::process_row) or [`flush`](Self::flush) returns an error. A row with the
+/// wrong number of columns is refused before anything is appended and does not fail it.
+///
 /// # Example
 ///
 /// ```rust,ignore
@@ -142,6 +161,7 @@ pub struct HanaBatchProcessor {
     builders: Vec<BuilderEnum>,
     profile: SchemaProfile,
     row_count: usize,
+    state: ProcessorState,
 }
 
 impl std::fmt::Debug for HanaBatchProcessor {
@@ -152,6 +172,7 @@ impl std::fmt::Debug for HanaBatchProcessor {
             .field("builders", &format!("[{} builders]", self.builders.len()))
             .field("profile", &self.profile)
             .field("row_count", &self.row_count)
+            .field("state", &self.state)
             .finish()
     }
 }
@@ -189,12 +210,15 @@ impl HanaBatchProcessor {
         let builders = factory.create_builders_enum_for_schema_with_metadata(&schema)?;
         let profile = SchemaProfile::from_kinds(builders.iter().map(BuilderEnum::kind));
 
+        let columns = builders.len();
+
         Ok(Self {
             schema,
             config,
             builders,
             profile,
             row_count: 0,
+            state: ProcessorState::Open { columns },
         })
     }
 
@@ -217,7 +241,8 @@ impl HanaBatchProcessor {
     ///
     /// # Errors
     ///
-    /// Returns error if value conversion fails or schema mismatches.
+    /// Returns error if value conversion fails, the row has the wrong number of columns or the
+    /// processor failed earlier.
     pub fn process_row(&mut self, row: &hdbconnect_async::Row) -> Result<Option<RecordBatch>> {
         self.process_row_generic(row)
     }
@@ -232,8 +257,10 @@ impl HanaBatchProcessor {
     ///
     /// # Errors
     ///
-    /// Returns error if a LOB exceeds the size limit or cannot be read, or if
-    /// value conversion fails.
+    /// Returns error if a LOB exceeds the size limit or cannot be read, or if value conversion
+    /// fails. A LOB that cannot be loaded leaves the processor failed: the row is consumed, so it
+    /// cannot be retried. A row with the wrong number of columns or an earlier failure is refused
+    /// as by [`process_row`](Self::process_row).
     ///
     /// # Examples
     ///
@@ -256,7 +283,9 @@ impl HanaBatchProcessor {
         if !has_lob_locator(&row) {
             return self.process_row_generic(&row);
         }
-        let values = load_lobs(row, self.config.max_lob_bytes).await?;
+        self.accept(RowLike::len(&row))?;
+        let loaded = load_lobs(row, self.schema.fields(), self.config.max_lob_bytes).await;
+        let values = self.fail_on_error(loaded)?;
         self.process_row_generic(&values)
     }
 
@@ -270,7 +299,7 @@ impl HanaBatchProcessor {
     ///
     /// # Errors
     ///
-    /// Returns error if value conversion fails or schema mismatches.
+    /// As [`process_row`](Self::process_row).
     ///
     /// # Example
     ///
@@ -281,21 +310,13 @@ impl HanaBatchProcessor {
     /// let result = processor.process_row_generic(&row)?;
     /// ```
     pub fn process_row_generic<R: RowLike>(&mut self, row: &R) -> Result<Option<RecordBatch>> {
-        if row.len() != self.builders.len() {
-            return Err(crate::ArrowConversionError::schema_mismatch(
-                self.builders.len(),
-                row.len(),
-            ));
-        }
+        self.accept(row.len())?;
 
-        match &self.profile {
-            SchemaProfile::Homogeneous { kind, .. } => {
-                self.process_row_homogeneous(row, *kind)?;
-            }
-            SchemaProfile::Mixed => {
-                self.process_row_mixed(row)?;
-            }
-        }
+        let appended = match &self.profile {
+            SchemaProfile::Homogeneous { kind, .. } => self.process_row_homogeneous(row, *kind),
+            SchemaProfile::Mixed => self.process_row_mixed(row),
+        };
+        self.fail_on_error(appended)?;
 
         self.row_count += 1;
 
@@ -304,6 +325,39 @@ impl HanaBatchProcessor {
         }
 
         Ok(None)
+    }
+
+    /// Refuses a row before anything of it is appended.
+    const fn accept(&self, columns: usize) -> Result<()> {
+        match self.state {
+            ProcessorState::Open { columns: expected } if expected == columns => Ok(()),
+            _ => Err(self.refusal(columns)),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    const fn refusal(&self, columns: usize) -> crate::ArrowConversionError {
+        match self.state {
+            ProcessorState::Open { columns: expected } => {
+                crate::ArrowConversionError::schema_mismatch(expected, columns)
+            }
+            ProcessorState::Failed => crate::ArrowConversionError::processor_failed(),
+        }
+    }
+
+    const fn ensure_open(&self) -> Result<()> {
+        match self.state {
+            ProcessorState::Open { .. } => Ok(()),
+            ProcessorState::Failed => Err(crate::ArrowConversionError::processor_failed()),
+        }
+    }
+
+    const fn fail_on_error<T>(&mut self, result: Result<T>) -> Result<T> {
+        if result.is_err() {
+            self.state = ProcessorState::Failed;
+        }
+        result
     }
 
     /// Process row for homogeneous schemas with specialized dispatch.
@@ -337,7 +391,7 @@ impl HanaBatchProcessor {
     /// Process row for mixed schemas with enum dispatch per column.
     fn process_row_mixed<R: RowLike>(&mut self, row: &R) -> Result<()> {
         for (i, builder) in self.builders.iter_mut().enumerate() {
-            append_value(builder, row.get(i))?;
+            append_value!(builder, row.get(i), self.schema, i);
         }
         Ok(())
     }
@@ -346,8 +400,9 @@ impl HanaBatchProcessor {
     ///
     /// # Errors
     ///
-    /// Returns error if `RecordBatch` creation fails.
+    /// Returns error if `RecordBatch` creation fails or the processor failed earlier.
     pub fn flush(&mut self) -> Result<Option<RecordBatch>> {
+        self.ensure_open()?;
         if self.row_count == 0 {
             return Ok(None);
         }
@@ -373,11 +428,10 @@ impl HanaBatchProcessor {
         &self.profile
     }
 
-    /// Finish the current batch and reset builders.
+    /// Finishes the current batch.
     ///
-    /// Arrow builders reset their internal state after `finish()`, keeping
-    /// allocated capacity for the next batch. This avoids heap allocations
-    /// at batch boundaries.
+    /// The buffers move into the arrays; the variable-length builders size their next buffers
+    /// from what this batch used.
     ///
     /// # Errors
     ///
@@ -385,8 +439,10 @@ impl HanaBatchProcessor {
     fn finish_current_batch(&mut self) -> Result<RecordBatch> {
         let arrays: Vec<_> = self.builders.iter_mut().map(BuilderEnum::finish).collect();
 
-        let batch = RecordBatch::try_new(Arc::clone(&self.schema), arrays)
-            .map_err(|e| crate::ArrowConversionError::value_conversion("batch", e.to_string()))?;
+        let assembled = RecordBatch::try_new(Arc::clone(&self.schema), arrays).map_err(|error| {
+            crate::ArrowConversionError::conversion_with_source(error.to_string(), error)
+        });
+        let batch = self.fail_on_error(assembled)?;
 
         self.row_count = 0;
 
@@ -1360,7 +1416,7 @@ mod tests {
 
         use crate::traits::row::MockRowBuilder;
         use crate::types::arrow::hana_field_to_arrow;
-        use crate::types::hana::FloatingDecimalType;
+        use crate::types::hana::ArrowTypeOptions;
 
         for type_id in [TypeId::FIXED8, TypeId::FIXED12, TypeId::FIXED16] {
             let field = hana_field_to_arrow(
@@ -1369,7 +1425,7 @@ mod tests {
                 true,
                 Some(15),
                 Some(2),
-                FloatingDecimalType::default(),
+                ArrowTypeOptions::default(),
             )
             .unwrap();
             let schema = Arc::new(Schema::new(vec![field]));
@@ -1395,13 +1451,49 @@ mod tests {
     // ═══════════════════════════════════════════════════════════════════════════
 
     #[test]
-    fn test_mixed_timestamp_units_are_rejected() {
+    fn test_unsupported_timestamp_unit_is_rejected() {
         let schema = Arc::new(Schema::new(vec![
-            Field::new("a", DataType::Timestamp(TimeUnit::Microsecond, None), true),
+            Field::new("a", DataType::Timestamp(TimeUnit::Millisecond, None), true),
             Field::new("b", DataType::Timestamp(TimeUnit::Nanosecond, None), true),
         ]));
         let error = HanaBatchProcessor::new(schema, BatchConfig::default()).unwrap_err();
         assert!(error.is_unsupported_arrow_type());
+    }
+
+    #[test]
+    fn test_batch_that_cannot_be_assembled_fails_the_processor() {
+        use crate::traits::row::MockRowBuilder;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let mut processor =
+            HanaBatchProcessor::new(schema, BatchConfig::with_batch_size(10)).unwrap();
+        processor
+            .process_row_generic(&MockRowBuilder::new().null().build())
+            .unwrap();
+
+        let error = processor.flush().unwrap_err();
+        assert!(std::error::Error::source(&error).is_some(), "{error}");
+        let error = processor.flush().unwrap_err();
+        assert!(error.to_string().contains("processor failed"), "{error}");
+    }
+
+    #[test]
+    fn test_error_of_a_homogeneous_schema_names_the_column() {
+        use crate::traits::row::MockRowBuilder;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ]));
+        let mut processor = HanaBatchProcessor::with_defaults(schema).unwrap();
+
+        let error = processor
+            .process_row_generic(&MockRowBuilder::new().bigint(1).string("x").build())
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "value conversion failed for column 'b': expected BIGINT, got STRING"
+        );
     }
 
     #[test]

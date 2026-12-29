@@ -11,7 +11,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer};
 
-use super::claims::{JwtClaims, StandardClaims};
+use super::claims::StandardClaims;
 use super::error::{AuthError, Result};
 
 /// Bounds the work done before a signature has been verified.
@@ -131,8 +131,8 @@ impl<'a> MlDsaToken<'a> {
         self.variant
     }
 
-    /// Checks the signature with `key` and only then reads the claims.
-    pub(super) fn verify(&self, key: &MlDsaPublicKey) -> Result<JwtClaims> {
+    /// Checks the signature with `key` and only then decodes the claims.
+    pub(super) fn verify(&self, key: &MlDsaPublicKey) -> Result<Vec<u8>> {
         // No critical extension is understood, nor is an unencoded payload (RFC 7797).
         if self.header.crit || self.header.b64 == Some(false) || key.variant != self.variant {
             return Err(AuthError::InvalidToken);
@@ -150,11 +150,11 @@ impl<'a> MlDsaToken<'a> {
             .verify(message.as_bytes(), &signature)
             .map_err(|_| AuthError::InvalidSignature)?;
 
-        serde_json::from_slice(&decode_segment(payload)?).map_err(|_| AuthError::InvalidToken)
+        decode_segment(payload)
     }
 }
 
-fn decode_segment(segment: &str) -> Result<Vec<u8>> {
+pub(super) fn decode_segment(segment: &str) -> Result<Vec<u8>> {
     URL_SAFE_NO_PAD
         .decode(segment)
         .map_err(|_| AuthError::InvalidToken)

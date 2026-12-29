@@ -110,12 +110,34 @@ impl UrlOptions {
     }
 }
 
+/// The transport a connection URL asks for.
+#[derive(Debug, Clone, Copy)]
+enum ConnectScheme {
+    Plain,
+    Tls,
+}
+
+impl ConnectScheme {
+    /// Anything else is refused, so that a misspelled `hdbsqls` never connects in plain text.
+    /// The error does not quote the URL: without `//` its "scheme" can be a user name.
+    fn parse(scheme: &str) -> Result<Self, PyHdbError> {
+        // `url::Url` has already lower-cased the scheme.
+        match scheme {
+            "hdbsql" => Ok(Self::Plain),
+            "hdbsqls" => Ok(Self::Tls),
+            _ => Err(PyHdbError::interface(
+                "URL scheme must be hdbsql or hdbsqls",
+            )),
+        }
+    }
+}
+
 fn tls_mode(
     trust: Vec<TrustSource>,
     insecure: bool,
-    scheme: &str,
+    scheme: ConnectScheme,
 ) -> Result<Option<TlsMode>, PyHdbError> {
-    if scheme != "hdbsqls" {
+    if matches!(scheme, ConnectScheme::Plain) {
         if insecure || !trust.is_empty() {
             return Err(PyHdbError::interface("TLS URL options require hdbsqls://"));
         }
@@ -164,6 +186,7 @@ impl ParsedConnectionUrl {
     ///
     /// Returns `InterfaceError` if:
     /// - URL is malformed
+    /// - The scheme is neither `hdbsql` nor `hdbsqls`
     /// - Host is missing
     /// - Username is missing
     /// - Password is missing
@@ -180,6 +203,7 @@ impl ParsedConnectionUrl {
     pub fn parse(url: &str) -> Result<Self, PyHdbError> {
         let parsed =
             url::Url::parse(url).map_err(|e| PyHdbError::interface(format!("invalid URL: {e}")))?;
+        let scheme = ConnectScheme::parse(parsed.scheme())?;
 
         let host = parsed
             .host_str()
@@ -214,7 +238,7 @@ impl ParsedConnectionUrl {
             }
             (path, option) => path.or(option),
         };
-        let tls = tls_mode(options.trust, options.insecure, parsed.scheme())?;
+        let tls = tls_mode(options.trust, options.insecure, scheme)?;
 
         Ok(Self {
             host,
@@ -345,6 +369,26 @@ mod tests {
             .to_string();
         assert!(error.contains("passwrd"));
         assert!(!error.contains("topsecret"));
+    }
+
+    #[test]
+    fn only_the_two_schemes_are_accepted_in_any_case() {
+        for (scheme, tls) in [("hdbsql", false), ("HDBSQLS", true), ("HdbSql", false)] {
+            let parsed = ParsedConnectionUrl::parse(&format!("{scheme}://u:p@host")).unwrap();
+            assert_eq!(parsed.tls.is_some(), tls, "{scheme}");
+        }
+        for url in [
+            "hdbsqlss://u:secret@host",
+            "hdbsqls+tls://u:secret@host",
+            "https://u:secret@host",
+            "hana://u:secret@host",
+        ] {
+            let error = ParsedConnectionUrl::parse(url).unwrap_err().to_string();
+            assert_eq!(
+                error, "InterfaceError: URL scheme must be hdbsql or hdbsqls",
+                "{url}"
+            );
+        }
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! Implements builders for:
 //! - Date32 (HANA DAYDATE)
 //! - Time64(Nanosecond) (HANA SECONDTIME)
-//! - Timestamp(Nanosecond, None) (HANA LONGDATE, SECONDDATE)
+//! - Timestamp(Nanosecond or Microsecond, None) (HANA LONGDATE, SECONDDATE)
 //!
 //! # Conversion Approach
 //!
@@ -13,7 +13,10 @@
 use std::sync::Arc;
 
 use arrow_array::ArrayRef;
-use arrow_array::builder::{Date32Builder, Time64NanosecondBuilder, TimestampNanosecondBuilder};
+use arrow_array::builder::{
+    ArrayBuilder, Date32Builder, Time64NanosecondBuilder, TimestampMicrosecondBuilder,
+    TimestampNanosecondBuilder,
+};
 
 use crate::Result;
 use crate::kernels::temporal::{self as kernels, TemporalError};
@@ -22,29 +25,16 @@ use crate::traits::sealed::private::Sealed;
 use crate::types::conversion::value_kind;
 
 /// A parse error that names the failing part, never the parsed row data.
-fn temporal_error(
-    column: &str,
-    kind: &str,
-    expected: &str,
-    error: TemporalError,
-) -> crate::ArrowConversionError {
-    let part = match error {
-        TemporalError::Malformed => {
-            return crate::ArrowConversionError::value_conversion(
-                column,
-                format!("expected {expected} in {kind} value"),
-            );
-        }
-        TemporalError::InvalidDate => "date",
-        TemporalError::InvalidTime => "time",
-        TemporalError::OutOfRange => {
-            return crate::ArrowConversionError::value_conversion(
-                column,
-                "value is out of range for a nanosecond timestamp",
-            );
-        }
+fn temporal_error(kind: &str, expected: &str, error: TemporalError) -> crate::ArrowConversionError {
+    let message = match error {
+        TemporalError::Malformed => format!("expected {expected} in {kind} value"),
+        TemporalError::InvalidDate => format!("invalid date in {kind} value"),
+        TemporalError::InvalidTime => format!("invalid time in {kind} value"),
+        TemporalError::OutOfRange => "value is out of range for a nanosecond timestamp; \
+                                      select the microsecond timestamp unit"
+            .to_string(),
     };
-    crate::ArrowConversionError::value_conversion(column, format!("invalid {part} in {kind} value"))
+    crate::ArrowConversionError::conversion_with_source(message, error)
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -57,7 +47,6 @@ fn temporal_error(
 #[derive(Debug)]
 pub struct Date32BuilderWrapper {
     builder: Date32Builder,
-    len: usize,
 }
 
 impl Date32BuilderWrapper {
@@ -66,14 +55,12 @@ impl Date32BuilderWrapper {
     pub fn new(capacity: usize) -> Self {
         Self {
             builder: Date32Builder::with_capacity(capacity),
-            len: 0,
         }
     }
 
     /// Parse `YYYY-MM-DD` and convert to days since Unix epoch.
     fn parse_date_string(s: &str) -> Result<i32> {
-        kernels::parse_date(s)
-            .map_err(|error| temporal_error("date", "DAYDATE", "YYYY-MM-DD", error))
+        kernels::parse_date(s).map_err(|error| temporal_error("DAYDATE", "YYYY-MM-DD", error))
     }
 
     /// Convert HANA date value to days since epoch.
@@ -86,10 +73,10 @@ impl Date32BuilderWrapper {
                 let s = dd.to_string();
                 Self::parse_date_string(&s)
             }
-            other => Err(crate::ArrowConversionError::value_conversion(
-                "date",
-                format!("expected date type, got {}", value_kind(other)),
-            )),
+            other => Err(crate::ArrowConversionError::conversion(format!(
+                "expected date type, got {}",
+                value_kind(other)
+            ))),
         }
     }
 }
@@ -100,22 +87,19 @@ impl HanaCompatibleBuilder for Date32BuilderWrapper {
     fn append_hana_value(&mut self, value: &hdbconnect_async::HdbValue) -> Result<()> {
         let days = Self::hana_date_to_days(value)?;
         self.builder.append_value(days);
-        self.len += 1;
         Ok(())
     }
 
     fn append_null(&mut self) {
         self.builder.append_null();
-        self.len += 1;
     }
 
     fn finish(&mut self) -> ArrayRef {
-        self.len = 0;
         Arc::new(self.builder.finish())
     }
 
     fn len(&self) -> usize {
-        self.len
+        ArrayBuilder::len(&self.builder)
     }
 
     fn capacity(&self) -> Option<usize> {
@@ -133,7 +117,6 @@ impl HanaCompatibleBuilder for Date32BuilderWrapper {
 #[derive(Debug)]
 pub struct Time64NanosecondBuilderWrapper {
     builder: Time64NanosecondBuilder,
-    len: usize,
 }
 
 impl Time64NanosecondBuilderWrapper {
@@ -142,14 +125,12 @@ impl Time64NanosecondBuilderWrapper {
     pub fn new(capacity: usize) -> Self {
         Self {
             builder: Time64NanosecondBuilder::with_capacity(capacity),
-            len: 0,
         }
     }
 
     /// Parse `HH:MM:SS` and convert to nanoseconds since midnight.
     fn parse_time_string(s: &str) -> Result<i64> {
-        kernels::parse_time(s)
-            .map_err(|error| temporal_error("time", "SECONDTIME", "HH:MM:SS", error))
+        kernels::parse_time(s).map_err(|error| temporal_error("SECONDTIME", "HH:MM:SS", error))
     }
 
     /// Convert HANA time to nanoseconds since midnight.
@@ -162,10 +143,10 @@ impl Time64NanosecondBuilderWrapper {
                 let s = st.to_string();
                 Self::parse_time_string(&s)
             }
-            other => Err(crate::ArrowConversionError::value_conversion(
-                "time",
-                format!("expected time type, got {}", value_kind(other)),
-            )),
+            other => Err(crate::ArrowConversionError::conversion(format!(
+                "expected time type, got {}",
+                value_kind(other)
+            ))),
         }
     }
 }
@@ -176,22 +157,19 @@ impl HanaCompatibleBuilder for Time64NanosecondBuilderWrapper {
     fn append_hana_value(&mut self, value: &hdbconnect_async::HdbValue) -> Result<()> {
         let nanos = Self::hana_time_to_nanos(value)?;
         self.builder.append_value(nanos);
-        self.len += 1;
         Ok(())
     }
 
     fn append_null(&mut self) {
         self.builder.append_null();
-        self.len += 1;
     }
 
     fn finish(&mut self) -> ArrayRef {
-        self.len = 0;
         Arc::new(self.builder.finish())
     }
 
     fn len(&self) -> usize {
-        self.len
+        ArrayBuilder::len(&self.builder)
     }
 
     fn capacity(&self) -> Option<usize> {
@@ -200,95 +178,95 @@ impl HanaCompatibleBuilder for Time64NanosecondBuilderWrapper {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Timestamp Builder (Nanoseconds since Unix epoch)
+// Timestamp Builders (since the Unix epoch)
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// Builder for Arrow Timestamp(Nanosecond, None) arrays (HANA LONGDATE, SECONDDATE).
-///
-/// Timestamp represents nanoseconds since Unix epoch (1970-01-01 00:00:00 UTC).
-#[derive(Debug)]
-pub struct TimestampNanosecondBuilderWrapper {
-    builder: TimestampNanosecondBuilder,
-    len: usize,
+/// Defines a timestamp builder of one Arrow time unit over its datetime parser.
+macro_rules! impl_timestamp_builder {
+    ($(#[$doc:meta])* $name:ident, $builder:ty, $parse:path) => {
+        $(#[$doc])*
+        #[derive(Debug)]
+        pub struct $name {
+            builder: $builder,
+        }
+
+        impl $name {
+            /// Create a new timestamp builder.
+            #[must_use]
+            pub fn new(capacity: usize) -> Self {
+                Self {
+                    builder: <$builder>::with_capacity(capacity),
+                }
+            }
+
+            /// Value of `YYYY-MM-DDTHH:MM:SS[.FFFFFFF]`, the text of `SECONDDATE` and
+            /// `LONGDATE`, since the epoch.
+            fn parse_datetime_string(s: &str) -> Result<i64> {
+                $parse(s).map_err(|error| {
+                    temporal_error("timestamp", "YYYY-MM-DDTHH:MM:SS[.FFFFFFF]", error)
+                })
+            }
+
+            fn hana_timestamp(value: &hdbconnect_async::HdbValue) -> Result<i64> {
+                use hdbconnect_async::HdbValue;
+
+                match value {
+                    HdbValue::LONGDATE(ld) => Self::parse_datetime_string(&ld.to_string()),
+                    HdbValue::SECONDDATE(sd) => Self::parse_datetime_string(&sd.to_string()),
+                    other => Err(crate::ArrowConversionError::conversion(format!(
+                        "expected timestamp type, got {}",
+                        value_kind(other)
+                    ))),
+                }
+            }
+        }
+
+        impl Sealed for $name {}
+
+        impl HanaCompatibleBuilder for $name {
+            fn append_hana_value(&mut self, value: &hdbconnect_async::HdbValue) -> Result<()> {
+                let timestamp = Self::hana_timestamp(value)?;
+                self.builder.append_value(timestamp);
+                Ok(())
+            }
+
+            fn append_null(&mut self) {
+                self.builder.append_null();
+            }
+
+            fn finish(&mut self) -> ArrayRef {
+                Arc::new(self.builder.finish())
+            }
+
+            fn len(&self) -> usize {
+                ArrayBuilder::len(&self.builder)
+            }
+
+            fn capacity(&self) -> Option<usize> {
+                Some(self.builder.capacity())
+            }
+        }
+    };
 }
 
-impl TimestampNanosecondBuilderWrapper {
-    /// Create a new timestamp builder.
-    #[must_use]
-    pub fn new(capacity: usize) -> Self {
-        Self {
-            builder: TimestampNanosecondBuilder::with_capacity(capacity),
-            len: 0,
-        }
-    }
-
-    /// Parse an ISO datetime and convert to nanoseconds since epoch.
+impl_timestamp_builder!(
+    /// Builder for Arrow Timestamp(Nanosecond, None) arrays (HANA LONGDATE, SECONDDATE).
     ///
-    /// Formats:
-    /// - `LongDate`: "YYYY-MM-DDTHH:MM:SS.FFFFFFF" (7 decimal places = 100ns)
-    /// - `SecondDate`: "YYYY-MM-DDTHH:MM:SS"
-    fn parse_datetime_string(s: &str) -> Result<i64> {
-        kernels::parse_datetime(s).map_err(|error| {
-            temporal_error(
-                "timestamp",
-                "timestamp",
-                "YYYY-MM-DDTHH:MM:SS[.FFFFFFF]",
-                error,
-            )
-        })
-    }
+    /// Holds 1677-09-21 to 2262-04-11; a value outside that range is an error.
+    TimestampNanosecondBuilderWrapper,
+    TimestampNanosecondBuilder,
+    kernels::parse_datetime
+);
 
-    /// Convert HANA timestamp to nanoseconds since epoch.
-    fn hana_timestamp_to_nanos(value: &hdbconnect_async::HdbValue) -> Result<i64> {
-        use hdbconnect_async::HdbValue;
-
-        match value {
-            HdbValue::LONGDATE(ld) => {
-                // LongDate: "YYYY-MM-DDTHH:MM:SS.FFFFFFF"
-                let s = ld.to_string();
-                Self::parse_datetime_string(&s)
-            }
-            HdbValue::SECONDDATE(sd) => {
-                // SecondDate: "YYYY-MM-DDTHH:MM:SS"
-                let s = sd.to_string();
-                Self::parse_datetime_string(&s)
-            }
-            other => Err(crate::ArrowConversionError::value_conversion(
-                "timestamp",
-                format!("expected timestamp type, got {}", value_kind(other)),
-            )),
-        }
-    }
-}
-
-impl Sealed for TimestampNanosecondBuilderWrapper {}
-
-impl HanaCompatibleBuilder for TimestampNanosecondBuilderWrapper {
-    fn append_hana_value(&mut self, value: &hdbconnect_async::HdbValue) -> Result<()> {
-        let nanos = Self::hana_timestamp_to_nanos(value)?;
-        self.builder.append_value(nanos);
-        self.len += 1;
-        Ok(())
-    }
-
-    fn append_null(&mut self) {
-        self.builder.append_null();
-        self.len += 1;
-    }
-
-    fn finish(&mut self) -> ArrayRef {
-        self.len = 0;
-        Arc::new(self.builder.finish())
-    }
-
-    fn len(&self) -> usize {
-        self.len
-    }
-
-    fn capacity(&self) -> Option<usize> {
-        Some(self.builder.capacity())
-    }
-}
+impl_timestamp_builder!(
+    /// Builder for Arrow Timestamp(Microsecond, None) arrays (HANA LONGDATE, SECONDDATE).
+    ///
+    /// Holds every day from year 1 to 9999. The seventh fraction digit is dropped, toward the
+    /// earlier instant, and the date is read on HANA's hybrid calendar as `DAYDATE` is.
+    TimestampMicrosecondBuilderWrapper,
+    TimestampMicrosecondBuilder,
+    kernels::parse_datetime_micros
+);
 
 #[cfg(test)]
 mod tests {

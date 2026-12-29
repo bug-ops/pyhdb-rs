@@ -24,7 +24,7 @@
 //! | BLOB | LargeBinary | Large binary |
 //! | DAYDATE | Date32 | Days since epoch |
 //! | SECONDTIME | Time64(Nanosecond) | |
-//! | LONGDATE/SECONDDATE | Timestamp(Nanosecond, None) | |
+//! | LONGDATE/SECONDDATE | Timestamp(Nanosecond or Microsecond, None) | See `TimestampUnit` |
 //! | BOOLEAN | Boolean | |
 //! | GEOMETRY/POINT | Binary | WKB format |
 //! | BLOCATOR | - | Rejected: no driver value exists for it |
@@ -35,7 +35,7 @@ use arrow_schema::{DataType, Field, TimeUnit};
 use hdbconnect_async::TypeId;
 
 use crate::error::{ArrowConversionError, Result};
-use crate::types::hana::FloatingDecimalType;
+use crate::types::hana::ArrowTypeOptions;
 
 /// Convert HANA `TypeId` to Arrow `DataType`.
 ///
@@ -50,7 +50,7 @@ use crate::types::hana::FloatingDecimalType;
 /// * `type_id` - The HANA type identifier
 /// * `precision` - Optional precision for DECIMAL types
 /// * `scale` - Scale for DECIMAL types; `None` means floating-point
-/// * `floating` - Arrow type of floating-point DECIMAL columns
+/// * `options` - Arrow types of floating-point DECIMAL and of timestamp columns
 ///
 /// # Errors
 ///
@@ -64,7 +64,7 @@ pub fn hana_type_to_arrow(
     type_id: TypeId,
     precision: Option<u8>,
     scale: Option<i8>,
-    floating: FloatingDecimalType,
+    options: ArrowTypeOptions,
 ) -> Result<DataType> {
     let data_type = match type_id {
         // Integer types
@@ -81,7 +81,7 @@ pub fn hana_type_to_arrow(
         // Note: SMALLDECIMAL is mapped to DECIMAL in hdbconnect 0.32+
         // FIXED8/12/16 are the wire formats of DECIMAL columns; the driver yields decimals
         TypeId::DECIMAL | TypeId::FIXED8 | TypeId::FIXED12 | TypeId::FIXED16 => scale.map_or_else(
-            || floating.data_type(),
+            || options.floating.data_type(),
             |s| DataType::Decimal128(precision.unwrap_or(38).min(38), s),
         ),
 
@@ -107,7 +107,7 @@ pub fn hana_type_to_arrow(
         // Using DAYDATE, SECONDTIME, LONGDATE, SECONDDATE instead
         TypeId::DAYDATE => DataType::Date32,
         TypeId::SECONDTIME => DataType::Time64(TimeUnit::Nanosecond),
-        TypeId::SECONDDATE | TypeId::LONGDATE => DataType::Timestamp(TimeUnit::Nanosecond, None),
+        TypeId::SECONDDATE | TypeId::LONGDATE => options.timestamp_unit.data_type(),
 
         // Boolean
         TypeId::BOOLEAN => DataType::Boolean,
@@ -133,7 +133,7 @@ pub fn hana_type_to_arrow(
 /// * `nullable` - Whether the column allows NULL values
 /// * `precision` - Optional precision for DECIMAL types
 /// * `scale` - Optional scale for DECIMAL types
-/// * `floating` - Arrow type of floating-point DECIMAL columns
+/// * `options` - Arrow types of floating-point DECIMAL and of timestamp columns
 ///
 /// # Errors
 ///
@@ -144,11 +144,11 @@ pub fn hana_field_to_arrow(
     nullable: bool,
     precision: Option<u8>,
     scale: Option<i8>,
-    floating: FloatingDecimalType,
+    options: ArrowTypeOptions,
 ) -> Result<Field> {
     Ok(Field::new(
         name,
-        hana_type_to_arrow(type_id, precision, scale, floating)?,
+        hana_type_to_arrow(type_id, precision, scale, options)?,
         nullable,
     ))
 }
@@ -162,94 +162,60 @@ pub trait FieldMetadataExt {
     /// # Errors
     ///
     /// As [`hana_type_to_arrow`].
-    fn to_arrow_field(&self, floating: FloatingDecimalType) -> Result<Field>;
+    fn to_arrow_field(&self, options: ArrowTypeOptions) -> Result<Field>;
 
     /// Get the Arrow `DataType` for this field.
     ///
     /// # Errors
     ///
     /// As [`hana_type_to_arrow`].
-    fn arrow_data_type(&self, floating: FloatingDecimalType) -> Result<DataType>;
+    fn arrow_data_type(&self, options: ArrowTypeOptions) -> Result<DataType>;
 }
 
-/// Internal macro to implement `FieldMetadataExt` for different `FieldMetadata` types.
-///
-/// Both `hdbconnect_async::FieldMetadata` and `hdbconnect_async::FieldMetadata` have
-/// identical interfaces, so we use a macro to avoid code duplication.
-macro_rules! impl_field_metadata_ext {
-    ($trait_name:ident for $type:ty) => {
-        impl $trait_name for $type {
-            fn to_arrow_field(&self, floating: FloatingDecimalType) -> Result<Field> {
-                let name = {
-                    let display = self.displayname();
-                    if display.is_empty() {
-                        self.columnname()
-                    } else {
-                        display
-                    }
-                };
-                let type_id = self.type_id();
-                let precision = self.precision();
-                let scale = self.scale();
+impl FieldMetadataExt for hdbconnect_async::FieldMetadata {
+    fn to_arrow_field(&self, options: ArrowTypeOptions) -> Result<Field> {
+        let display = self.displayname();
+        let name = if display.is_empty() {
+            self.columnname()
+        } else {
+            display
+        };
+        let field = Field::new(name, self.arrow_data_type(options)?, self.is_nullable());
 
-                let precision_u8 = u8::try_from(precision).ok();
+        // For character columns the precision is the maximum length, a capacity hint.
+        Ok(
+            if matches!(
+                self.type_id(),
+                TypeId::VARCHAR | TypeId::NVARCHAR | TypeId::CHAR | TypeId::NCHAR
+            ) {
+                field.with_metadata(HashMap::from([(
+                    "max_length".to_string(),
+                    self.precision().to_string(),
+                )]))
+            } else {
+                field
+            },
+        )
+    }
 
-                let scale_i8 = i8::try_from(scale).ok().filter(|scale| *scale >= 0);
-
-                // Build field metadata for capacity hints
-                let mut metadata = HashMap::new();
-
-                // For VARCHAR/NVARCHAR, precision contains max_length
-                if matches!(
-                    type_id,
-                    TypeId::VARCHAR | TypeId::NVARCHAR | TypeId::CHAR | TypeId::NCHAR
-                ) {
-                    metadata.insert("max_length".to_string(), precision.to_string());
-                }
-
-                let field = hana_field_to_arrow(
-                    name,
-                    type_id,
-                    self.is_nullable(),
-                    precision_u8,
-                    scale_i8,
-                    floating,
-                )?;
-
-                Ok(if metadata.is_empty() {
-                    field
-                } else {
-                    field.with_metadata(metadata)
-                })
-            }
-
-            fn arrow_data_type(&self, floating: FloatingDecimalType) -> Result<DataType> {
-                let precision = self.precision();
-                let scale = self.scale();
-
-                let precision_u8 = u8::try_from(precision).ok();
-
-                let scale_i8 = i8::try_from(scale).ok().filter(|scale| *scale >= 0);
-
-                hana_type_to_arrow(self.type_id(), precision_u8, scale_i8, floating)
-            }
-        }
-    };
+    fn arrow_data_type(&self, options: ArrowTypeOptions) -> Result<DataType> {
+        let precision = u8::try_from(self.precision()).ok();
+        let scale = i8::try_from(self.scale()).ok().filter(|scale| *scale >= 0);
+        hana_type_to_arrow(self.type_id(), precision, scale, options)
+    }
 }
-
-impl_field_metadata_ext!(FieldMetadataExt for hdbconnect_async::FieldMetadata);
 
 #[cfg(test)]
 mod tests {
-    use super::{FloatingDecimalType, TypeId, *};
+    use super::{TypeId, *};
 
     fn hana_type_to_arrow(
         type_id: TypeId,
         precision: Option<u8>,
         scale: Option<i8>,
-        floating: FloatingDecimalType,
+        options: ArrowTypeOptions,
     ) -> DataType {
-        super::hana_type_to_arrow(type_id, precision, scale, floating).unwrap()
+        super::hana_type_to_arrow(type_id, precision, scale, options).unwrap()
     }
 
     fn hana_field_to_arrow(
@@ -258,17 +224,17 @@ mod tests {
         nullable: bool,
         precision: Option<u8>,
         scale: Option<i8>,
-        floating: FloatingDecimalType,
+        options: ArrowTypeOptions,
     ) -> Field {
-        super::hana_field_to_arrow(name, type_id, nullable, precision, scale, floating).unwrap()
+        super::hana_field_to_arrow(name, type_id, nullable, precision, scale, options).unwrap()
     }
 
     #[test]
     fn test_blocator_is_rejected_when_the_type_is_mapped() {
-        let floating = FloatingDecimalType::default();
-        let error = super::hana_type_to_arrow(TypeId::BLOCATOR, None, None, floating).unwrap_err();
+        let options = ArrowTypeOptions::default();
+        let error = super::hana_type_to_arrow(TypeId::BLOCATOR, None, None, options).unwrap_err();
         assert!(error.is_unsupported_type());
-        let error = super::hana_field_to_arrow("b", TypeId::BLOCATOR, true, None, None, floating)
+        let error = super::hana_field_to_arrow("b", TypeId::BLOCATOR, true, None, None, options)
             .unwrap_err();
         assert!(error.is_unsupported_type());
     }
@@ -280,19 +246,19 @@ mod tests {
     #[test]
     fn test_integer_mappings() {
         assert_eq!(
-            hana_type_to_arrow(TypeId::TINYINT, None, None, FloatingDecimalType::default()),
+            hana_type_to_arrow(TypeId::TINYINT, None, None, ArrowTypeOptions::default()),
             DataType::UInt8
         );
         assert_eq!(
-            hana_type_to_arrow(TypeId::SMALLINT, None, None, FloatingDecimalType::default()),
+            hana_type_to_arrow(TypeId::SMALLINT, None, None, ArrowTypeOptions::default()),
             DataType::Int16
         );
         assert_eq!(
-            hana_type_to_arrow(TypeId::INT, None, None, FloatingDecimalType::default()),
+            hana_type_to_arrow(TypeId::INT, None, None, ArrowTypeOptions::default()),
             DataType::Int32
         );
         assert_eq!(
-            hana_type_to_arrow(TypeId::BIGINT, None, None, FloatingDecimalType::default()),
+            hana_type_to_arrow(TypeId::BIGINT, None, None, ArrowTypeOptions::default()),
             DataType::Int64
         );
     }
@@ -300,12 +266,7 @@ mod tests {
     #[test]
     fn test_integer_mappings_ignore_precision_scale() {
         assert_eq!(
-            hana_type_to_arrow(
-                TypeId::INT,
-                Some(10),
-                Some(2),
-                FloatingDecimalType::default()
-            ),
+            hana_type_to_arrow(TypeId::INT, Some(10), Some(2), ArrowTypeOptions::default()),
             DataType::Int32
         );
         assert_eq!(
@@ -313,7 +274,7 @@ mod tests {
                 TypeId::BIGINT,
                 Some(20),
                 Some(0),
-                FloatingDecimalType::default()
+                ArrowTypeOptions::default()
             ),
             DataType::Int64
         );
@@ -326,11 +287,11 @@ mod tests {
     #[test]
     fn test_float_mappings() {
         assert_eq!(
-            hana_type_to_arrow(TypeId::REAL, None, None, FloatingDecimalType::default()),
+            hana_type_to_arrow(TypeId::REAL, None, None, ArrowTypeOptions::default()),
             DataType::Float32
         );
         assert_eq!(
-            hana_type_to_arrow(TypeId::DOUBLE, None, None, FloatingDecimalType::default()),
+            hana_type_to_arrow(TypeId::DOUBLE, None, None, ArrowTypeOptions::default()),
             DataType::Float64
         );
     }
@@ -338,16 +299,11 @@ mod tests {
     #[test]
     fn test_float_mappings_ignore_precision_scale() {
         assert_eq!(
-            hana_type_to_arrow(TypeId::REAL, Some(24), None, FloatingDecimalType::default()),
+            hana_type_to_arrow(TypeId::REAL, Some(24), None, ArrowTypeOptions::default()),
             DataType::Float32
         );
         assert_eq!(
-            hana_type_to_arrow(
-                TypeId::DOUBLE,
-                Some(53),
-                None,
-                FloatingDecimalType::default()
-            ),
+            hana_type_to_arrow(TypeId::DOUBLE, Some(53), None, ArrowTypeOptions::default()),
             DataType::Float64
         );
     }
@@ -362,7 +318,7 @@ mod tests {
             TypeId::DECIMAL,
             Some(18),
             Some(2),
-            FloatingDecimalType::default(),
+            ArrowTypeOptions::default(),
         );
         assert_eq!(dt, DataType::Decimal128(18, 2));
     }
@@ -374,7 +330,7 @@ mod tests {
                 TypeId::DECIMAL,
                 precision,
                 None,
-                FloatingDecimalType::default(),
+                ArrowTypeOptions::default(),
             );
             assert_eq!(dt, DataType::Decimal256(76, 38));
         }
@@ -382,12 +338,7 @@ mod tests {
 
     #[test]
     fn test_decimal_with_only_scale() {
-        let dt = hana_type_to_arrow(
-            TypeId::DECIMAL,
-            None,
-            Some(5),
-            FloatingDecimalType::default(),
-        );
+        let dt = hana_type_to_arrow(TypeId::DECIMAL, None, Some(5), ArrowTypeOptions::default());
         assert_eq!(dt, DataType::Decimal128(38, 5));
     }
 
@@ -397,7 +348,7 @@ mod tests {
             TypeId::DECIMAL,
             Some(38),
             Some(10),
-            FloatingDecimalType::default(),
+            ArrowTypeOptions::default(),
         );
         assert_eq!(dt, DataType::Decimal128(38, 10));
     }
@@ -408,7 +359,7 @@ mod tests {
             TypeId::DECIMAL,
             Some(1),
             Some(0),
-            FloatingDecimalType::default(),
+            ArrowTypeOptions::default(),
         );
         assert_eq!(dt, DataType::Decimal128(1, 0));
     }
@@ -419,7 +370,7 @@ mod tests {
             TypeId::DECIMAL,
             Some(50),
             Some(10),
-            FloatingDecimalType::default(),
+            ArrowTypeOptions::default(),
         );
         assert_eq!(dt, DataType::Decimal128(38, 10));
     }
@@ -430,7 +381,7 @@ mod tests {
             TypeId::DECIMAL,
             Some(18),
             Some(0),
-            FloatingDecimalType::default(),
+            ArrowTypeOptions::default(),
         );
         assert_eq!(dt, DataType::Decimal128(18, 0));
     }
@@ -442,15 +393,15 @@ mod tests {
     #[test]
     fn test_string_mappings() {
         assert_eq!(
-            hana_type_to_arrow(TypeId::VARCHAR, None, None, FloatingDecimalType::default()),
+            hana_type_to_arrow(TypeId::VARCHAR, None, None, ArrowTypeOptions::default()),
             DataType::Utf8
         );
         assert_eq!(
-            hana_type_to_arrow(TypeId::NVARCHAR, None, None, FloatingDecimalType::default()),
+            hana_type_to_arrow(TypeId::NVARCHAR, None, None, ArrowTypeOptions::default()),
             DataType::Utf8
         );
         assert_eq!(
-            hana_type_to_arrow(TypeId::CLOB, None, None, FloatingDecimalType::default()),
+            hana_type_to_arrow(TypeId::CLOB, None, None, ArrowTypeOptions::default()),
             DataType::LargeUtf8
         );
     }
@@ -458,28 +409,23 @@ mod tests {
     #[test]
     fn test_all_string_type_variants() {
         assert_eq!(
-            hana_type_to_arrow(TypeId::CHAR, None, None, FloatingDecimalType::default()),
+            hana_type_to_arrow(TypeId::CHAR, None, None, ArrowTypeOptions::default()),
             DataType::Utf8
         );
         assert_eq!(
-            hana_type_to_arrow(TypeId::NCHAR, None, None, FloatingDecimalType::default()),
+            hana_type_to_arrow(TypeId::NCHAR, None, None, ArrowTypeOptions::default()),
             DataType::Utf8
         );
         assert_eq!(
-            hana_type_to_arrow(
-                TypeId::SHORTTEXT,
-                None,
-                None,
-                FloatingDecimalType::default()
-            ),
+            hana_type_to_arrow(TypeId::SHORTTEXT, None, None, ArrowTypeOptions::default()),
             DataType::Utf8
         );
         assert_eq!(
-            hana_type_to_arrow(TypeId::ALPHANUM, None, None, FloatingDecimalType::default()),
+            hana_type_to_arrow(TypeId::ALPHANUM, None, None, ArrowTypeOptions::default()),
             DataType::Utf8
         );
         assert_eq!(
-            hana_type_to_arrow(TypeId::STRING, None, None, FloatingDecimalType::default()),
+            hana_type_to_arrow(TypeId::STRING, None, None, ArrowTypeOptions::default()),
             DataType::Utf8
         );
     }
@@ -487,15 +433,15 @@ mod tests {
     #[test]
     fn test_lob_string_types() {
         assert_eq!(
-            hana_type_to_arrow(TypeId::CLOB, None, None, FloatingDecimalType::default()),
+            hana_type_to_arrow(TypeId::CLOB, None, None, ArrowTypeOptions::default()),
             DataType::LargeUtf8
         );
         assert_eq!(
-            hana_type_to_arrow(TypeId::NCLOB, None, None, FloatingDecimalType::default()),
+            hana_type_to_arrow(TypeId::NCLOB, None, None, ArrowTypeOptions::default()),
             DataType::LargeUtf8
         );
         assert_eq!(
-            hana_type_to_arrow(TypeId::TEXT, None, None, FloatingDecimalType::default()),
+            hana_type_to_arrow(TypeId::TEXT, None, None, ArrowTypeOptions::default()),
             DataType::LargeUtf8
         );
     }
@@ -507,16 +453,11 @@ mod tests {
     #[test]
     fn test_binary_mappings() {
         assert_eq!(
-            hana_type_to_arrow(TypeId::BINARY, None, None, FloatingDecimalType::default()),
+            hana_type_to_arrow(TypeId::BINARY, None, None, ArrowTypeOptions::default()),
             DataType::Binary
         );
         assert_eq!(
-            hana_type_to_arrow(
-                TypeId::VARBINARY,
-                None,
-                None,
-                FloatingDecimalType::default()
-            ),
+            hana_type_to_arrow(TypeId::VARBINARY, None, None, ArrowTypeOptions::default()),
             DataType::Binary
         );
     }
@@ -524,15 +465,15 @@ mod tests {
     #[test]
     fn test_driver_string_type_mappings() {
         assert_eq!(
-            hana_type_to_arrow(TypeId::NSTRING, None, None, FloatingDecimalType::default()),
+            hana_type_to_arrow(TypeId::NSTRING, None, None, ArrowTypeOptions::default()),
             DataType::Utf8
         );
         assert_eq!(
-            hana_type_to_arrow(TypeId::BSTRING, None, None, FloatingDecimalType::default()),
+            hana_type_to_arrow(TypeId::BSTRING, None, None, ArrowTypeOptions::default()),
             DataType::Binary
         );
         assert_eq!(
-            hana_type_to_arrow(TypeId::BINTEXT, None, None, FloatingDecimalType::default()),
+            hana_type_to_arrow(TypeId::BINTEXT, None, None, ArrowTypeOptions::default()),
             DataType::LargeBinary
         );
     }
@@ -540,7 +481,7 @@ mod tests {
     #[test]
     fn test_blob_mapping() {
         assert_eq!(
-            hana_type_to_arrow(TypeId::BLOB, None, None, FloatingDecimalType::default()),
+            hana_type_to_arrow(TypeId::BLOB, None, None, ArrowTypeOptions::default()),
             DataType::LargeBinary
         );
     }
@@ -549,7 +490,7 @@ mod tests {
     fn test_fixed_decimal_mappings() {
         for type_id in [TypeId::FIXED8, TypeId::FIXED12, TypeId::FIXED16] {
             assert_eq!(
-                hana_type_to_arrow(type_id, Some(15), Some(2), FloatingDecimalType::default()),
+                hana_type_to_arrow(type_id, Some(15), Some(2), ArrowTypeOptions::default()),
                 DataType::Decimal128(15, 2)
             );
         }
@@ -562,20 +503,15 @@ mod tests {
     #[test]
     fn test_temporal_mappings() {
         assert_eq!(
-            hana_type_to_arrow(TypeId::DAYDATE, None, None, FloatingDecimalType::default()),
+            hana_type_to_arrow(TypeId::DAYDATE, None, None, ArrowTypeOptions::default()),
             DataType::Date32
         );
         assert_eq!(
-            hana_type_to_arrow(
-                TypeId::SECONDTIME,
-                None,
-                None,
-                FloatingDecimalType::default()
-            ),
+            hana_type_to_arrow(TypeId::SECONDTIME, None, None, ArrowTypeOptions::default()),
             DataType::Time64(TimeUnit::Nanosecond)
         );
         assert_eq!(
-            hana_type_to_arrow(TypeId::LONGDATE, None, None, FloatingDecimalType::default()),
+            hana_type_to_arrow(TypeId::LONGDATE, None, None, ArrowTypeOptions::default()),
             DataType::Timestamp(TimeUnit::Nanosecond, None)
         );
     }
@@ -583,12 +519,7 @@ mod tests {
     #[test]
     fn test_seconddate_mapping() {
         assert_eq!(
-            hana_type_to_arrow(
-                TypeId::SECONDDATE,
-                None,
-                None,
-                FloatingDecimalType::default()
-            ),
+            hana_type_to_arrow(TypeId::SECONDDATE, None, None, ArrowTypeOptions::default()),
             DataType::Timestamp(TimeUnit::Nanosecond, None)
         );
     }
@@ -600,7 +531,7 @@ mod tests {
     #[test]
     fn test_boolean_mapping() {
         assert_eq!(
-            hana_type_to_arrow(TypeId::BOOLEAN, None, None, FloatingDecimalType::default()),
+            hana_type_to_arrow(TypeId::BOOLEAN, None, None, ArrowTypeOptions::default()),
             DataType::Boolean
         );
     }
@@ -612,11 +543,11 @@ mod tests {
     #[test]
     fn test_spatial_mappings() {
         assert_eq!(
-            hana_type_to_arrow(TypeId::GEOMETRY, None, None, FloatingDecimalType::default()),
+            hana_type_to_arrow(TypeId::GEOMETRY, None, None, ArrowTypeOptions::default()),
             DataType::Binary
         );
         assert_eq!(
-            hana_type_to_arrow(TypeId::POINT, None, None, FloatingDecimalType::default()),
+            hana_type_to_arrow(TypeId::POINT, None, None, ArrowTypeOptions::default()),
             DataType::Binary
         );
     }
@@ -633,7 +564,7 @@ mod tests {
             true,
             Some(18),
             Some(2),
-            FloatingDecimalType::default(),
+            ArrowTypeOptions::default(),
         );
         assert_eq!(field.name(), "amount");
         assert!(field.is_nullable());
@@ -648,7 +579,7 @@ mod tests {
             false,
             None,
             None,
-            FloatingDecimalType::default(),
+            ArrowTypeOptions::default(),
         );
         assert_eq!(field.name(), "id");
         assert!(!field.is_nullable());
@@ -663,7 +594,7 @@ mod tests {
             true,
             None,
             None,
-            FloatingDecimalType::default(),
+            ArrowTypeOptions::default(),
         );
         assert_eq!(field.name(), "name");
         assert!(field.is_nullable());
@@ -678,7 +609,7 @@ mod tests {
             false,
             None,
             None,
-            FloatingDecimalType::default(),
+            ArrowTypeOptions::default(),
         );
         assert_eq!(field.name(), "created_at");
         assert!(!field.is_nullable());
@@ -696,7 +627,7 @@ mod tests {
             false,
             None,
             None,
-            FloatingDecimalType::default(),
+            ArrowTypeOptions::default(),
         );
         assert_eq!(field.name(), "");
         assert_eq!(field.data_type(), &DataType::Int32);
@@ -710,7 +641,7 @@ mod tests {
             false,
             None,
             None,
-            FloatingDecimalType::default(),
+            ArrowTypeOptions::default(),
         );
         assert_eq!(field.name(), "column-name_123");
     }
@@ -723,7 +654,7 @@ mod tests {
             true,
             None,
             None,
-            FloatingDecimalType::default(),
+            ArrowTypeOptions::default(),
         );
         assert_eq!(field.name(), "列名");
         assert_eq!(field.data_type(), &DataType::Utf8);

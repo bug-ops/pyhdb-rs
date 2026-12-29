@@ -19,7 +19,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use hdbconnect_mcp::cache::{CacheKey, CacheProvider, InMemoryCache, NoopCache};
+use hdbconnect_mcp::cache::{
+    CacheEntry, CacheKey, CacheProvider, CacheScope, InMemoryCache, NoopCache,
+};
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Runtime;
 
@@ -64,6 +66,21 @@ fn create_mock_table_schema(columns: usize) -> TableSchema {
             })
             .collect(),
     }
+}
+
+fn table_list_key(schema: Option<&str>) -> CacheKey {
+    let entry = CacheEntry::TableList {
+        schema: schema.map(str::to_owned),
+    };
+    CacheKey::new(CacheScope::Shared, entry)
+}
+
+fn table_schema_key(schema: Option<&str>, table: &str) -> CacheKey {
+    let entry = CacheEntry::TableSchema {
+        schema: schema.map(str::to_owned),
+        table: table.to_owned(),
+    };
+    CacheKey::new(CacheScope::Shared, entry)
 }
 
 // Benchmark-local implementation of cached_or_fetch pattern.
@@ -118,7 +135,7 @@ fn bench_cached_or_fetch_hit_vs_miss(c: &mut Criterion) {
     // Cache hit benchmarks
     for db_latency_us in [0, 1000, 10000] {
         let cache = Arc::new(InMemoryCache::new());
-        let key = CacheKey::table_list(Some("BENCH"));
+        let key = table_list_key(Some("BENCH"));
         let data = serde_json::to_vec(&table_list).unwrap();
 
         rt.block_on(async {
@@ -163,7 +180,7 @@ fn bench_cached_or_fetch_hit_vs_miss(c: &mut Criterion) {
                     let tables = tables.clone();
                     let cache = Arc::new(InMemoryCache::new());
                     let i = counter_clone.fetch_add(1, Ordering::Relaxed);
-                    let key = CacheKey::table_list(Some(&format!("BENCH_{i}")));
+                    let key = table_list_key(Some(&format!("BENCH_{i}")));
                     async move {
                         let result: Vec<TableInfo> =
                             cached_or_fetch(cache.as_ref(), &key, Duration::from_hours(1), || {
@@ -180,7 +197,7 @@ fn bench_cached_or_fetch_hit_vs_miss(c: &mut Criterion) {
 
     // Table schema benchmarks
     let cache = Arc::new(InMemoryCache::new());
-    let key = CacheKey::table_schema(Some("BENCH"), "USERS");
+    let key = table_schema_key(Some("BENCH"), "USERS");
     let data = serde_json::to_vec(&table_schema).unwrap();
 
     rt.block_on(async {
@@ -216,7 +233,7 @@ fn bench_cache_lookup_overhead(c: &mut Criterion) {
 
     // Measure pure cache lookup overhead (no fetch)
     let cache = Arc::new(InMemoryCache::new());
-    let key = CacheKey::table_schema(Some("BENCH"), "USERS");
+    let key = table_schema_key(Some("BENCH"), "USERS");
     let schema = create_mock_table_schema(20);
     let data = serde_json::to_vec(&schema).unwrap();
 
@@ -256,11 +273,11 @@ fn bench_cache_lookup_overhead(c: &mut Criterion) {
 
     // Key creation overhead
     group.bench_function("key_creation_table_list", |b| {
-        b.iter(|| black_box(CacheKey::table_list(Some("SCHEMA_NAME"))));
+        b.iter(|| black_box(table_list_key(Some("SCHEMA_NAME"))));
     });
 
     group.bench_function("key_creation_table_schema", |b| {
-        b.iter(|| black_box(CacheKey::table_schema(Some("SCHEMA_NAME"), "TABLE_NAME")));
+        b.iter(|| black_box(table_schema_key(Some("SCHEMA_NAME"), "TABLE_NAME")));
     });
 
     // Serialization overhead for typical payloads
@@ -316,7 +333,7 @@ fn bench_concurrent_cache_access(c: &mut Criterion) {
                 // Pre-populate cache
                 rt.block_on(async {
                     for i in 0..100 {
-                        let key = CacheKey::table_schema(Some("BENCH"), &format!("TABLE_{i}"));
+                        let key = table_schema_key(Some("BENCH"), &format!("TABLE_{i}"));
                         cache.set(&key, &schema_bytes_clone, None).await.unwrap();
                     }
                 });
@@ -332,7 +349,7 @@ fn bench_concurrent_cache_access(c: &mut Criterion) {
                                 tokio::spawn(async move {
                                     for i in 0..100 {
                                         let idx = (task_id * 100 + i) % 100;
-                                        let key = CacheKey::table_schema(
+                                        let key = table_schema_key(
                                             Some("BENCH"),
                                             &format!("TABLE_{idx}"),
                                         );
@@ -376,7 +393,7 @@ fn bench_concurrent_cache_access(c: &mut Criterion) {
                                 tokio::spawn(async move {
                                     for i in 0..100 {
                                         let idx = (task_id * 100 + i) % 100;
-                                        let key = CacheKey::table_schema(
+                                        let key = table_schema_key(
                                             Some("BENCH"),
                                             &format!("TABLE_{idx}"),
                                         );
@@ -408,7 +425,7 @@ fn bench_concurrent_cache_access(c: &mut Criterion) {
                 let rt = Runtime::new().unwrap();
                 let cache = Arc::new(InMemoryCache::new());
                 let schema_bytes_clone = schema_bytes.clone();
-                let key = CacheKey::table_schema(Some("BENCH"), "SINGLE_TABLE");
+                let key = table_schema_key(Some("BENCH"), "SINGLE_TABLE");
 
                 rt.block_on(async {
                     cache.set(&key, &schema_bytes_clone, None).await.unwrap();
@@ -464,7 +481,7 @@ fn bench_cache_disabled_overhead(c: &mut Criterion) {
         b.to_async(&rt).iter(|| {
             let tables = tables.clone();
             let noop = Arc::clone(&noop_clone);
-            let key = CacheKey::table_list(Some("BENCH"));
+            let key = table_list_key(Some("BENCH"));
             async move {
                 let result: Vec<TableInfo> =
                     cached_or_fetch(noop.as_ref(), &key, Duration::from_hours(1), || async {
@@ -483,7 +500,7 @@ fn bench_cache_disabled_overhead(c: &mut Criterion) {
         b.to_async(&rt).iter(|| {
             let schema = schema.clone();
             let noop = Arc::clone(&noop_clone);
-            let key = CacheKey::table_schema(Some("BENCH"), "USERS");
+            let key = table_schema_key(Some("BENCH"), "USERS");
             async move {
                 let result: TableSchema =
                     cached_or_fetch(noop.as_ref(), &key, Duration::from_hours(1), || async {
@@ -507,7 +524,7 @@ fn bench_cache_disabled_overhead(c: &mut Criterion) {
             let tables = tables.clone();
             let memory = Arc::clone(&memory_clone);
             let i = counter.fetch_add(1, Ordering::Relaxed);
-            let key = CacheKey::table_list(Some(&format!("BENCH_{i}")));
+            let key = table_list_key(Some(&format!("BENCH_{i}")));
             async move {
                 let result: Vec<TableInfo> =
                     cached_or_fetch(memory.as_ref(), &key, Duration::from_hours(1), || async {

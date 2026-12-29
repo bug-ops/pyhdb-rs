@@ -6,8 +6,8 @@ use std::sync::Arc;
 use arrow_array::{Array, Decimal128Array, Decimal256Array};
 use arrow_schema::{DataType, Field, Schema};
 use hdbconnect_arrow::{
-    BatchConfig, DecimalRounding, FloatingDecimalType, HanaBatchProcessor, MockRowBuilder, Result,
-    hana_type_to_arrow,
+    ArrowTypeOptions, BatchConfig, DecimalRounding, FloatingDecimalType, HanaBatchProcessor,
+    MockRowBuilder, Result, hana_type_to_arrow,
 };
 use hdbconnect_async::TypeId;
 use proptest::prelude::*;
@@ -22,7 +22,12 @@ fn convert(
     rounding: DecimalRounding,
     values: &[&str],
 ) -> Result<Vec<String>> {
-    let data_type = hana_type_to_arrow(TypeId::DECIMAL, Some(34), None, floating)?;
+    let data_type = hana_type_to_arrow(
+        TypeId::DECIMAL,
+        Some(34),
+        None,
+        ArrowTypeOptions::default().with_floating(floating),
+    )?;
     let schema = Arc::new(Schema::new(vec![Field::new("D", data_type.clone(), true)]));
     let config = BatchConfig::default().decimal_rounding(rounding);
     let mut processor = HanaBatchProcessor::new(schema, config)?;
@@ -70,7 +75,7 @@ fn test_floating_decimal_type_selects_the_arrow_type() {
 
 #[test]
 fn test_hana_type_to_arrow_floating_option_leaves_other_types_alone() {
-    let floating = decimal128(4);
+    let floating = ArrowTypeOptions::default().with_floating(decimal128(4));
     assert_eq!(
         hana_type_to_arrow(TypeId::DECIMAL, Some(34), None, floating).unwrap(),
         DataType::Decimal128(38, 4)

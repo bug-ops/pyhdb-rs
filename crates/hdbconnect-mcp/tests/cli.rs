@@ -141,9 +141,9 @@ fn environment_values_apply_when_flags_are_unset() {
         &[
             "Transport: Stdio",
             "Read-only mode: false",
-            "Row limit: Some(5)",
+            "Row limit: 5",
             "Query timeout: 7s",
-            "DML max affected rows: Some(7)",
+            "DML max affected rows: 7",
         ],
     );
 }
@@ -157,7 +157,7 @@ fn config_file_values_apply_when_flags_and_env_are_unset() {
         &log,
         &[
             "Read-only mode: false",
-            "Row limit: Some(5)",
+            "Row limit: 5",
             "Query timeout: 99s",
         ],
     );
@@ -177,11 +177,7 @@ fn flags_override_environment_and_environment_overrides_file() {
 
     assert_logged(
         &log,
-        &[
-            "Transport: Stdio",
-            "Row limit: Some(3)",
-            "Query timeout: 7s",
-        ],
+        &["Transport: Stdio", "Row limit: 3", "Query timeout: 7s"],
     );
 }
 

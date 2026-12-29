@@ -12,7 +12,8 @@ use std::sync::Arc;
 
 use arrow_array::ArrayRef;
 use arrow_array::builder::{
-    Float32Builder, Float64Builder, Int16Builder, Int32Builder, Int64Builder, UInt8Builder,
+    ArrayBuilder, Float32Builder, Float64Builder, Int16Builder, Int32Builder, Int64Builder,
+    UInt8Builder,
 };
 
 use crate::Result;
@@ -40,7 +41,6 @@ macro_rules! impl_primitive_builder {
         #[derive(Debug)]
         pub struct $name {
             builder: $builder,
-            len: usize,
         }
 
         impl $name {
@@ -49,7 +49,6 @@ macro_rules! impl_primitive_builder {
             pub fn new(capacity: usize) -> Self {
                 Self {
                     builder: <$builder>::with_capacity(capacity),
-                    len: 0,
                 }
             }
 
@@ -69,44 +68,35 @@ macro_rules! impl_primitive_builder {
                 match value {
                     HdbValue::$hana_variant(v) => {
                         let converted: $rust_ty = (*v).try_into().map_err(|e| {
-                            crate::ArrowConversionError::value_conversion(
-                                stringify!($name),
-                                format!(
-                                    "{} value does not fit {}: {e}",
-                                    stringify!($hana_variant),
-                                    stringify!($rust_ty)
-                                ),
-                            )
+                            crate::ArrowConversionError::conversion(format!(
+                                "{} value does not fit {}: {e}",
+                                stringify!($hana_variant),
+                                stringify!($rust_ty)
+                            ))
                         })?;
                         self.builder.append_value(converted);
                     }
                     other => {
-                        return Err(crate::ArrowConversionError::value_conversion(
-                            stringify!($name),
-                            format!(
-                                "expected {}, got {}",
-                                stringify!($hana_variant),
-                                value_kind(other)
-                            ),
-                        ));
+                        return Err(crate::ArrowConversionError::conversion(format!(
+                            "expected {}, got {}",
+                            stringify!($hana_variant),
+                            value_kind(other)
+                        )));
                     }
                 }
-                self.len += 1;
                 Ok(())
             }
 
             fn append_null(&mut self) {
                 self.builder.append_null();
-                self.len += 1;
             }
 
             fn finish(&mut self) -> ArrayRef {
-                self.len = 0;
                 Arc::new(self.builder.finish())
             }
 
             fn len(&self) -> usize {
-                self.len
+                ArrayBuilder::len(&self.builder)
             }
 
             fn capacity(&self) -> Option<usize> {

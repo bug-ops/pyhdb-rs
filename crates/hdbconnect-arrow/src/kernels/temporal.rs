@@ -28,6 +28,8 @@ const SHAPE_LONG_DATE_LEN: usize = 27;
 const SECONDS_PER_DAY: i128 = 86_400;
 const NANOS_PER_SECOND: i128 = 1_000_000_000;
 const NANOS_PER_FRACTION_UNIT: i128 = 100;
+const NANOS_PER_MICROSECOND: i64 = 1_000;
+const MICROS_PER_DAY: i64 = 86_400_000_000;
 
 /// Days from 1970-01-01 to the proleptic Gregorian 0001-01-01.
 pub const MIN_DATE_DAYS: i32 = -719_162;
@@ -267,6 +269,22 @@ pub fn parse_datetime_label(text: &str) -> Result<(i32, i64), TemporalError> {
     let time = validated_time(time)?;
     let nanos = time.seconds() * 1_000_000_000 + i64::from(fraction) * 100;
     Ok((days, nanos))
+}
+
+/// Parses `YYYY-MM-DDTHH:MM:SS` or `YYYY-MM-DDTHH:MM:SS.FFFFFFF` into microseconds since
+/// 1970-01-01T00:00:00.
+///
+/// The date is read on HANA's hybrid calendar as by [`parse_datetime_label`]. The seventh
+/// fraction digit is dropped, toward the earlier instant, also before 1970. Every label from
+/// year 1 to 9999 fits `i64`, so [`TemporalError::OutOfRange`] is never returned.
+///
+/// # Errors
+///
+/// As [`parse_datetime_label`].
+pub fn parse_datetime_micros(text: &str) -> Result<i64, TemporalError> {
+    let (days, nanos) = parse_datetime_label(text)?;
+    // The time of day is never negative, so the division rounds down.
+    Ok(i64::from(days) * MICROS_PER_DAY + nanos / NANOS_PER_MICROSECOND)
 }
 
 /// Parses `HH:MM:SS` into nanoseconds since midnight.

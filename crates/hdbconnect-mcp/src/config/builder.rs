@@ -8,8 +8,15 @@ use std::time::Duration;
 
 use url::Url;
 
+use super::auth::AuthSettings;
 use super::dml::{AllowedOperations, DmlConfig};
+use super::http::{CorsOrigin, HttpConfig};
 use super::procedure::ProcedureConfig;
+use crate::access::AccessMode;
+#[cfg(all(feature = "auth", feature = "http"))]
+use crate::access::JwtAccess;
+#[cfg(feature = "http")]
+use crate::bearer::BearerToken;
 use crate::cache::{CacheBackend, CacheConfig, CacheTtlConfig};
 use crate::security::SchemaFilter;
 use crate::{ConfigError, Error};
@@ -34,6 +41,7 @@ impl std::fmt::Debug for Redacted<'_> {
 
 /// Server configuration
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct Config {
     /// HANA connection URL, including credentials.
     pub connection_url: Url,
@@ -42,13 +50,15 @@ pub struct Config {
     /// Whether statements that write are rejected.
     pub read_only: bool,
     /// Maximum rows a query returns.
-    pub row_limit: Option<NonZeroU32>,
+    pub row_limit: NonZeroU32,
     /// Time after which a database request is abandoned.
     pub query_timeout: Duration,
     /// Schemas that tools may access.
     pub schema_filter: SchemaFilter,
     /// How clients reach the server.
     pub transport: TransportConfig,
+    /// Settings of the HTTP transport.
+    pub http: HttpConfig,
     /// Logging and tracing.
     pub telemetry: TelemetryConfig,
     /// Rules for data changes.
@@ -57,6 +67,9 @@ pub struct Config {
     pub procedure: ProcedureConfig,
     /// Metadata and result caching.
     pub cache: CacheConfig,
+    /// JWT authentication of the HTTP transport, if configured.
+    #[cfg(all(feature = "auth", feature = "http"))]
+    pub(crate) access: Option<JwtAccess>,
 }
 
 impl std::fmt::Debug for Config {
@@ -69,12 +82,18 @@ impl std::fmt::Debug for Config {
             query_timeout,
             schema_filter,
             transport,
+            http,
             telemetry,
             dml,
             procedure,
             cache,
+            #[cfg(all(feature = "auth", feature = "http"))]
+            access,
         } = self;
-        f.debug_struct("Config")
+        let mut debug = f.debug_struct("Config");
+        #[cfg(all(feature = "auth", feature = "http"))]
+        debug.field("access", access);
+        debug
             .field("connection_url", &Redacted(connection_url.as_str()))
             .field("pool_size", pool_size)
             .field("read_only", read_only)
@@ -82,6 +101,7 @@ impl std::fmt::Debug for Config {
             .field("query_timeout", query_timeout)
             .field("schema_filter", schema_filter)
             .field("transport", transport)
+            .field("http", http)
             .field("telemetry", telemetry)
             .field("dml", dml)
             .field("procedure", procedure)
@@ -105,7 +125,7 @@ impl Config {
 
     /// Maximum rows a query returns.
     #[must_use]
-    pub const fn row_limit(&self) -> Option<NonZeroU32> {
+    pub const fn row_limit(&self) -> NonZeroU32 {
         self.row_limit
     }
 
@@ -138,10 +158,27 @@ impl Config {
     pub const fn cache(&self) -> &CacheConfig {
         &self.cache
     }
+
+    /// Whether callers are told apart.
+    #[cfg_attr(
+        not(all(feature = "auth", feature = "http")),
+        expect(
+            clippy::unused_self,
+            reason = "only the JWT settings tell callers apart"
+        )
+    )]
+    pub(crate) const fn access_mode(&self) -> AccessMode {
+        #[cfg(all(feature = "auth", feature = "http"))]
+        if self.access.is_some() {
+            return AccessMode::PerCaller;
+        }
+        AccessMode::Open
+    }
 }
 
 /// Transport mode configuration
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct TransportConfig {
     /// Transport protocol.
     pub mode: TransportMode,
@@ -228,6 +265,7 @@ impl std::fmt::Display for LogFilter {
 
 /// Telemetry configuration
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct TelemetryConfig {
     /// OTLP endpoint that receives traces.
     pub otlp_endpoint: Option<String>,
@@ -244,17 +282,23 @@ pub struct ConfigBuilder {
     connection_url: Option<Url>,
     pool_size: NonZeroUsize,
     read_only: bool,
-    row_limit: Option<NonZeroU32>,
+    row_limit: NonZeroU32,
     query_timeout: Duration,
     schema_filter: SchemaFilter,
     schema_filter_mode: Option<String>,
     schema_filter_schemas: Option<Vec<String>>,
     transport: TransportConfig,
+    cors_origin: Option<String>,
+    allowed_hosts: Option<Vec<String>>,
+    #[cfg(feature = "http")]
+    bearer_token: Option<String>,
     telemetry: TelemetryConfig,
     dml: DmlConfig,
     procedure: ProcedureConfig,
     cache: CacheConfig,
     credentials: CredentialOverrides,
+    /// `Some` once any setting asked for JWT authentication.
+    auth: Option<AuthSettings>,
 }
 
 impl std::fmt::Debug for ConfigBuilder {
@@ -273,9 +317,18 @@ impl std::fmt::Debug for ConfigBuilder {
             cache,
             schema_filter_mode,
             schema_filter_schemas,
+            cors_origin,
+            allowed_hosts,
+            #[cfg(feature = "http")]
+            bearer_token,
             credentials,
+            auth,
         } = self;
-        f.debug_struct("ConfigBuilder")
+        let mut debug = f.debug_struct("ConfigBuilder");
+        debug.field("auth", auth);
+        #[cfg(feature = "http")]
+        debug.field("bearer_token", &bearer_token.as_ref().map(|_| "<redacted>"));
+        debug
             .field(
                 "connection_url",
                 &connection_url.as_ref().map(|url| Redacted(url.as_str())),
@@ -292,6 +345,8 @@ impl std::fmt::Debug for ConfigBuilder {
             .field("cache", cache)
             .field("schema_filter_mode", schema_filter_mode)
             .field("schema_filter_schemas", schema_filter_schemas)
+            .field("cors_origin", cors_origin)
+            .field("allowed_hosts", allowed_hosts)
             .field("credentials", credentials)
             .finish()
     }
@@ -327,6 +382,7 @@ impl CredentialOverrides {
 
 impl ConfigBuilder {
     const DEFAULT_POOL_SIZE: NonZeroUsize = NonZeroUsize::MIN.saturating_add(3); // 4
+    const DEFAULT_ROW_LIMIT: NonZeroU32 = NonZeroU32::new(10_000).unwrap();
 
     /// A builder holding the defaults.
     #[must_use]
@@ -335,7 +391,7 @@ impl ConfigBuilder {
             connection_url: None,
             pool_size: Self::DEFAULT_POOL_SIZE,
             read_only: true,
-            row_limit: None,
+            row_limit: Self::DEFAULT_ROW_LIMIT,
             query_timeout: Duration::from_secs(30),
             schema_filter: SchemaFilter::AllowAll,
             schema_filter_mode: None,
@@ -345,6 +401,10 @@ impl ConfigBuilder {
                 http_host: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
                 http_port: 8080,
             },
+            cors_origin: None,
+            allowed_hosts: None,
+            #[cfg(feature = "http")]
+            bearer_token: None,
             telemetry: TelemetryConfig {
                 otlp_endpoint: None,
                 service_name: String::new(),
@@ -358,7 +418,13 @@ impl ConfigBuilder {
                 user: None,
                 password: None,
             },
+            auth: None,
         }
+    }
+
+    /// The JWT settings, which from now on have to be complete.
+    pub(super) fn auth_settings(&mut self) -> &mut AuthSettings {
+        self.auth.get_or_insert_default()
     }
 
     /// Set the HANA connection URL.
@@ -419,10 +485,13 @@ impl ConfigBuilder {
         self
     }
 
-    /// Set the maximum rows a query returns.
+    /// Set the maximum rows a query returns; `None` selects the default.
     #[must_use]
     pub const fn row_limit(mut self, limit: Option<NonZeroU32>) -> Self {
-        self.row_limit = limit;
+        self.row_limit = match limit {
+            Some(limit) => limit,
+            None => Self::DEFAULT_ROW_LIMIT,
+        };
         self
     }
 
@@ -490,6 +559,41 @@ impl ConfigBuilder {
         self
     }
 
+    /// Allow this browser origin through CORS; [`Self::build`] validates it.
+    #[must_use]
+    pub fn cors_origin(mut self, origin: String) -> Self {
+        self.cors_origin = Some(origin);
+        self
+    }
+
+    /// Set the accepted `Host` header values of the HTTP transport.
+    ///
+    /// Blank names are dropped, and a list without any name changes nothing.
+    #[must_use]
+    pub fn allowed_hosts<'a>(mut self, hosts: impl IntoIterator<Item = &'a str>) -> Self {
+        let hosts: Vec<String> = hosts
+            .into_iter()
+            .map(str::trim)
+            .filter(|host| !host.is_empty())
+            .map(str::to_string)
+            .collect();
+        if !hosts.is_empty() {
+            self.allowed_hosts = Some(hosts);
+        }
+        self
+    }
+
+    /// Require this static bearer token on the HTTP transport.
+    ///
+    /// [`Self::build`] rejects a token that no client can present when the transport is HTTP.
+    #[cfg(feature = "http")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "http")))]
+    #[must_use]
+    pub fn bearer_token(mut self, token: String) -> Self {
+        self.bearer_token = Some(token);
+        self
+    }
+
     /// Export traces to this OTLP endpoint.
     #[must_use]
     pub fn otlp_endpoint(mut self, endpoint: Option<String>) -> Self {
@@ -534,10 +638,13 @@ impl ConfigBuilder {
         self
     }
 
-    /// Set maximum affected rows limit
+    /// Set the maximum affected rows; `None` selects the default.
     #[must_use]
     pub const fn max_affected_rows(mut self, limit: Option<NonZeroU32>) -> Self {
-        self.dml.max_affected_rows = limit;
+        self.dml.max_affected_rows = match limit {
+            Some(limit) => limit,
+            None => DmlConfig::new().max_affected_rows,
+        };
         self
     }
 
@@ -571,17 +678,23 @@ impl ConfigBuilder {
         self
     }
 
-    /// Set maximum result sets from procedures
+    /// Set the maximum result sets of a procedure; `None` selects the default.
     #[must_use]
     pub const fn max_result_sets(mut self, limit: Option<NonZeroU32>) -> Self {
-        self.procedure.max_result_sets = limit;
+        self.procedure.max_result_sets = match limit {
+            Some(limit) => limit,
+            None => ProcedureConfig::new().max_result_sets,
+        };
         self
     }
 
-    /// Set maximum rows per result set
+    /// Set the maximum rows per procedure result set; `None` selects the default.
     #[must_use]
     pub const fn max_rows_per_result_set(mut self, limit: Option<NonZeroU32>) -> Self {
-        self.procedure.max_rows_per_result_set = limit;
+        self.procedure.max_rows_per_result_set = match limit {
+            Some(limit) => limit,
+            None => ProcedureConfig::new().max_rows_per_result_set,
+        };
         self
     }
 
@@ -643,8 +756,25 @@ impl ConfigBuilder {
         self
     }
 
+    /// Set the key and value bytes all cache entries may hold together (default: 64MB)
+    #[must_use]
+    pub const fn cache_max_total_bytes(mut self, max: usize) -> Self {
+        self.cache.max_total_bytes = max;
+        self
+    }
+
     /// Build the configuration
-    pub fn build(self) -> crate::Result<Config> {
+    pub fn build(mut self) -> crate::Result<Config> {
+        let auth = self.auth.take();
+        #[cfg(not(all(feature = "auth", feature = "http")))]
+        if auth.is_some() {
+            return Err(ConfigError::unusable(
+                "JWT authentication ([auth], MCP_AUTH_*) is not available",
+                "it needs a build with the auth and http features",
+            )
+            .into());
+        }
+
         let connection_url = self
             .connection_url
             .ok_or(ConfigError::MissingConnectionUrl)?;
@@ -656,9 +786,6 @@ impl ConfigBuilder {
             self.schema_filter,
         )?;
 
-        // Apply defaults for row_limit
-        let row_limit = self.row_limit.or(NonZeroU32::new(10000));
-
         // Apply defaults for telemetry
         let service_name = if self.telemetry.service_name.is_empty() {
             "hdbconnect-mcp".to_string()
@@ -666,40 +793,89 @@ impl ConfigBuilder {
             self.telemetry.service_name
         };
 
-        // Apply default for DML max_affected_rows
-        let dml = DmlConfig {
-            max_affected_rows: self.dml.max_affected_rows.or(NonZeroU32::new(1000)),
-            ..self.dml
-        };
+        #[cfg(all(feature = "auth", feature = "http"))]
+        let access = auth
+            .map(|settings| {
+                jwt_access(
+                    settings,
+                    self.transport.mode,
+                    self.bearer_token.is_some(),
+                    &schema_filter,
+                )
+            })
+            .transpose()?;
 
-        // Apply defaults for procedure config
-        let procedure = ProcedureConfig {
-            max_result_sets: self.procedure.max_result_sets.or(NonZeroU32::new(10)),
-            max_rows_per_result_set: self
-                .procedure
-                .max_rows_per_result_set
-                .or(NonZeroU32::new(1000)),
-            ..self.procedure
+        let http = HttpConfig {
+            cors_origin: self
+                .cors_origin
+                .map(|origin| origin.parse::<CorsOrigin>())
+                .transpose()?
+                .unwrap_or_default(),
+            allowed_hosts: self.allowed_hosts,
+            #[cfg(feature = "http")]
+            bearer_token: usable_token(self.bearer_token, self.transport.mode)?,
         };
 
         Ok(Config {
             connection_url,
             pool_size: self.pool_size,
             read_only: self.read_only,
-            row_limit,
+            row_limit: self.row_limit,
             query_timeout: self.query_timeout,
             schema_filter,
             transport: self.transport,
+            http,
             telemetry: TelemetryConfig {
                 otlp_endpoint: self.telemetry.otlp_endpoint,
                 service_name,
                 log_level: self.telemetry.log_level,
                 json_logs: self.telemetry.json_logs,
             },
-            dml,
-            procedure,
+            dml: self.dml,
+            procedure: self.procedure,
             cache: self.cache,
+            #[cfg(all(feature = "auth", feature = "http"))]
+            access,
         })
+    }
+}
+
+/// JWT authentication replaces the static token and only exists over HTTP.
+#[cfg(all(feature = "auth", feature = "http"))]
+fn jwt_access(
+    settings: AuthSettings,
+    mode: TransportMode,
+    static_token: bool,
+    filter: &SchemaFilter,
+) -> crate::Result<JwtAccess> {
+    let refused = |cause| ConfigError::unusable("Cannot use JWT authentication", cause);
+    match mode {
+        TransportMode::Http => {}
+        TransportMode::Stdio => {
+            return Err(refused(
+                "the stdio transport is selected, and it needs the http transport",
+            )
+            .into());
+        }
+    }
+    if static_token {
+        return Err(refused("a static bearer token is configured as well").into());
+    }
+    JwtAccess::new(settings, filter)
+}
+
+/// An unusable token stops the HTTP transport, and stdio ignores it. A token file that cannot
+/// be read stops both, as it is read before the transport is known.
+#[cfg(feature = "http")]
+fn usable_token(token: Option<String>, mode: TransportMode) -> crate::Result<Option<BearerToken>> {
+    match token.map(BearerToken::new).transpose() {
+        Ok(token) => Ok(token),
+        Err(e) if mode == TransportMode::Http => Err(ConfigError::unusable(
+            "Invalid bearer token (MCP_HTTP_BEARER_TOKEN or MCP_HTTP_BEARER_TOKEN_FILE)",
+            e,
+        )
+        .into()),
+        Err(_) => Ok(None),
     }
 }
 
@@ -820,7 +996,7 @@ mod tests {
 
         assert!(config.read_only);
         assert_eq!(config.query_timeout, Duration::from_secs(30));
-        assert_eq!(config.row_limit, NonZeroU32::new(10000));
+        assert_eq!(config.row_limit.get(), 10_000);
     }
 
     #[test]
@@ -855,7 +1031,7 @@ mod tests {
 
         assert!(config.dml.allow_dml);
         assert!(!config.dml.require_confirmation);
-        assert_eq!(config.dml.max_affected_rows, NonZeroU32::new(500));
+        assert_eq!(config.dml.max_affected_rows.get(), 500);
         assert!(!config.dml.require_where_clause);
     }
 
@@ -864,7 +1040,7 @@ mod tests {
         let url = Url::parse("hdbsql://user:pass@localhost:30015").unwrap();
         let config = ConfigBuilder::new().connection_url(url).build().unwrap();
 
-        assert_eq!(config.dml.max_affected_rows, NonZeroU32::new(1000));
+        assert_eq!(config.dml.max_affected_rows.get(), 1000);
     }
 
     #[test]
@@ -900,11 +1076,8 @@ mod tests {
 
         assert!(config.procedure.allow_procedures);
         assert!(!config.procedure.require_confirmation);
-        assert_eq!(config.procedure.max_result_sets, NonZeroU32::new(5));
-        assert_eq!(
-            config.procedure.max_rows_per_result_set,
-            NonZeroU32::new(500)
-        );
+        assert_eq!(config.procedure.max_result_sets.get(), 5);
+        assert_eq!(config.procedure.max_rows_per_result_set.get(), 500);
     }
 
     #[test]
@@ -912,11 +1085,8 @@ mod tests {
         let url = Url::parse("hdbsql://user:pass@localhost:30015").unwrap();
         let config = ConfigBuilder::new().connection_url(url).build().unwrap();
 
-        assert_eq!(config.procedure.max_result_sets, NonZeroU32::new(10));
-        assert_eq!(
-            config.procedure.max_rows_per_result_set,
-            NonZeroU32::new(1000)
-        );
+        assert_eq!(config.procedure.max_result_sets.get(), 10);
+        assert_eq!(config.procedure.max_rows_per_result_set.get(), 1000);
     }
 
     #[test]
@@ -990,7 +1160,7 @@ mod tests {
             .build()
             .unwrap();
 
-        assert_eq!(config.row_limit(), NonZeroU32::new(500));
+        assert_eq!(config.row_limit().get(), 500);
     }
 
     #[test]
@@ -1199,6 +1369,50 @@ mod tests {
         assert_eq!(config.cache.ttl.default, Duration::from_secs(100));
         assert_eq!(config.cache.ttl.schema, Duration::from_secs(200));
         assert_eq!(config.cache.ttl.query, Duration::from_mins(5));
+    }
+
+    #[test]
+    fn unset_limits_keep_their_defaults() {
+        let url = Url::parse("hdbsql://user:pass@localhost:30015").unwrap();
+        let config = ConfigBuilder::new()
+            .connection_url(url)
+            .row_limit(NonZeroU32::new(5))
+            .row_limit(None)
+            .max_affected_rows(None)
+            .max_result_sets(None)
+            .max_rows_per_result_set(None)
+            .build()
+            .unwrap();
+        assert_eq!(config.row_limit, ConfigBuilder::DEFAULT_ROW_LIMIT);
+        assert_eq!(
+            config.dml.max_affected_rows,
+            DmlConfig::default().max_affected_rows
+        );
+        assert_eq!(
+            config.procedure.max_rows_per_result_set,
+            ProcedureConfig::default().max_rows_per_result_set
+        );
+    }
+
+    #[cfg(feature = "http")]
+    #[test]
+    fn an_unusable_bearer_token_matters_only_to_the_http_transport() {
+        let url = Url::parse("hdbsql://user:pass@localhost:30015").unwrap();
+        let builder = |mode| {
+            ConfigBuilder::new()
+                .connection_url(url.clone())
+                .transport_mode(mode)
+                .bearer_token("s3cret ".to_string())
+        };
+        let error = builder(TransportMode::Http)
+            .build()
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("MCP_HTTP_BEARER_TOKEN"), "{error}");
+        assert!(!error.contains("s3cret"), "{error}");
+        assert!(!format!("{:?}", builder(TransportMode::Http)).contains("s3cret"));
+        let stdio = builder(TransportMode::Stdio).build().unwrap();
+        assert!(stdio.http.bearer_token.is_none());
     }
 
     #[test]

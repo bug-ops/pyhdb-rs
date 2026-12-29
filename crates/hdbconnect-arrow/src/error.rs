@@ -3,13 +3,22 @@
 //! Follows the "canonical error struct" pattern from Microsoft Rust Guidelines.
 //! Exposes `is_xxx()` methods rather than internal `ErrorKind` for future-proofing.
 
+use std::error::Error as StdError;
+use std::fmt;
+
 use thiserror::Error;
+
+type BoxError = Box<dyn StdError + Send + Sync>;
 
 /// Root error type for hdbconnect-arrow crate.
 ///
 /// This error type captures all possible failure modes during HANA to Arrow
 /// conversion. Exposes predicate methods (`is_xxx()`) for error classification
 /// without exposing internals.
+///
+/// An error of [`HanaBatchProcessor`](crate::HanaBatchProcessor) names the column that
+/// failed, and [`source`](std::error::Error::source) is the underlying driver, parser or
+/// Arrow error. No message holds a value of a row.
 ///
 /// # Example
 ///
@@ -24,10 +33,32 @@ use thiserror::Error;
 ///     }
 /// }
 /// ```
-#[derive(Error, Debug)]
-#[error("{kind}")]
+#[derive(Debug)]
 pub struct ArrowConversionError {
     kind: ErrorKind,
+    // Not a `String`: its layout made appending decimals and NULLs 20-50% slower.
+    column: Option<Box<str>>,
+}
+
+impl fmt::Display for ArrowConversionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (&self.kind, &self.column) {
+            (ErrorKind::ValueConversion { message, .. }, Some(column)) => {
+                write!(
+                    f,
+                    "value conversion failed for column '{column}': {message}"
+                )
+            }
+            (kind, Some(column)) => write!(f, "{kind} in column '{column}'"),
+            (kind, None) => fmt::Display::fmt(kind, f),
+        }
+    }
+}
+
+impl StdError for ArrowConversionError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        self.kind.source()
+    }
 }
 
 /// Internal error classification.
@@ -45,14 +76,17 @@ pub(crate) enum ErrorKind {
     #[error("schema mismatch: expected {expected} columns, got {actual}")]
     SchemaMismatch { expected: usize, actual: usize },
 
-    /// Value conversion failure for a specific column.
-    #[error("value conversion failed for column '{column}': {message}")]
+    /// Value conversion failure.
+    #[error("value conversion failed: {message}")]
     ValueConversion {
-        column: String,
         message: String,
         #[source]
-        source: Option<Box<dyn std::error::Error + Send + Sync>>,
+        source: Option<BoxError>,
     },
+
+    /// A row failed earlier, so the buffered columns differ in length.
+    #[error("processor failed: an earlier row could not be converted, create a new processor")]
+    ProcessorFailed,
 
     /// Decimal value exceeds Arrow Decimal128 capacity.
     #[error("decimal overflow: precision {precision}, scale {scale}")]
@@ -79,12 +113,16 @@ pub(crate) enum ErrorKind {
     Hdbconnect {
         message: String,
         #[source]
-        source: Option<Box<dyn std::error::Error + Send + Sync>>,
+        source: Option<BoxError>,
     },
 
     /// Error during LOB streaming operations.
     #[error("LOB streaming error: {message}")]
-    LobStreaming { message: String },
+    LobStreaming {
+        message: String,
+        #[source]
+        source: Option<BoxError>,
+    },
 
     /// Invalid precision value for DECIMAL type.
     #[error("invalid precision: {0}")]
@@ -105,6 +143,7 @@ impl ArrowConversionError {
     pub const fn unsupported_type(type_id: i16) -> Self {
         Self {
             kind: ErrorKind::UnsupportedType { type_id },
+            column: None,
         }
     }
 
@@ -113,19 +152,14 @@ impl ArrowConversionError {
     pub const fn schema_mismatch(expected: usize, actual: usize) -> Self {
         Self {
             kind: ErrorKind::SchemaMismatch { expected, actual },
+            column: None,
         }
     }
 
     /// Create error for value conversion failure.
     #[must_use]
     pub fn value_conversion(column: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
-            kind: ErrorKind::ValueConversion {
-                column: column.into(),
-                message: message.into(),
-                source: None,
-            },
-        }
+        Self::conversion(message).in_column(column)
     }
 
     /// Create error for value conversion failure with source error.
@@ -138,13 +172,57 @@ impl ArrowConversionError {
     where
         E: std::error::Error + Send + Sync + 'static,
     {
+        Self::conversion_with_source(message, source).in_column(column)
+    }
+
+    /// A value conversion failure of a builder, which does not know its column.
+    pub(crate) fn conversion(message: impl Into<String>) -> Self {
         Self {
             kind: ErrorKind::ValueConversion {
-                column: column.into(),
                 message: message.into(),
+                source: None,
+            },
+            column: None,
+        }
+    }
+
+    /// [`Self::conversion`] that keeps its cause.
+    pub(crate) fn conversion_with_source(
+        message: impl Into<String>,
+        source: impl Into<BoxError>,
+    ) -> Self {
+        Self {
+            kind: ErrorKind::ValueConversion {
+                message: message.into(),
+                source: Some(source.into()),
+            },
+            column: None,
+        }
+    }
+
+    /// A LOB that the driver could not read.
+    pub(crate) fn lob_read(source: hdbconnect_async::HdbError) -> Self {
+        Self {
+            kind: ErrorKind::LobStreaming {
+                message: source.to_string(),
                 source: Some(Box::new(source)),
             },
+            column: None,
         }
+    }
+
+    /// Use of a processor after one of its rows failed.
+    pub(crate) const fn processor_failed() -> Self {
+        Self {
+            kind: ErrorKind::ProcessorFailed,
+            column: None,
+        }
+    }
+
+    /// Names the column the error belongs to.
+    pub(crate) fn in_column(mut self, column: impl Into<String>) -> Self {
+        self.column = Some(column.into().into_boxed_str());
+        self
     }
 
     /// Create error for decimal overflow.
@@ -152,6 +230,7 @@ impl ArrowConversionError {
     pub const fn decimal_overflow(precision: u8, scale: i8) -> Self {
         Self {
             kind: ErrorKind::DecimalOverflow { precision, scale },
+            column: None,
         }
     }
 
@@ -160,6 +239,7 @@ impl ArrowConversionError {
     pub const fn decimal_scale_loss(precision: u8, scale: i8) -> Self {
         Self {
             kind: ErrorKind::DecimalScaleLoss { precision, scale },
+            column: None,
         }
     }
 
@@ -168,6 +248,7 @@ impl ArrowConversionError {
     pub const fn unsupported_arrow_type(data_type: arrow_schema::DataType) -> Self {
         Self {
             kind: ErrorKind::UnsupportedArrowType(data_type),
+            column: None,
         }
     }
 
@@ -177,7 +258,9 @@ impl ArrowConversionError {
         Self {
             kind: ErrorKind::LobStreaming {
                 message: message.into(),
+                source: None,
             },
+            column: None,
         }
     }
 
@@ -186,6 +269,7 @@ impl ArrowConversionError {
     pub fn invalid_precision(message: impl Into<String>) -> Self {
         Self {
             kind: ErrorKind::InvalidPrecision(message.into()),
+            column: None,
         }
     }
 
@@ -194,6 +278,7 @@ impl ArrowConversionError {
     pub fn invalid_scale(message: impl Into<String>) -> Self {
         Self {
             kind: ErrorKind::InvalidScale(message.into()),
+            column: None,
         }
     }
 
@@ -211,6 +296,14 @@ impl ArrowConversionError {
     #[must_use]
     pub const fn is_schema_mismatch(&self) -> bool {
         matches!(self.kind, ErrorKind::SchemaMismatch { .. })
+    }
+
+    /// Returns true if the processor refused the call because an earlier row or batch failed.
+    ///
+    /// The cause is the error that the failing call returned; a new processor is needed.
+    #[must_use]
+    pub const fn is_processor_failed(&self) -> bool {
+        matches!(self.kind, ErrorKind::ProcessorFailed)
     }
 
     /// Returns true if this is a value conversion error.
@@ -301,6 +394,7 @@ impl ArrowConversionError {
             ErrorKind::UnsupportedType { .. } => false,
             ErrorKind::SchemaMismatch { .. } => false,
             ErrorKind::ValueConversion { .. } => false,
+            ErrorKind::ProcessorFailed => false,
             ErrorKind::DecimalOverflow { .. } => false,
             ErrorKind::DecimalScaleLoss { .. } => false,
             ErrorKind::UnsupportedArrowType(_) => false,
@@ -356,6 +450,7 @@ impl From<hdbconnect_async::HdbError> for ArrowConversionError {
                 message: err.to_string(),
                 source: Some(Box::new(err)),
             },
+            column: None,
         }
     }
 }
@@ -364,6 +459,7 @@ impl From<arrow_schema::ArrowError> for ArrowConversionError {
     fn from(err: arrow_schema::ArrowError) -> Self {
         Self {
             kind: ErrorKind::Arrow(err),
+            column: None,
         }
     }
 }
@@ -399,6 +495,14 @@ mod tests {
         assert!(err.is_schema_mismatch());
         assert!(!err.is_unsupported_type());
         assert!(err.to_string().contains("expected 5 columns, got 3"));
+    }
+
+    #[test]
+    fn test_processor_failed_creation() {
+        let err = ArrowConversionError::processor_failed();
+        assert!(err.is_processor_failed());
+        assert!(!err.is_recoverable());
+        assert!(!ArrowConversionError::schema_mismatch(5, 3).is_processor_failed());
     }
 
     #[test]
@@ -663,5 +767,29 @@ mod tests {
         assert!(err.is_value_conversion());
         assert!(err.is_data_error());
         assert!(err.to_string().contains("col1"));
+        assert_eq!(
+            err.source().map(ToString::to_string).as_deref(),
+            Some("parse failed")
+        );
+    }
+
+    #[test]
+    fn test_in_column_names_the_column_of_any_error() {
+        let error = ArrowConversionError::decimal_overflow(5, 2).in_column("AMOUNT");
+        assert_eq!(
+            error.to_string(),
+            "decimal overflow: precision 5, scale 2 in column 'AMOUNT'"
+        );
+        assert!(error.is_decimal_overflow());
+
+        let error = ArrowConversionError::conversion("expected INT, got STRING");
+        assert_eq!(
+            error.to_string(),
+            "value conversion failed: expected INT, got STRING"
+        );
+        assert_eq!(
+            error.in_column("d").to_string(),
+            "value conversion failed for column 'd': expected INT, got STRING"
+        );
     }
 }

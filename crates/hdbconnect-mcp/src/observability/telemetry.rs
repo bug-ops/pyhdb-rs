@@ -5,6 +5,7 @@ use opentelemetry::trace::TracerProvider;
 use opentelemetry_otlp::WithExportConfig;
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::trace::SdkTracerProvider;
+use tracing_subscriber::filter::filter_fn;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Layer};
@@ -56,7 +57,15 @@ pub fn init_telemetry(config: &TelemetryConfig) -> Result<()> {
         // Store provider for shutdown
         let _ = TRACER_PROVIDER.set(provider);
 
-        let otel_layer = tracing_opentelemetry::layer().with_tracer(tracer);
+        // Log messages may quote SQL or a database error, so only spans leave the process.
+        #[expect(
+            clippy::redundant_closure_for_method_calls,
+            reason = "the method path is not general over the metadata lifetime"
+        )]
+        let only_spans = filter_fn(|metadata| metadata.is_span());
+        let otel_layer = tracing_opentelemetry::layer()
+            .with_tracer(tracer)
+            .with_filter(only_spans);
 
         tracing_subscriber::registry()
             .with(filter)

@@ -4,11 +4,13 @@ use std::env;
 use std::fmt::Display;
 use std::net::IpAddr;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
 
 use url::Url;
 
+use super::auth::ENV_PREFIX;
 use super::builder::{ConfigBuilder, TransportMode};
 use super::dml::AllowedOperations;
 use crate::cache::CacheBackend;
@@ -19,6 +21,7 @@ mod vars {
     pub const HANA_URL: &str = "HANA_URL";
     pub const HANA_USER: &str = "HANA_USER";
     pub const HANA_PASSWORD: &str = "HANA_PASSWORD";
+    pub const HANA_PASSWORD_FILE: &str = "HANA_PASSWORD_FILE";
     pub const HANA_POOL_SIZE: &str = "HANA_POOL_SIZE";
     pub const MCP_READ_ONLY: &str = "MCP_READ_ONLY";
     pub const MCP_ROW_LIMIT: &str = "MCP_ROW_LIMIT";
@@ -28,6 +31,12 @@ mod vars {
     pub const MCP_TRANSPORT: &str = "MCP_TRANSPORT";
     pub const MCP_HTTP_HOST: &str = "MCP_HTTP_HOST";
     pub const MCP_HTTP_PORT: &str = "MCP_HTTP_PORT";
+    pub const MCP_CORS_ORIGIN: &str = "MCP_CORS_ORIGIN";
+    pub const MCP_HTTP_ALLOWED_HOSTS: &str = "MCP_HTTP_ALLOWED_HOSTS";
+    #[cfg(feature = "http")]
+    pub const MCP_HTTP_BEARER_TOKEN: &str = "MCP_HTTP_BEARER_TOKEN";
+    #[cfg(feature = "http")]
+    pub const MCP_HTTP_BEARER_TOKEN_FILE: &str = "MCP_HTTP_BEARER_TOKEN_FILE";
     pub const OTEL_EXPORTER_OTLP_ENDPOINT: &str = "OTEL_EXPORTER_OTLP_ENDPOINT";
     pub const OTEL_SERVICE_NAME: &str = "OTEL_SERVICE_NAME";
     pub const RUST_LOG: &str = "RUST_LOG";
@@ -60,7 +69,22 @@ pub fn load_from_env(builder: ConfigBuilder) -> Result<ConfigBuilder> {
     let builder = load_telemetry_config(builder)?;
     let builder = load_dml_config(builder)?;
     let builder = load_procedure_config(builder)?;
+    let builder = load_auth_config(builder)?;
     load_cache_config(builder)
+}
+
+/// Detection goes by names, so that an empty value cannot leave the server open.
+fn load_auth_config(mut builder: ConfigBuilder) -> Result<ConfigBuilder> {
+    for (name, value) in env::vars_os() {
+        let Some(key) = name.to_str().and_then(|name| name.strip_prefix(ENV_PREFIX)) else {
+            continue;
+        };
+        let value = value.into_string().map_err(|_| {
+            ConfigError::unusable(format!("Invalid {ENV_PREFIX}{key}"), "not valid Unicode")
+        })?;
+        builder.auth_settings().set_variable(key, value)?;
+    }
+    Ok(builder)
 }
 
 /// A variable that is set and not empty.
@@ -97,6 +121,30 @@ fn flag(name: &str) -> Result<Option<bool>> {
         .transpose()
 }
 
+/// `value` of the variable `name`, or the content of the file named by `file_variable`,
+/// without its last line break. Setting both is an error.
+///
+/// Errors name the variables only: a secret pasted where a path belongs must not be logged.
+fn secret(name: &str, value: Option<String>, file_variable: &str) -> Result<Option<String>> {
+    let Some(path) = env::var_os(file_variable) else {
+        return Ok(value);
+    };
+    let unusable = |cause: String| ConfigError::unusable(format!("Invalid {file_variable}"), cause);
+    if value.is_some() {
+        return Err(unusable(format!("{name} is set as well")).into());
+    }
+    let content = std::fs::read_to_string(Path::new(&path))
+        .map_err(|e| unusable(format!("cannot read the file: {e}")))?;
+    let secret = content
+        .strip_suffix("\r\n")
+        .or_else(|| content.strip_suffix('\n'))
+        .unwrap_or(&content);
+    if secret.is_empty() {
+        return Err(unusable("the file is empty".to_string()).into());
+    }
+    Ok(Some(secret.to_string()))
+}
+
 fn seconds(name: &str) -> Result<Option<Duration>> {
     Ok(parsed(name)?.map(Duration::from_secs))
 }
@@ -108,7 +156,12 @@ fn load_connection_config(mut builder: ConfigBuilder) -> Result<ConfigBuilder> {
             .map_err(|e| ConfigError::unusable(format!("Invalid {}", vars::HANA_URL), e))?;
         builder = builder.connection_url(url);
     }
-    builder = builder.credential_overrides(text(vars::HANA_USER), text(vars::HANA_PASSWORD));
+    let password = secret(
+        vars::HANA_PASSWORD,
+        text(vars::HANA_PASSWORD),
+        vars::HANA_PASSWORD_FILE,
+    )?;
+    builder = builder.credential_overrides(text(vars::HANA_USER), password);
 
     if let Some(size) = parsed::<NonZeroUsize>(vars::HANA_POOL_SIZE)? {
         builder = builder.pool_size(size);
@@ -141,7 +194,39 @@ fn load_transport_config(mut builder: ConfigBuilder) -> Result<ConfigBuilder> {
     if let Some(port) = parsed::<u16>(vars::MCP_HTTP_PORT)? {
         builder = builder.http_port(port);
     }
+    if let Some(origin) = text(vars::MCP_CORS_ORIGIN) {
+        builder = builder.cors_origin(origin);
+    }
+    if let Some(hosts) = text(vars::MCP_HTTP_ALLOWED_HOSTS) {
+        builder = builder.allowed_hosts(hosts.split(','));
+    }
+    #[cfg(feature = "http")]
+    if let Some(token) = bearer_token()? {
+        builder = builder.bearer_token(token);
+    }
     Ok(builder)
+}
+
+/// An empty value is kept, so that it fails the build instead of disabling authentication.
+#[cfg(feature = "http")]
+fn bearer_token() -> Result<Option<String>> {
+    let value = match env::var(vars::MCP_HTTP_BEARER_TOKEN) {
+        Ok(token) => Some(token),
+        Err(env::VarError::NotPresent) => None,
+        // `VarError`'s `Display` prints the value, which is the secret.
+        Err(env::VarError::NotUnicode(_)) => {
+            return Err(ConfigError::unusable(
+                format!("Invalid {}", vars::MCP_HTTP_BEARER_TOKEN),
+                "not valid Unicode",
+            )
+            .into());
+        }
+    };
+    secret(
+        vars::MCP_HTTP_BEARER_TOKEN,
+        value,
+        vars::MCP_HTTP_BEARER_TOKEN_FILE,
+    )
 }
 
 fn load_telemetry_config(mut builder: ConfigBuilder) -> Result<ConfigBuilder> {
@@ -381,7 +466,7 @@ mod tests {
             || {
                 let builder = load_from_env(ConfigBuilder::new()).unwrap();
                 let config = builder.build().unwrap();
-                assert_eq!(config.row_limit, NonZeroU32::new(5000));
+                assert_eq!(config.row_limit.get(), 5000);
             },
         );
     }
@@ -506,6 +591,50 @@ mod tests {
         );
     }
 
+    fn build_with(vars: &[(&str, &str)]) -> Result<crate::Config> {
+        let url = ("HANA_URL", "hdbsql://user:pass@localhost:30015");
+        with_env_vars(&[&[url], vars].concat(), || {
+            load_from_env(ConfigBuilder::new())?.build()
+        })
+    }
+
+    /// An empty value must not leave the server open to everyone.
+    #[test]
+    fn any_jwt_variable_demands_a_usable_setup() {
+        for vars in [
+            [("MCP_AUTH_ISSUER", "")],
+            [("MCP_AUTH_ISSUER", "https://idp.test")],
+            [("MCP_AUTH_ISUER", "https://idp.test")],
+        ] {
+            assert!(build_with(&vars).is_err(), "{vars:?}");
+        }
+    }
+
+    #[cfg(all(feature = "auth", feature = "http"))]
+    #[test]
+    fn complete_jwt_variables_tell_callers_apart() {
+        let http = [
+            ("MCP_TRANSPORT", "http"),
+            ("MCP_AUTH_ISSUER", "https://idp.test"),
+            ("MCP_AUTH_AUDIENCE", "mcp"),
+            ("MCP_AUTH_ROLES_CLAIM", "roles"),
+            ("MCP_AUTH_READ_ROLE", "reader"),
+        ];
+        let config = build_with(&http).unwrap();
+        assert_eq!(config.access_mode(), crate::access::AccessMode::PerCaller);
+
+        for (broken, named) in [
+            (("MCP_TRANSPORT", "stdio"), "stdio transport is selected"),
+            (
+                ("MCP_HTTP_BEARER_TOKEN", "0123456789abcdef0123456789abcdef"),
+                "static",
+            ),
+        ] {
+            let error = build_with(&[&http[..], &[broken]].concat()).unwrap_err();
+            assert!(error.to_string().contains(named), "{error}");
+        }
+    }
+
     // DML configuration tests
     #[test]
     fn test_load_dml_allow() {
@@ -547,7 +676,7 @@ mod tests {
             || {
                 let builder = load_from_env(ConfigBuilder::new()).unwrap();
                 let config = builder.build().unwrap();
-                assert_eq!(config.dml.max_affected_rows, NonZeroU32::new(500));
+                assert_eq!(config.dml.max_affected_rows.get(), 500);
             },
         );
     }
@@ -625,7 +754,7 @@ mod tests {
             || {
                 let builder = load_from_env(ConfigBuilder::new()).unwrap();
                 let config = builder.build().unwrap();
-                assert_eq!(config.procedure.max_result_sets, NonZeroU32::new(5));
+                assert_eq!(config.procedure.max_result_sets.get(), 5);
             },
         );
     }
@@ -640,10 +769,7 @@ mod tests {
             || {
                 let builder = load_from_env(ConfigBuilder::new()).unwrap();
                 let config = builder.build().unwrap();
-                assert_eq!(
-                    config.procedure.max_rows_per_result_set,
-                    NonZeroU32::new(500)
-                );
+                assert_eq!(config.procedure.max_rows_per_result_set.get(), 500);
             },
         );
     }
@@ -783,5 +909,68 @@ mod tests {
             assert_eq!(config.connection_url.username(), "envuser");
             assert_eq!(config.connection_url.password(), Some("pw"));
         });
+    }
+
+    #[test]
+    fn a_secret_file_loses_one_line_break_and_excludes_the_value() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_str().unwrap();
+        let read = |content: &str, value: Option<&str>| {
+            std::fs::write(file.path(), content).unwrap();
+            with_env_vars(&[("TEST_SECRET_FILE", path)], || {
+                secret("TEST_SECRET", value.map(str::to_string), "TEST_SECRET_FILE")
+            })
+        };
+
+        for (content, expected) in [
+            ("s3cret", "s3cret"),
+            ("s3cret\n", "s3cret"),
+            ("s3cret\r\n", "s3cret"),
+            ("s3cret\n\n", "s3cret\n"),
+            (" s3 cret \n", " s3 cret "),
+        ] {
+            assert_eq!(read(content, None).unwrap().as_deref(), Some(expected));
+        }
+        for (content, value) in [("", None), ("\n", None), ("s3cret", Some("other"))] {
+            let error = read(content, value).unwrap_err().to_string();
+            assert!(error.contains("TEST_SECRET_FILE"), "{error}");
+            assert!(
+                !error.contains("s3cret") && !error.contains("other"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unreadable_secret_file_is_an_error_without_its_name() {
+        let error = with_env_vars(&[("TEST_SECRET_FILE", "/nonexistent/S3cretPw")], || {
+            secret("TEST_SECRET", None, "TEST_SECRET_FILE")
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("TEST_SECRET_FILE"), "{error}");
+        assert!(!error.contains("S3cretPw"), "{error}");
+    }
+
+    #[test]
+    fn http_settings_come_from_the_environment() {
+        with_env_vars(
+            &[
+                ("HANA_URL", "hdbsql://u:p@localhost:30015"),
+                ("MCP_CORS_ORIGIN", "https://app.example"),
+                ("MCP_HTTP_ALLOWED_HOSTS", " mcp, mcp.ns.svc:8080 ,"),
+            ],
+            || {
+                let config = load_from_env(ConfigBuilder::new())
+                    .unwrap()
+                    .build()
+                    .unwrap();
+                assert_eq!(config.http.cors_origin.as_str(), "https://app.example");
+                assert_eq!(
+                    config.http.allowed_hosts,
+                    Some(vec!["mcp".to_string(), "mcp.ns.svc:8080".to_string()])
+                );
+            },
+        );
     }
 }

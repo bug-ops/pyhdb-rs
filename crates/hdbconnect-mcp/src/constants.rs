@@ -11,11 +11,15 @@ pub const ELICIT_SCHEMA_LIST_TABLES: &str =
 pub const ELICIT_SCHEMA_DESCRIBE_TABLE: &str =
     "Which schema is the table in? (Leave empty for current schema)";
 
-/// Connection status: success
-pub const STATUS_OK: &str = "ok";
-
 /// SQL nullable value: TRUE
 pub const SQL_TRUE: &str = "TRUE";
+
+/// Where the confirmation of DML statements is configured.
+pub const DML_CONFIRMATION_SETTING: &str = "[dml] require_confirmation or HANA_DML_CONFIRM";
+
+/// Where the confirmation of procedure calls is configured.
+pub const PROCEDURE_CONFIRMATION_SETTING: &str =
+    "[procedure] require_confirmation or HANA_PROCEDURE_CONFIRM";
 
 /// Elicitation message template for DML confirmation
 pub const ELICIT_DML_CONFIRMATION: &str = "You are about to execute a DML operation.\n\nStatement: <sql>\n\nThis operation may modify data in the database. Type 'yes' to confirm or 'no' to cancel.";
@@ -42,9 +46,6 @@ pub const PROCEDURE_NAME_PLACEHOLDER: &str = "<procedure>";
 
 /// Placeholder for parameters in confirmation message
 pub const PROCEDURE_PARAMS_PLACEHOLDER: &str = "<parameters>";
-
-/// Procedure status: success
-pub const PROCEDURE_STATUS_SUCCESS: &str = "success";
 
 pub const OUTPUT_PARAMETERS_OMITTED: &str =
     "output parameters exceeding the response size limit were left out";
@@ -73,6 +74,7 @@ pub const SHUTTING_DOWN: &str =
 
 /// Default user identifier for single-tenant/anonymous cache keys.
 /// Used when authentication is disabled but cache is enabled.
+#[cfg(feature = "auth")]
 pub const CACHE_SYSTEM_USER: &str = "_system";
 
 // ASSUMPTION: 1 MiB per value keeps a tool response usable for an assistant.

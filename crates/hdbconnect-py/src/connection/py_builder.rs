@@ -38,14 +38,266 @@ use crate::connection::wrapper::PyConnection;
 use crate::cursor_holdability::PyCursorHoldability;
 use crate::tls::PyTlsConfig;
 
-fn describe(spec: &ConnectSpecBuilder) -> String {
-    format!(
-        "host={:?}, port={}, credentials={}, tls={}",
-        spec.host.as_deref().unwrap_or("<not set>"),
-        spec.port,
-        spec.credentials.is_some(),
-        spec.tls.is_some()
-    )
+/// Implements a builder: the `#[pymethods]` that both builders share, plus its own `build`.
+///
+/// `PyO3` allows one `#[pymethods]` block per class, so the macro emits the whole block.
+macro_rules! builder_methods {
+    ($builder:ident, $name:literal, $($build:tt)*) => {
+        impl Default for $builder {
+            fn default() -> Self {
+                Self::new()
+            }
+        }
+
+        #[pymethods]
+        impl $builder {
+            /// Create a new connection builder with default settings.
+            ///
+            /// Default port is 30015 (SAP HANA standard port). Autocommit is enabled.
+            #[new]
+            pub fn new() -> Self {
+                Self {
+                    spec: ConnectSpecBuilder::default(),
+                    autocommit: true,
+                }
+            }
+
+            /// Create builder from a connection URL.
+            ///
+            /// The URL provides initial values that can be overridden with builder methods.
+            /// If the URL scheme is `hdbsqls://`, TLS with system roots is automatically enabled.
+            ///
+            /// Args:
+            ///     url: Connection URL in format `hdbsql://user:pass@host:port[/database]`
+            ///
+            /// Returns:
+            ///     A builder initialized with URL values.
+            ///
+            /// Raises:
+            ///     `InterfaceError`: If URL is invalid or missing required components.
+            ///
+            /// Example:
+            ///     ```python
+            ///     # Parse URL, then override TLS
+            ///     builder = (ConnectionBuilder.from_url("hdbsql://user:pass@host:30015")
+            ///         .tls(TlsConfig.from_certificate(cert_pem)))
+            ///     ```
+            #[classmethod]
+            fn from_url(_cls: &Bound<'_, PyType>, url: &str) -> PyResult<Self> {
+                Ok(Self {
+                    spec: ConnectSpecBuilder::from_url(url)?,
+                    autocommit: true,
+                })
+            }
+
+            /// Set the database host.
+            ///
+            /// Args:
+            ///     hostname: Database server hostname or IP address.
+            ///
+            /// Returns:
+            ///     Self for method chaining.
+            #[pyo3(text_signature = "(self, hostname)")]
+            fn host<'py>(mut slf: PyRefMut<'py, Self>, hostname: &str) -> PyRefMut<'py, Self> {
+                slf.spec.host = Some(hostname.to_string());
+                slf
+            }
+
+            /// Set the database port.
+            ///
+            /// Args:
+            ///     port: Database port (default: 30015).
+            ///
+            /// Returns:
+            ///     Self for method chaining.
+            #[pyo3(text_signature = "(self, port)")]
+            fn port(mut slf: PyRefMut<'_, Self>, port: u16) -> PyRefMut<'_, Self> {
+                slf.spec.port = port;
+                slf
+            }
+
+            /// Set authentication credentials.
+            ///
+            /// Args:
+            ///     user: Database username.
+            ///     password: Database password.
+            ///
+            /// Returns:
+            ///     Self for method chaining.
+            #[pyo3(text_signature = "(self, user, password)")]
+            fn credentials<'py>(
+                mut slf: PyRefMut<'py, Self>,
+                user: &str,
+                password: &str,
+            ) -> PyRefMut<'py, Self> {
+                slf.spec.credentials = Some(Credentials {
+                    user: user.to_string(),
+                    password: password.to_string(),
+                });
+                slf
+            }
+
+            /// Set the database/tenant name.
+            ///
+            /// Args:
+            ///     name: Database or tenant name.
+            ///
+            /// Returns:
+            ///     Self for method chaining.
+            #[pyo3(text_signature = "(self, name)")]
+            fn database<'py>(mut slf: PyRefMut<'py, Self>, name: &str) -> PyRefMut<'py, Self> {
+                slf.spec.database = Some(name.to_string());
+                slf
+            }
+
+            /// Configure TLS for secure connection.
+            ///
+            /// Args:
+            ///     config: TLS configuration (use `TlsConfig` factory methods).
+            ///
+            /// Returns:
+            ///     Self for method chaining.
+            ///
+            /// Example:
+            ///     ```python
+            ///     builder.tls(TlsConfig.from_directory("/path/to/certs"))
+            ///     builder.tls(TlsConfig.with_system_roots())
+            ///     builder.tls(TlsConfig.insecure())  # Development only!
+            ///     ```
+            #[pyo3(text_signature = "(self, config)")]
+            fn tls(mut slf: PyRefMut<'_, Self>, config: PyTlsConfig) -> PyRefMut<'_, Self> {
+                slf.spec.tls = Some(config.mode);
+                slf
+            }
+
+            /// Apply connection configuration (`fetch_size`, timeouts, etc.).
+            ///
+            /// Args:
+            ///     config: Connection configuration.
+            ///
+            /// Returns:
+            ///     Self for method chaining.
+            ///
+            /// Example:
+            ///     ```python
+            ///     config = ConnectionConfig(fetch_size=50000, read_timeout=60.0)
+            ///     builder.config(config)
+            ///     ```
+            #[pyo3(text_signature = "(self, config)")]
+            fn config(mut slf: PyRefMut<'_, Self>, config: PyConnectionConfig) -> PyRefMut<'_, Self> {
+                slf.spec.config = Some(config);
+                slf
+            }
+
+            /// Set auto-commit mode (default: True).
+            ///
+            /// Args:
+            ///     enabled: Whether every statement is committed on its own.
+            ///
+            /// Returns:
+            ///     Self for method chaining.
+            #[pyo3(text_signature = "(self, enabled)")]
+            fn autocommit(mut slf: PyRefMut<'_, Self>, enabled: bool) -> PyRefMut<'_, Self> {
+                slf.autocommit = enabled;
+                slf
+            }
+
+            /// Set cursor holdability for transaction behavior.
+            ///
+            /// Controls whether result set cursors remain open after COMMIT or ROLLBACK.
+            ///
+            /// Args:
+            ///     holdability: Cursor holdability mode (see `CursorHoldability` enum).
+            ///
+            /// Returns:
+            ///     Self for method chaining.
+            ///
+            /// Example:
+            ///     ```python
+            ///     from pyhdb_rs import CursorHoldability
+            ///     builder.cursor_holdability(CursorHoldability.CommitAndRollback)
+            ///     ```
+            #[pyo3(text_signature = "(self, holdability)")]
+            fn cursor_holdability(
+                mut slf: PyRefMut<'_, Self>,
+                holdability: PyCursorHoldability,
+            ) -> PyRefMut<'_, Self> {
+                slf.spec.holdability = Some(holdability);
+                slf
+            }
+
+            /// Set the network group for HANA Scale-Out and HA deployments.
+            ///
+            /// Network groups allow routing connections to specific HANA nodes in
+            /// scale-out or high-availability configurations.
+            ///
+            /// Args:
+            ///     group: Network group name configured in HANA.
+            ///
+            /// Returns:
+            ///     Self for method chaining.
+            ///
+            /// Example:
+            ///     ```python
+            ///     # Route to specific network group for HA
+            ///     builder.network_group("analytics_group")
+            ///     ```
+            #[pyo3(text_signature = "(self, group)")]
+            fn network_group<'py>(mut slf: PyRefMut<'py, Self>, group: &str) -> PyRefMut<'py, Self> {
+                slf.spec.network_group = Some(group.to_string());
+                slf
+            }
+
+            /// Set application metadata for monitoring.
+            ///
+            /// All values are set on the connection after it's established.
+            /// Visible in SAP HANA `M_CONNECTIONS` system view.
+            ///
+            /// Args:
+            ///     name: Application name (required).
+            ///     version: Application version (optional).
+            ///     user: Application-level user (optional).
+            ///     source: Source location for debugging (optional).
+            ///
+            /// Returns:
+            ///     Self for method chaining.
+            ///
+            /// Example:
+            ///     ```python
+            ///     builder.application("OrderService", version="2.0.0", user="alice")
+            ///     ```
+            #[pyo3(signature = (name, version=None, user=None, source=None))]
+            fn application<'py>(
+                mut slf: PyRefMut<'py, Self>,
+                name: &str,
+                version: Option<&str>,
+                user: Option<&str>,
+                source: Option<&str>,
+            ) -> PyRefMut<'py, Self> {
+                slf.spec.application = ApplicationInfo {
+                    name: Some(name.to_string()),
+                    version: version.map(String::from),
+                    user: user.map(String::from),
+                    source: source.map(String::from),
+                };
+                slf
+            }
+
+            $($build)*
+
+            fn __repr__(&self) -> String {
+                format!(
+                    "{}(host={:?}, port={}, credentials={}, tls={}, autocommit={})",
+                    $name,
+                    self.spec.host.as_deref().unwrap_or("<not set>"),
+                    self.spec.port,
+                    self.spec.credentials.is_some(),
+                    self.spec.tls.is_some(),
+                    self.autocommit
+                )
+            }
+        }
+    };
 }
 
 /// Python-facing connection builder with runtime validation.
@@ -83,237 +335,12 @@ fn describe(spec: &ConnectSpecBuilder) -> String {
 #[derive(Debug, Clone)]
 pub struct PyConnectionBuilder {
     spec: ConnectSpecBuilder,
+    autocommit: bool,
 }
 
-impl Default for PyConnectionBuilder {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[pymethods]
-impl PyConnectionBuilder {
-    /// Create a new connection builder with default settings.
-    ///
-    /// Default port is 30015 (SAP HANA standard port).
-    #[new]
-    pub fn new() -> Self {
-        Self {
-            spec: ConnectSpecBuilder::default(),
-        }
-    }
-
-    /// Create builder from a connection URL.
-    ///
-    /// The URL provides initial values that can be overridden with builder methods.
-    /// If the URL scheme is `hdbsqls://`, TLS with system roots is automatically enabled.
-    ///
-    /// Args:
-    ///     url: Connection URL in format `hdbsql://user:pass@host:port[/database]`
-    ///
-    /// Returns:
-    ///     `ConnectionBuilder` initialized with URL values.
-    ///
-    /// Raises:
-    ///     `InterfaceError`: If URL is invalid or missing required components.
-    ///
-    /// Example:
-    ///     ```python
-    ///     # Parse URL, then override TLS
-    ///     builder = (ConnectionBuilder.from_url("hdbsql://user:pass@host:30015")
-    ///         .tls(TlsConfig.from_certificate(cert_pem)))
-    ///     ```
-    #[classmethod]
-    fn from_url(_cls: &Bound<'_, PyType>, url: &str) -> PyResult<Self> {
-        Ok(Self {
-            spec: ConnectSpecBuilder::from_url(url)?,
-        })
-    }
-
-    /// Set the database host.
-    ///
-    /// Args:
-    ///     hostname: Database server hostname or IP address.
-    ///
-    /// Returns:
-    ///     Self for method chaining.
-    #[pyo3(text_signature = "(self, hostname)")]
-    fn host<'py>(mut slf: PyRefMut<'py, Self>, hostname: &str) -> PyRefMut<'py, Self> {
-        slf.spec.host = Some(hostname.to_string());
-        slf
-    }
-
-    /// Set the database port.
-    ///
-    /// Args:
-    ///     port: Database port (default: 30015).
-    ///
-    /// Returns:
-    ///     Self for method chaining.
-    #[pyo3(text_signature = "(self, port)")]
-    fn port(mut slf: PyRefMut<'_, Self>, port: u16) -> PyRefMut<'_, Self> {
-        slf.spec.port = port;
-        slf
-    }
-
-    /// Set authentication credentials.
-    ///
-    /// Args:
-    ///     user: Database username.
-    ///     password: Database password.
-    ///
-    /// Returns:
-    ///     Self for method chaining.
-    #[pyo3(text_signature = "(self, user, password)")]
-    fn credentials<'py>(
-        mut slf: PyRefMut<'py, Self>,
-        user: &str,
-        password: &str,
-    ) -> PyRefMut<'py, Self> {
-        slf.spec.credentials = Some(Credentials {
-            user: user.to_string(),
-            password: password.to_string(),
-        });
-        slf
-    }
-
-    /// Set the database/tenant name.
-    ///
-    /// Args:
-    ///     name: Database or tenant name.
-    ///
-    /// Returns:
-    ///     Self for method chaining.
-    #[pyo3(text_signature = "(self, name)")]
-    fn database<'py>(mut slf: PyRefMut<'py, Self>, name: &str) -> PyRefMut<'py, Self> {
-        slf.spec.database = Some(name.to_string());
-        slf
-    }
-
-    /// Configure TLS for secure connection.
-    ///
-    /// Args:
-    ///     config: TLS configuration (use `TlsConfig` factory methods).
-    ///
-    /// Returns:
-    ///     Self for method chaining.
-    ///
-    /// Example:
-    ///     ```python
-    ///     builder.tls(TlsConfig.from_directory("/path/to/certs"))
-    ///     builder.tls(TlsConfig.with_system_roots())
-    ///     builder.tls(TlsConfig.insecure())  # Development only!
-    ///     ```
-    #[pyo3(text_signature = "(self, config)")]
-    fn tls(mut slf: PyRefMut<'_, Self>, config: PyTlsConfig) -> PyRefMut<'_, Self> {
-        slf.spec.tls = Some(config.mode);
-        slf
-    }
-
-    /// Apply connection configuration (`fetch_size`, timeouts, etc.).
-    ///
-    /// Args:
-    ///     config: Connection configuration.
-    ///
-    /// Returns:
-    ///     Self for method chaining.
-    ///
-    /// Example:
-    ///     ```python
-    ///     config = ConnectionConfig(fetch_size=50000, read_timeout=60.0)
-    ///     builder.config(config)
-    ///     ```
-    #[pyo3(text_signature = "(self, config)")]
-    fn config(mut slf: PyRefMut<'_, Self>, config: PyConnectionConfig) -> PyRefMut<'_, Self> {
-        slf.spec.config = Some(config);
-        slf
-    }
-
-    /// Set cursor holdability for transaction behavior.
-    ///
-    /// Controls whether result set cursors remain open after COMMIT or ROLLBACK.
-    ///
-    /// Args:
-    ///     holdability: Cursor holdability mode (see `CursorHoldability` enum).
-    ///
-    /// Returns:
-    ///     Self for method chaining.
-    ///
-    /// Example:
-    ///     ```python
-    ///     from pyhdb_rs import CursorHoldability
-    ///     builder.cursor_holdability(CursorHoldability.CommitAndRollback)
-    ///     ```
-    #[pyo3(text_signature = "(self, holdability)")]
-    fn cursor_holdability(
-        mut slf: PyRefMut<'_, Self>,
-        holdability: PyCursorHoldability,
-    ) -> PyRefMut<'_, Self> {
-        slf.spec.holdability = Some(holdability);
-        slf
-    }
-
-    /// Set the network group for HANA Scale-Out and HA deployments.
-    ///
-    /// Network groups allow routing connections to specific HANA nodes in
-    /// scale-out or high-availability configurations.
-    ///
-    /// Args:
-    ///     group: Network group name configured in HANA.
-    ///
-    /// Returns:
-    ///     Self for method chaining.
-    ///
-    /// Example:
-    ///     ```python
-    ///     # Route to specific network group for HA
-    ///     builder.network_group("analytics_group")
-    ///     ```
-    #[pyo3(text_signature = "(self, group)")]
-    fn network_group<'py>(mut slf: PyRefMut<'py, Self>, group: &str) -> PyRefMut<'py, Self> {
-        slf.spec.network_group = Some(group.to_string());
-        slf
-    }
-
-    /// Set application metadata for monitoring.
-    ///
-    /// All values are set on the connection after it's established.
-    /// Visible in SAP HANA `M_CONNECTIONS` system view.
-    ///
-    /// Args:
-    ///     name: Application name (required).
-    ///     version: Application version (optional).
-    ///     user: Application-level user (optional).
-    ///     source: Source location for debugging (optional).
-    ///
-    /// Returns:
-    ///     Self for method chaining.
-    ///
-    /// Example:
-    ///     ```python
-    ///     conn = (ConnectionBuilder()
-    ///         .host("hana.example.com")
-    ///         .credentials("SYSTEM", "password")
-    ///         .application("OrderService", version="2.0.0", user="alice")
-    ///         .build())
-    ///     ```
-    #[pyo3(signature = (name, version=None, user=None, source=None))]
-    fn application<'py>(
-        mut slf: PyRefMut<'py, Self>,
-        name: &str,
-        version: Option<&str>,
-        user: Option<&str>,
-        source: Option<&str>,
-    ) -> PyRefMut<'py, Self> {
-        slf.spec.application = ApplicationInfo {
-            name: Some(name.to_string()),
-            version: version.map(String::from),
-            user: user.map(String::from),
-            source: source.map(String::from),
-        };
-        slf
-    }
-
+builder_methods!(
+    PyConnectionBuilder,
+    "ConnectionBuilder",
     /// Build and connect synchronously.
     ///
     /// Returns:
@@ -332,13 +359,11 @@ impl PyConnectionBuilder {
     ///     ```
     #[pyo3(text_signature = "(self)")]
     fn build(&self, py: Python<'_>) -> PyResult<PyConnection> {
-        PyConnection::open(py, &self.spec)
+        let connection = PyConnection::open(py, &self.spec)?;
+        connection.set_autocommit(self.autocommit)?;
+        Ok(connection)
     }
-
-    fn __repr__(&self) -> String {
-        format!("ConnectionBuilder({})", describe(&self.spec))
-    }
-}
+);
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // AsyncConnectionBuilder (async feature only)
@@ -366,159 +391,9 @@ pub struct PyAsyncConnectionBuilder {
 }
 
 #[cfg(feature = "async")]
-impl Default for PyAsyncConnectionBuilder {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[cfg(feature = "async")]
-#[pymethods]
-impl PyAsyncConnectionBuilder {
-    /// Create a new async connection builder with default settings.
-    #[new]
-    pub fn new() -> Self {
-        Self {
-            spec: ConnectSpecBuilder::default(),
-            autocommit: true,
-        }
-    }
-
-    /// Create builder from a connection URL.
-    #[classmethod]
-    fn from_url(_cls: &Bound<'_, PyType>, url: &str) -> PyResult<Self> {
-        Ok(Self {
-            spec: ConnectSpecBuilder::from_url(url)?,
-            autocommit: true,
-        })
-    }
-
-    /// Set the database host.
-    #[pyo3(text_signature = "(self, hostname)")]
-    fn host<'py>(mut slf: PyRefMut<'py, Self>, hostname: &str) -> PyRefMut<'py, Self> {
-        slf.spec.host = Some(hostname.to_string());
-        slf
-    }
-
-    /// Set the database port.
-    #[pyo3(text_signature = "(self, port)")]
-    fn port(mut slf: PyRefMut<'_, Self>, port: u16) -> PyRefMut<'_, Self> {
-        slf.spec.port = port;
-        slf
-    }
-
-    /// Set authentication credentials.
-    #[pyo3(text_signature = "(self, user, password)")]
-    fn credentials<'py>(
-        mut slf: PyRefMut<'py, Self>,
-        user: &str,
-        password: &str,
-    ) -> PyRefMut<'py, Self> {
-        slf.spec.credentials = Some(Credentials {
-            user: user.to_string(),
-            password: password.to_string(),
-        });
-        slf
-    }
-
-    /// Set the database/tenant name.
-    #[pyo3(text_signature = "(self, name)")]
-    fn database<'py>(mut slf: PyRefMut<'py, Self>, name: &str) -> PyRefMut<'py, Self> {
-        slf.spec.database = Some(name.to_string());
-        slf
-    }
-
-    /// Configure TLS for secure connection.
-    #[pyo3(text_signature = "(self, config)")]
-    fn tls(mut slf: PyRefMut<'_, Self>, config: PyTlsConfig) -> PyRefMut<'_, Self> {
-        slf.spec.tls = Some(config.mode);
-        slf
-    }
-
-    /// Apply connection configuration.
-    #[pyo3(text_signature = "(self, config)")]
-    fn config(mut slf: PyRefMut<'_, Self>, config: PyConnectionConfig) -> PyRefMut<'_, Self> {
-        slf.spec.config = Some(config);
-        slf
-    }
-
-    /// Set auto-commit mode (default: True).
-    #[pyo3(text_signature = "(self, enabled)")]
-    fn autocommit(mut slf: PyRefMut<'_, Self>, enabled: bool) -> PyRefMut<'_, Self> {
-        slf.autocommit = enabled;
-        slf
-    }
-
-    /// Set cursor holdability for transaction behavior.
-    ///
-    /// Controls whether result set cursors remain open after COMMIT or ROLLBACK.
-    ///
-    /// Args:
-    ///     holdability: Cursor holdability mode (see `CursorHoldability` enum).
-    ///
-    /// Returns:
-    ///     Self for method chaining.
-    #[pyo3(text_signature = "(self, holdability)")]
-    fn cursor_holdability(
-        mut slf: PyRefMut<'_, Self>,
-        holdability: PyCursorHoldability,
-    ) -> PyRefMut<'_, Self> {
-        slf.spec.holdability = Some(holdability);
-        slf
-    }
-
-    /// Set the network group for HANA Scale-Out and HA deployments.
-    ///
-    /// Args:
-    ///     group: Network group name configured in HANA.
-    ///
-    /// Returns:
-    ///     Self for method chaining.
-    #[pyo3(text_signature = "(self, group)")]
-    fn network_group<'py>(mut slf: PyRefMut<'py, Self>, group: &str) -> PyRefMut<'py, Self> {
-        slf.spec.network_group = Some(group.to_string());
-        slf
-    }
-
-    /// Set application metadata for monitoring.
-    ///
-    /// All values are set on the connection after it's established.
-    /// Visible in SAP HANA `M_CONNECTIONS` system view.
-    ///
-    /// Args:
-    ///     name: Application name (required).
-    ///     version: Application version (optional).
-    ///     user: Application-level user (optional).
-    ///     source: Source location for debugging (optional).
-    ///
-    /// Returns:
-    ///     Self for method chaining.
-    ///
-    /// Example:
-    ///     ```python
-    ///     conn = await (AsyncConnectionBuilder()
-    ///         .host("hana.example.com")
-    ///         .credentials("SYSTEM", "password")
-    ///         .application("OrderService", version="2.0.0", user="alice")
-    ///         .build())
-    ///     ```
-    #[pyo3(signature = (name, version=None, user=None, source=None))]
-    fn application<'py>(
-        mut slf: PyRefMut<'py, Self>,
-        name: &str,
-        version: Option<&str>,
-        user: Option<&str>,
-        source: Option<&str>,
-    ) -> PyRefMut<'py, Self> {
-        slf.spec.application = ApplicationInfo {
-            name: Some(name.to_string()),
-            version: version.map(String::from),
-            user: user.map(String::from),
-            source: source.map(String::from),
-        };
-        slf
-    }
-
+builder_methods!(
+    PyAsyncConnectionBuilder,
+    "AsyncConnectionBuilder",
     /// Build and connect asynchronously.
     ///
     /// Returns:
@@ -539,15 +414,7 @@ impl PyAsyncConnectionBuilder {
             Ok(AsyncPyConnection::new(session))
         })
     }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "AsyncConnectionBuilder({}, autocommit={})",
-            describe(&self.spec),
-            self.autocommit
-        )
-    }
-}
+);
 
 #[cfg(test)]
 mod tests {
@@ -568,7 +435,10 @@ mod tests {
 
     #[test]
     fn builder_repr_and_debug_hide_the_password() {
-        let builder = PyConnectionBuilder { spec: configured() };
+        let builder = PyConnectionBuilder {
+            spec: configured(),
+            autocommit: true,
+        };
         assert!(builder.__repr__().contains("localhost"));
         assert!(!builder.__repr__().contains("secret"));
         assert!(!format!("{builder:?}").contains("secret"));

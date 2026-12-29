@@ -12,32 +12,18 @@
 //!
 //! Wrap any cache with [`TracedCache`] to add tracing spans and logging.
 //!
-//! # Per-User Cache Isolation
+//! # Who shares an entry
 //!
-//! When the `auth` feature is enabled, query result caches include user context
-//! in cache keys. This ensures:
+//! The [`CacheScope`] of a key says whose data an entry holds, and keys of different scopes
+//! never match.
 //!
-//! - **User A cannot read User B's cached query results**
-//! - **Cache poisoning by malicious user affects only their own cache entries**
-//! - **Non-HTTP transports (stdio) use `_system` user for backward compatibility**
-//!
-//! The `execute_sql` tool automatically extracts `user_id` from MCP `RequestContext`
-//! via `auth::extract_user_id()`. For schema metadata (table lists, column definitions),
-//! user context is not included since this data is typically the same for all users.
+//! - With JWT authentication of the server (features `auth` and `http`), every entry, catalog data
+//!   included, is scoped to the subject, its access level and its tenant schema.
+//! - Without it, catalog data is [`CacheScope::Shared`]. `execute_sql` results are scoped to the
+//!   user that an embedding application authenticates (feature `auth`), to `_system` when there is
+//!   none, and are shared without that feature.
 //!
 //! # Deployment Considerations
-//!
-//! ## Multi-User HTTP Deployment
-//!
-//! With `auth` + `http` + `cache` features enabled, each authenticated user
-//! gets isolated cache entries. Same SQL query from different users produces
-//! different cache keys due to `user_id` being hashed into the key.
-//!
-//! ## Single-User Deployment (stdio)
-//!
-//! For stdio transport or when auth is disabled, all queries use `_system`
-//! as `user_id`. This is safe for single-user MCP scenarios (personal AI assistant,
-//! service account) and recommended for performance.
 //!
 //! ## Schema Staleness
 //!
@@ -56,14 +42,16 @@ mod traced;
 
 use std::sync::Arc;
 
-pub use config::{CacheBackend, CacheConfig, CacheTtlConfig, DEFAULT_MAX_VALUE_SIZE};
+pub use config::{
+    CacheBackend, CacheConfig, CacheTtlConfig, DEFAULT_MAX_TOTAL_BYTES, DEFAULT_MAX_VALUE_SIZE,
+};
 pub use error::{CacheError, CacheResult};
-pub use key::{CacheKey, CacheNamespace};
+pub use key::{CacheEntry, CacheKey, CacheNamespace, CacheScope};
 #[cfg(feature = "cache")]
 #[cfg_attr(docsrs, doc(cfg(feature = "cache")))]
 pub use memory::InMemoryCache;
 pub use noop::NoopCache;
-pub use provider::{CacheEntryMeta, CacheProvider, CacheStats};
+pub use provider::CacheProvider;
 pub use traced::TracedCache;
 
 /// Create a cache provider based on configuration
@@ -84,7 +72,8 @@ pub fn create_cache(config: &CacheConfig) -> Arc<dyn CacheProvider> {
         CacheBackend::Memory => {
             let mut cache = InMemoryCache::new()
                 .with_default_ttl(config.ttl.default)
-                .with_max_value_size(config.max_value_size);
+                .with_max_value_size(config.max_value_size)
+                .with_max_total_bytes(config.max_total_bytes);
 
             if let Some(max) = config.max_entries {
                 cache = cache.with_max_entries(max);
@@ -99,72 +88,44 @@ pub fn create_cache(config: &CacheConfig) -> Arc<dyn CacheProvider> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_create_cache_disabled() {
-        let config = CacheConfig {
-            enabled: false,
+    fn enabled(backend: CacheBackend) -> CacheConfig {
+        CacheConfig {
+            enabled: true,
+            backend,
             ..Default::default()
-        };
-        let _ = create_cache(&config);
+        }
     }
 
-    #[test]
-    fn test_create_cache_noop() {
-        let config = CacheConfig {
-            enabled: true,
-            backend: CacheBackend::Noop,
-            ..Default::default()
-        };
-        let _ = create_cache(&config);
-    }
-
-    #[test]
-    #[cfg(feature = "cache")]
-    fn test_create_cache_memory() {
-        let config = CacheConfig {
-            enabled: true,
-            backend: CacheBackend::Memory,
-            ..Default::default()
-        };
-        let _ = create_cache(&config);
-    }
-
-    #[tokio::test]
-    #[cfg(feature = "cache")]
-    async fn test_create_cache_memory_functional() {
-        let config = CacheConfig {
-            enabled: true,
-            backend: CacheBackend::Memory,
-            max_entries: Some(100),
-            ..Default::default()
-        };
-        let cache = create_cache(&config);
-        let key = CacheKey::table_schema(Some("test"), "users");
-
+    async fn keeps_values(config: &CacheConfig) -> bool {
+        let cache = create_cache(config);
+        let key = key::tests::table("users");
         cache.set(&key, b"test data", None).await.unwrap();
-        let result = cache.get(&key).await.unwrap();
+        cache.get(&key).await.unwrap().is_some()
+    }
 
-        assert!(result.is_some());
+    #[tokio::test]
+    async fn disabled_and_noop_caches_keep_nothing() {
+        assert!(!keeps_values(&CacheConfig::default()).await);
+        assert!(!keeps_values(&enabled(CacheBackend::Noop)).await);
     }
 
     #[tokio::test]
     #[cfg(feature = "cache")]
-    async fn test_create_cache_memory_with_custom_max_value_size() {
-        let config = CacheConfig {
-            enabled: true,
-            backend: CacheBackend::Memory,
-            max_value_size: 100,
-            ..Default::default()
-        };
-        let cache = create_cache(&config);
-        let key = CacheKey::table_schema(Some("test"), "users");
-
-        let small_value = vec![0u8; 50];
-        cache.set(&key, &small_value, None).await.unwrap();
-        assert!(cache.get(&key).await.unwrap().is_some());
-
-        let large_value = vec![0u8; 200];
-        let result = cache.set(&key, &large_value, None).await;
-        assert!(result.is_err());
+    async fn memory_cache_keeps_values_within_its_limits() {
+        let mut config = enabled(CacheBackend::Memory);
+        assert!(keeps_values(&config).await);
+        let limits: [fn(&mut CacheConfig); 2] =
+            [|c| c.max_value_size = 3, |c| c.max_total_bytes = 3];
+        for limit in limits {
+            config = enabled(CacheBackend::Memory);
+            limit(&mut config);
+            let cache = create_cache(&config);
+            assert!(
+                cache
+                    .set(&key::tests::table("t"), b"data", None)
+                    .await
+                    .is_err()
+            );
+        }
     }
 }

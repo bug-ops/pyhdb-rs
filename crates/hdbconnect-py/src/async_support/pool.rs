@@ -38,6 +38,7 @@
 //!     .build())
 //! ```
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -58,7 +59,7 @@ use crate::tls::PyTlsConfig;
 use crate::types::prepared_cache::DEFAULT_CACHE_CAPACITY;
 use crate::utils::VALIDATION_QUERY;
 
-const DEFAULT_MAX_SIZE: usize = 10;
+const DEFAULT_MAX_SIZE: NonZeroUsize = NonZeroUsize::new(10).unwrap();
 const DEFAULT_CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Pool configuration parameters.
@@ -75,7 +76,7 @@ pub struct PoolConfig {
 impl Default for PoolConfig {
     fn default() -> Self {
         Self {
-            max_size: DEFAULT_MAX_SIZE,
+            max_size: DEFAULT_MAX_SIZE.get(),
             connection_timeout: DEFAULT_CONNECTION_TIMEOUT,
             max_cached_statements: DEFAULT_CACHE_CAPACITY,
         }
@@ -371,7 +372,7 @@ impl PyConnectionPool {
 #[derive(Clone)]
 pub struct PyConnectionPoolBuilder {
     url: Option<String>,
-    max_size: usize,
+    max_size: NonZeroUsize,
     connection_timeout: Duration,
     config: Option<PyConnectionConfig>,
     tls_config: Option<PyTlsConfig>,
@@ -447,10 +448,14 @@ impl PyConnectionPoolBuilder {
     ///
     /// Returns:
     ///     Self for method chaining.
+    ///
+    /// Raises:
+    ///     `ProgrammingError`: If `size` is 0
     #[pyo3(text_signature = "(self, size)")]
-    fn max_size(mut slf: PyRefMut<'_, Self>, size: usize) -> PyRefMut<'_, Self> {
-        slf.max_size = size;
-        slf
+    fn max_size(mut slf: PyRefMut<'_, Self>, size: usize) -> PyResult<PyRefMut<'_, Self>> {
+        slf.max_size = NonZeroUsize::new(size)
+            .ok_or_else(|| PyHdbError::programming("max_size must be > 0"))?;
+        Ok(slf)
     }
 
     /// Set the deadline of one acquisition: waiting, connecting and resetting.
@@ -553,7 +558,7 @@ impl PyConnectionPoolBuilder {
         let pool = Pool::builder(HanaConnectionManager {
             spec: spec.build()?,
         })
-        .max_size(self.max_size)
+        .max_size(self.max_size.get())
         .build()
         .map_err(|e| PyHdbError::operational(e.to_string()))?;
 
@@ -1077,7 +1082,7 @@ mod tests {
     fn test_pool_builder_new() {
         let builder = PyConnectionPoolBuilder::new();
         assert!(builder.url.is_none());
-        assert_eq!(builder.max_size, 10);
+        assert_eq!(builder.max_size, DEFAULT_MAX_SIZE);
         assert_eq!(builder.connection_timeout, Duration::from_secs(30));
         assert!(builder.config.is_none());
         assert!(builder.tls_config.is_none());
@@ -1088,7 +1093,7 @@ mod tests {
     fn test_pool_builder_default() {
         let builder = PyConnectionPoolBuilder::default();
         assert!(builder.url.is_none());
-        assert_eq!(builder.max_size, 10);
+        assert_eq!(builder.max_size, DEFAULT_MAX_SIZE);
     }
 
     #[test]

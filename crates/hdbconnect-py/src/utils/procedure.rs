@@ -1,21 +1,10 @@
 //! Procedure names and `CALL` statements, shared by the sync and async cursors.
 
+use hdbconnect_arrow::Identifier;
 use pyo3::prelude::*;
 
 use crate::error::PyHdbError;
 use crate::types::params::ParameterRow;
-
-/// Longest identifier HANA accepts.
-const MAX_IDENTIFIER_LENGTH: usize = 127;
-
-/// Same rules as the identifiers of the MCP server.
-fn is_identifier(part: &str) -> bool {
-    part.len() <= MAX_IDENTIFIER_LENGTH
-        && part.chars().next().is_some_and(|c| !c.is_ascii_digit())
-        && part
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '#'))
-}
 
 /// The statement and bound values of a `callproc`.
 pub fn procedure_call(
@@ -29,6 +18,7 @@ pub fn procedure_call(
 
 /// Build `CALL name(?, ..)` for a `procedure` or `schema.procedure` name.
 fn call_statement(name: &str, parameter_count: usize) -> Result<String, PyHdbError> {
+    let is_identifier = |part: &str| part.parse::<Identifier>().is_ok();
     let mut parts = name.splitn(3, '.');
     let valid = parts.next().is_some_and(is_identifier)
         && parts.next().is_none_or(is_identifier)
@@ -56,7 +46,7 @@ mod tests {
 
     #[test]
     fn rejects_anything_else() {
-        let long = "A".repeat(MAX_IDENTIFIER_LENGTH + 1);
+        let long = "A".repeat(Identifier::MAX_LENGTH + 1);
         let names = [
             "",
             "P;DROP TABLE",

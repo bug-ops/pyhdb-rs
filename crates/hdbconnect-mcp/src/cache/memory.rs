@@ -1,66 +1,101 @@
 //! In-memory cache implementation with TTL support
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use parking_lot::RwLock;
+use lru::LruCache;
+use parking_lot::Mutex;
 
-use super::config::DEFAULT_MAX_VALUE_SIZE;
+use super::config::{DEFAULT_MAX_TOTAL_BYTES, DEFAULT_MAX_VALUE_SIZE};
 use super::error::{CacheError, CacheResult};
 use super::key::CacheKey;
-use super::provider::{CacheEntryMeta, CacheProvider, CacheStats};
+use super::provider::CacheProvider;
 
-/// Cache entry with value and expiration
-struct CacheEntry {
+struct Stored {
     value: Vec<u8>,
     expires_at: Option<Instant>,
 }
 
-impl CacheEntry {
-    fn is_expired(&self) -> bool {
-        self.expires_at.is_some_and(|exp| Instant::now() > exp)
-    }
-
-    fn ttl_remaining(&self) -> Option<Duration> {
-        self.expires_at.and_then(|exp| {
-            let now = Instant::now();
-            if now < exp { Some(exp - now) } else { None }
-        })
+impl Stored {
+    fn is_expired(&self, now: Instant) -> bool {
+        self.expires_at.is_some_and(|expiry| expiry <= now)
     }
 }
 
-/// In-memory cache stats (internal)
-#[derive(Default)]
-struct InMemoryStats {
-    hits: u64,
-    misses: u64,
-    sets: u64,
-    deletes: u64,
+struct Store {
+    entries: LruCache<CacheKey, Stored>,
+    /// Key text and value bytes of all entries.
+    bytes: usize,
 }
+
+impl Store {
+    fn remove(&mut self, key: &CacheKey) -> bool {
+        let Some(stored) = self.entries.pop(key) else {
+            return false;
+        };
+        self.bytes -= key.text_len() + stored.value.len();
+        true
+    }
+
+    /// Evict until one more entry of `size` bytes fits: expired ones first, then the least
+    /// recently used. `false` if it cannot fit at all.
+    fn make_room(&mut self, size: usize, max_entries: usize, max_bytes: usize) -> bool {
+        let fits = |store: &Self| {
+            store.entries.len() < max_entries && store.bytes.saturating_add(size) <= max_bytes
+        };
+        if fits(self) {
+            return true;
+        }
+        let now = Instant::now();
+        let expired: Vec<CacheKey> = self
+            .entries
+            .iter()
+            .filter(|(_, stored)| stored.is_expired(now))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in &expired {
+            self.remove(key);
+            record_eviction(key);
+        }
+        while !fits(self) {
+            let Some((key, stored)) = self.entries.pop_lru() else {
+                return false;
+            };
+            self.bytes -= key.text_len() + stored.value.len();
+            record_eviction(&key);
+        }
+        true
+    }
+}
+
+#[cfg(feature = "metrics")]
+fn record_eviction(key: &CacheKey) {
+    crate::observability::record_cache_eviction(key.namespace().as_str());
+}
+
+#[cfg(not(feature = "metrics"))]
+const fn record_eviction(_: &CacheKey) {}
+
+#[cfg(feature = "metrics")]
+fn record_size(store: &Store) {
+    crate::observability::set_cache_size("memory", store.entries.len() as u64);
+}
+
+#[cfg(not(feature = "metrics"))]
+const fn record_size(_: &Store) {}
 
 /// Thread-safe in-memory cache with TTL support
 ///
-/// # Stats Behavior
-///
-/// Statistics (hits, misses, sets, deletes) are updated after the primary operation
-/// completes and the lock is released. This means stats may be slightly stale during
-/// concurrent access but is acceptable for cache metrics where eventual consistency
-/// is sufficient.
-///
-/// # Eviction Behavior
-///
-/// When `max_entries` is reached, the cache evicts an arbitrary entry (the first
-/// one returned by `HashMap` iteration). This is NOT true FIFO/LRU eviction because
-/// `HashMap` does not preserve insertion order. For predictable eviction order,
-/// consider using `IndexMap` or tracking insertion times separately.
+/// The key and value bytes of all entries stay within
+/// [`with_max_total_bytes`](Self::with_max_total_bytes). To make room, expired entries are
+/// evicted first and then the least recently used ones. Clones share their entries.
 #[derive(Clone)]
 pub struct InMemoryCache {
-    store: Arc<RwLock<HashMap<String, CacheEntry>>>,
-    stats: Arc<RwLock<InMemoryStats>>,
+    store: Arc<Mutex<Store>>,
     max_entries: Option<usize>,
     max_value_size: usize,
+    max_total_bytes: usize,
     default_ttl: Option<Duration>,
 }
 
@@ -69,21 +104,25 @@ impl std::fmt::Debug for InMemoryCache {
         f.debug_struct("InMemoryCache")
             .field("max_entries", &self.max_entries)
             .field("max_value_size", &self.max_value_size)
+            .field("max_total_bytes", &self.max_total_bytes)
             .field("default_ttl", &self.default_ttl)
-            .field("entry_count", &self.store.read().len())
+            .field("entry_count", &self.store.lock().entries.len())
             .finish_non_exhaustive()
     }
 }
 
 impl InMemoryCache {
-    /// An unbounded cache without default expiry.
+    /// A cache without default expiry, limited to [`DEFAULT_MAX_TOTAL_BYTES`].
     #[must_use]
     pub fn new() -> Self {
         Self {
-            store: Arc::new(RwLock::new(HashMap::new())),
-            stats: Arc::new(RwLock::new(InMemoryStats::default())),
+            store: Arc::new(Mutex::new(Store {
+                entries: LruCache::unbounded(),
+                bytes: 0,
+            })),
             max_entries: None,
             max_value_size: DEFAULT_MAX_VALUE_SIZE,
+            max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
             default_ttl: None,
         }
     }
@@ -102,17 +141,18 @@ impl InMemoryCache {
         self
     }
 
+    /// Keep the key and value bytes of all entries within `max`.
+    #[must_use]
+    pub const fn with_max_total_bytes(mut self, max: usize) -> Self {
+        self.max_total_bytes = max;
+        self
+    }
+
     /// Expire entries without their own TTL after `ttl`.
     #[must_use]
     pub const fn with_default_ttl(mut self, ttl: Duration) -> Self {
         self.default_ttl = Some(ttl);
         self
-    }
-
-    /// Remove expired entries (call periodically or on access)
-    fn cleanup_expired(&self) {
-        let mut store = self.store.write();
-        store.retain(|_, entry| !entry.is_expired());
     }
 }
 
@@ -125,25 +165,17 @@ impl Default for InMemoryCache {
 #[async_trait]
 impl CacheProvider for InMemoryCache {
     async fn get(&self, key: &CacheKey) -> CacheResult<Option<Vec<u8>>> {
-        let key_str = key.to_key_string();
-        let store = self.store.read();
-
-        if let Some(entry) = store.get(&key_str) {
-            if entry.is_expired() {
-                self.stats.write().misses += 1;
-                drop(store);
-                self.cleanup_expired();
-                return Ok(None);
-            }
-            let value = entry.value.clone();
-            drop(store);
-            self.stats.write().hits += 1;
-            Ok(Some(value))
-        } else {
-            drop(store);
-            self.stats.write().misses += 1;
-            Ok(None)
+        let mut store = self.store.lock();
+        let found = store
+            .entries
+            .get(key)
+            .map(|stored| (!stored.is_expired(Instant::now())).then(|| stored.value.clone()));
+        if matches!(found, Some(None)) {
+            store.remove(key);
+            record_size(&store);
         }
+        drop(store);
+        Ok(found.flatten())
     }
 
     async fn set(&self, key: &CacheKey, value: &[u8], ttl: Option<Duration>) -> CacheResult<()> {
@@ -153,382 +185,126 @@ impl CacheProvider for InMemoryCache {
                 max: self.max_value_size,
             });
         }
+        let size = key.text_len() + value.len();
+        if size > self.max_total_bytes {
+            return Err(CacheError::ValueTooLarge {
+                size,
+                max: self.max_total_bytes,
+            });
+        }
 
-        let key_str = key.to_key_string();
-        let effective_ttl = ttl.or(self.default_ttl);
-
-        let entry = CacheEntry {
+        let stored = Stored {
             value: value.to_vec(),
-            expires_at: effective_ttl.map(|d| Instant::now() + d),
+            expires_at: ttl.or(self.default_ttl).map(|ttl| Instant::now() + ttl),
         };
 
-        let mut store = self.store.write();
-
-        // Evict if over limit (arbitrary eviction due to HashMap iteration order)
-        if let Some(max) = self.max_entries
-            && store.len() >= max
-            && !store.contains_key(&key_str)
-            && let Some(oldest_key) = store.keys().next().cloned()
-        {
-            store.remove(&oldest_key);
+        let mut store = self.store.lock();
+        store.remove(key);
+        let max_entries = self.max_entries.unwrap_or(usize::MAX);
+        if store.make_room(size, max_entries, self.max_total_bytes) {
+            store.entries.put(key.clone(), stored);
+            store.bytes += size;
         }
-
-        store.insert(key_str, entry);
+        record_size(&store);
         drop(store);
 
-        self.stats.write().sets += 1;
-
         Ok(())
-    }
-
-    async fn delete(&self, key: &CacheKey) -> CacheResult<bool> {
-        let key_str = key.to_key_string();
-        let removed = self.store.write().remove(&key_str).is_some();
-
-        if removed {
-            self.stats.write().deletes += 1;
-        }
-
-        Ok(removed)
-    }
-
-    async fn exists(&self, key: &CacheKey) -> CacheResult<bool> {
-        let key_str = key.to_key_string();
-        let store = self.store.read();
-
-        Ok(store.get(&key_str).is_some_and(|e| !e.is_expired()))
-    }
-
-    async fn delete_by_prefix(&self, prefix: &str) -> CacheResult<u64> {
-        let deleted = self
-            .store
-            .write()
-            .extract_if(|k, _| k.starts_with(prefix))
-            .count() as u64;
-
-        if deleted > 0 {
-            self.stats.write().deletes += deleted;
-        }
-
-        Ok(deleted)
-    }
-
-    async fn metadata(&self, key: &CacheKey) -> CacheResult<Option<CacheEntryMeta>> {
-        let key_str = key.to_key_string();
-        let store = self.store.read();
-
-        Ok(store.get(&key_str).and_then(|entry| {
-            if entry.is_expired() {
-                None
-            } else {
-                Some(CacheEntryMeta {
-                    size_bytes: Some(entry.value.len()),
-                    ttl_remaining: entry.ttl_remaining(),
-                    compressed: false,
-                })
-            }
-        }))
-    }
-
-    async fn clear(&self) -> CacheResult<()> {
-        self.store.write().clear();
-        Ok(())
-    }
-
-    async fn health_check(&self) -> CacheResult<()> {
-        Ok(())
-    }
-
-    async fn stats(&self) -> CacheStats {
-        let stats = self.stats.read();
-        let store = self.store.read();
-
-        let size_bytes: u64 = store
-            .values()
-            .filter(|e| !e.is_expired())
-            .map(|e| e.value.len() as u64)
-            .sum();
-
-        let entry_count = store.values().filter(|e| !e.is_expired()).count() as u64;
-        drop(store);
-
-        CacheStats {
-            hits: stats.hits,
-            misses: stats.misses,
-            sets: stats.sets,
-            deletes: stats.deletes,
-            errors: 0,
-            size_bytes: Some(size_bytes),
-            entry_count: Some(entry_count),
-        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::key::tests::table;
     use super::*;
+
+    async fn holds(cache: &InMemoryCache, name: &str) -> bool {
+        cache.get(&table(name)).await.unwrap().is_some()
+    }
+
+    async fn put(cache: &InMemoryCache, name: &str, ttl: Option<Duration>) {
+        cache.set(&table(name), b"data", ttl).await.unwrap();
+    }
 
     #[tokio::test]
     async fn test_basic_set_get() {
         let cache = InMemoryCache::new();
-        let key = CacheKey::table_schema(Some("test"), "users");
-
-        cache.set(&key, b"test data", None).await.unwrap();
-        let result = cache.get(&key).await.unwrap();
-
-        assert_eq!(result, Some(b"test data".to_vec()));
+        assert!(!holds(&cache, "users").await);
+        put(&cache, "users", None).await;
+        assert_eq!(
+            cache.get(&table("users")).await.unwrap(),
+            Some(b"data".to_vec())
+        );
     }
 
     #[tokio::test]
-    async fn test_get_nonexistent_key() {
-        let cache = InMemoryCache::new();
-        let key = CacheKey::table_schema(Some("test"), "users");
-        let result = cache.get(&key).await.unwrap();
-
-        assert!(result.is_none());
-    }
-
-    #[tokio::test]
-    async fn test_delete_existing_key() {
-        let cache = InMemoryCache::new();
-        let key = CacheKey::table_schema(Some("test"), "users");
-
-        cache.set(&key, b"test data", None).await.unwrap();
-        let deleted = cache.delete(&key).await.unwrap();
-
-        assert!(deleted);
-        assert!(cache.get(&key).await.unwrap().is_none());
-    }
-
-    #[tokio::test]
-    async fn test_delete_nonexistent_key() {
-        let cache = InMemoryCache::new();
-        let key = CacheKey::table_schema(Some("test"), "users");
-        let deleted = cache.delete(&key).await.unwrap();
-
-        assert!(!deleted);
-    }
-
-    #[tokio::test]
-    async fn test_exists() {
-        let cache = InMemoryCache::new();
-        let key = CacheKey::table_schema(Some("test"), "users");
-
-        assert!(!cache.exists(&key).await.unwrap());
-
-        cache.set(&key, b"test data", None).await.unwrap();
-
-        assert!(cache.exists(&key).await.unwrap());
-    }
-
-    #[tokio::test]
-    async fn test_ttl_expiry() {
-        let cache = InMemoryCache::new();
-        let key = CacheKey::table_schema(Some("test"), "users");
-
-        cache
-            .set(&key, b"test data", Some(Duration::from_millis(10)))
-            .await
-            .unwrap();
-
-        assert!(cache.get(&key).await.unwrap().is_some());
-
-        tokio::time::sleep(Duration::from_millis(20)).await;
-
-        assert!(cache.get(&key).await.unwrap().is_none());
-    }
-
-    #[tokio::test]
-    async fn test_default_ttl() {
+    async fn entries_expire_after_their_ttl_or_the_default_one() {
         let cache = InMemoryCache::new().with_default_ttl(Duration::from_millis(10));
-        let key = CacheKey::table_schema(Some("test"), "users");
-
-        cache.set(&key, b"test data", None).await.unwrap();
-
+        put(&cache, "default", None).await;
+        put(&cache, "own", Some(Duration::from_mins(1))).await;
         tokio::time::sleep(Duration::from_millis(20)).await;
-
-        assert!(cache.get(&key).await.unwrap().is_none());
+        assert!(!holds(&cache, "default").await);
+        assert!(holds(&cache, "own").await);
     }
 
     #[tokio::test]
-    async fn test_explicit_ttl_overrides_default() {
-        let cache = InMemoryCache::new().with_default_ttl(Duration::from_millis(10));
-        let key = CacheKey::table_schema(Some("test"), "users");
-
-        cache
-            .set(&key, b"test data", Some(Duration::from_mins(1)))
-            .await
-            .unwrap();
-
-        tokio::time::sleep(Duration::from_millis(20)).await;
-
-        assert!(cache.get(&key).await.unwrap().is_some());
-    }
-
-    #[tokio::test]
-    async fn test_max_entries_eviction() {
+    async fn the_least_recently_used_entry_is_evicted() {
         let cache = InMemoryCache::new().with_max_entries(2);
-
-        let key1 = CacheKey::table_schema(Some("test"), "t1");
-        let key2 = CacheKey::table_schema(Some("test"), "t2");
-        let key3 = CacheKey::table_schema(Some("test"), "t3");
-
-        cache.set(&key1, b"data1", None).await.unwrap();
-        cache.set(&key2, b"data2", None).await.unwrap();
-        cache.set(&key3, b"data3", None).await.unwrap();
-
-        let stats = cache.stats().await;
-        assert_eq!(stats.entry_count, Some(2));
+        put(&cache, "t1", None).await;
+        put(&cache, "t2", None).await;
+        assert!(holds(&cache, "t1").await);
+        put(&cache, "t3", None).await;
+        assert!(holds(&cache, "t1").await);
+        assert!(!holds(&cache, "t2").await);
+        assert!(holds(&cache, "t3").await);
     }
 
     #[tokio::test]
-    async fn test_delete_by_prefix() {
-        let cache = InMemoryCache::new();
-
-        let key1 = CacheKey::table_schema(Some("test"), "t1");
-        let key2 = CacheKey::table_schema(Some("test"), "t2");
-        let key3 = CacheKey::procedure_schema(Some("test"), "p1");
-
-        cache.set(&key1, b"data1", None).await.unwrap();
-        cache.set(&key2, b"data2", None).await.unwrap();
-        cache.set(&key3, b"data3", None).await.unwrap();
-
-        let deleted = cache.delete_by_prefix("tbl_schema").await.unwrap();
-
-        assert_eq!(deleted, 2);
-        assert!(cache.get(&key1).await.unwrap().is_none());
-        assert!(cache.get(&key2).await.unwrap().is_none());
-        assert!(cache.get(&key3).await.unwrap().is_some());
-    }
-
-    #[tokio::test]
-    async fn test_metadata() {
-        let cache = InMemoryCache::new();
-        let key = CacheKey::table_schema(Some("test"), "users");
-
-        cache
-            .set(&key, b"test data", Some(Duration::from_mins(1)))
-            .await
-            .unwrap();
-
-        let meta = cache.metadata(&key).await.unwrap().unwrap();
-
-        assert_eq!(meta.size_bytes, Some(9));
-        assert!(meta.ttl_remaining.is_some());
-        assert!(!meta.compressed);
-    }
-
-    #[tokio::test]
-    async fn test_metadata_nonexistent() {
-        let cache = InMemoryCache::new();
-        let key = CacheKey::table_schema(Some("test"), "users");
-
-        let meta = cache.metadata(&key).await.unwrap();
-        assert!(meta.is_none());
-    }
-
-    #[tokio::test]
-    async fn test_clear() {
-        let cache = InMemoryCache::new();
-
-        let key1 = CacheKey::table_schema(Some("test"), "t1");
-        let key2 = CacheKey::table_schema(Some("test"), "t2");
-
-        cache.set(&key1, b"data1", None).await.unwrap();
-        cache.set(&key2, b"data2", None).await.unwrap();
-
-        cache.clear().await.unwrap();
-
-        let stats = cache.stats().await;
-        assert_eq!(stats.entry_count, Some(0));
-    }
-
-    #[tokio::test]
-    async fn test_health_check() {
-        let cache = InMemoryCache::new();
-        let result = cache.health_check().await;
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_stats_accuracy() {
-        let cache = InMemoryCache::new();
-        let key = CacheKey::table_schema(Some("test"), "users");
-
-        cache.get(&key).await.unwrap();
-        cache.set(&key, b"test", None).await.unwrap();
-        cache.get(&key).await.unwrap();
-        cache.delete(&key).await.unwrap();
-
-        let stats = cache.stats().await;
-        assert_eq!(stats.hits, 1);
-        assert_eq!(stats.misses, 1);
-        assert_eq!(stats.sets, 1);
-        assert_eq!(stats.deletes, 1);
-    }
-
-    #[tokio::test]
-    async fn test_clone_shares_state() {
-        let cache = InMemoryCache::new();
-        let key = CacheKey::table_schema(Some("test"), "users");
-
-        let cache_clone = cache.clone();
-        cache.set(&key, b"test data", None).await.unwrap();
-
-        let result = cache_clone.get(&key).await.unwrap();
-        assert_eq!(result, Some(b"test data".to_vec()));
-    }
-
-    #[tokio::test]
-    async fn test_expired_entry_not_in_exists() {
-        let cache = InMemoryCache::new();
-        let key = CacheKey::table_schema(Some("test"), "users");
-
-        cache
-            .set(&key, b"test", Some(Duration::from_millis(10)))
-            .await
-            .unwrap();
-
+    async fn expired_entries_are_evicted_before_live_ones() {
+        let cache = InMemoryCache::new().with_max_entries(2);
+        put(&cache, "t1", None).await;
+        put(&cache, "t2", Some(Duration::from_millis(10))).await;
         tokio::time::sleep(Duration::from_millis(20)).await;
-
-        assert!(!cache.exists(&key).await.unwrap());
+        put(&cache, "t3", None).await;
+        assert!(holds(&cache, "t1").await);
+        assert!(holds(&cache, "t3").await);
     }
 
     #[tokio::test]
-    async fn test_value_too_large_rejected() {
-        let cache = InMemoryCache::new().with_max_value_size(100);
-        let key = CacheKey::table_schema(Some("test"), "users");
-        let large_value = vec![0u8; 200];
-
-        let result = cache.set(&key, &large_value, None).await;
-        assert!(result.is_err());
-
-        match result.unwrap_err() {
-            CacheError::ValueTooLarge { size, max } => {
-                assert_eq!(size, 200);
-                assert_eq!(max, 100);
-            }
-            e @ CacheError::Connection(_) => panic!("Expected ValueTooLarge error, got: {e:?}"),
+    async fn keys_and_values_stay_within_the_total_limit() {
+        let entry = table("t1").text_len() + 4;
+        let cache = InMemoryCache::new().with_max_total_bytes(2 * entry);
+        for name in ["t1", "t2", "t3"] {
+            put(&cache, name, None).await;
+            assert!(cache.store.lock().bytes <= 2 * entry);
         }
+        assert!(!holds(&cache, "t1").await);
+
+        put(&cache, "t3", None).await;
+        assert_eq!(cache.store.lock().bytes, 2 * entry);
+
+        let too_large = vec![0; 2 * entry];
+        let result = cache.set(&table("t4"), &too_large, None).await;
+        assert!(matches!(result, Err(CacheError::ValueTooLarge { .. })));
+        assert!(holds(&cache, "t2").await);
     }
 
     #[tokio::test]
-    async fn test_value_at_limit_accepted() {
-        let cache = InMemoryCache::new().with_max_value_size(100);
-        let key = CacheKey::table_schema(Some("test"), "users");
-        let value = vec![0u8; 100];
-
-        let result = cache.set(&key, &value, None).await;
-        assert!(result.is_ok());
-
-        let retrieved = cache.get(&key).await.unwrap();
-        assert_eq!(retrieved, Some(value));
+    async fn a_value_over_the_size_limit_is_rejected() {
+        let cache = InMemoryCache::new().with_max_value_size(4);
+        put(&cache, "fits", None).await;
+        let result = cache.set(&table("large"), b"datum", None).await;
+        assert!(matches!(
+            result,
+            Err(CacheError::ValueTooLarge { size: 5, max: 4 })
+        ));
     }
 
     #[tokio::test]
-    async fn test_default_max_value_size() {
+    async fn clones_share_their_entries() {
         let cache = InMemoryCache::new();
-        assert_eq!(cache.max_value_size, DEFAULT_MAX_VALUE_SIZE);
+        let clone = cache.clone();
+        put(&cache, "users", None).await;
+        assert!(holds(&clone, "users").await);
     }
 
     #[test]

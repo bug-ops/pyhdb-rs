@@ -34,6 +34,10 @@ thiserror = { workspace = true }
 criterion = { workspace = true }
 proptest = { workspace = true }
 
+[[example]]
+name = "heap_profile"
+required-features = ["profiling", "test-utils"]
+
 [[bench]]
 name = "conversion"
 harness = false

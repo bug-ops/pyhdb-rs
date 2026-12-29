@@ -20,6 +20,7 @@ const DEFAULT_MAX_ROWS_PER_RESULT_SET: NonZeroU32 = NonZeroU32::new(1000).unwrap
 ///
 /// Consider using `require_confirmation=true` (default) to prompt users before procedure execution.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct ProcedureConfig {
     /// Allow stored procedure execution.
     ///
@@ -28,10 +29,10 @@ pub struct ProcedureConfig {
     pub allow_procedures: bool,
     /// Require user confirmation before procedure execution. Default: true
     pub require_confirmation: bool,
-    /// Maximum result sets to return (None = unlimited). Default: 10
-    pub max_result_sets: Option<NonZeroU32>,
-    /// Maximum rows per result set (None = unlimited). Default: 1000
-    pub max_rows_per_result_set: Option<NonZeroU32>,
+    /// Maximum result sets to return. Default: 10
+    pub max_result_sets: NonZeroU32,
+    /// Maximum rows per result set. Default: 1000
+    pub max_rows_per_result_set: NonZeroU32,
 }
 
 impl Default for ProcedureConfig {
@@ -47,8 +48,8 @@ impl ProcedureConfig {
         Self {
             allow_procedures: false,
             require_confirmation: true,
-            max_result_sets: Some(DEFAULT_MAX_RESULT_SETS),
-            max_rows_per_result_set: Some(DEFAULT_MAX_ROWS_PER_RESULT_SET),
+            max_result_sets: DEFAULT_MAX_RESULT_SETS,
+            max_rows_per_result_set: DEFAULT_MAX_ROWS_PER_RESULT_SET,
         }
     }
 }
@@ -62,8 +63,8 @@ mod tests {
         let config = ProcedureConfig::default();
         assert!(!config.allow_procedures);
         assert!(config.require_confirmation);
-        assert_eq!(config.max_result_sets, NonZeroU32::new(10));
-        assert_eq!(config.max_rows_per_result_set, NonZeroU32::new(1000));
+        assert_eq!(config.max_result_sets.get(), 10);
+        assert_eq!(config.max_rows_per_result_set.get(), 1000);
     }
 
     #[test]
@@ -71,8 +72,8 @@ mod tests {
         let config = ProcedureConfig::new();
         assert!(!config.allow_procedures);
         assert!(config.require_confirmation);
-        assert_eq!(config.max_result_sets, NonZeroU32::new(10));
-        assert_eq!(config.max_rows_per_result_set, NonZeroU32::new(1000));
+        assert_eq!(config.max_result_sets.get(), 10);
+        assert_eq!(config.max_rows_per_result_set.get(), 1000);
     }
 
     #[test]

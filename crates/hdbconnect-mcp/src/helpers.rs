@@ -7,20 +7,22 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use deadpool::managed;
-use hdbconnect_async::{HdbError, HdbValue, ResultSet, Row};
+use hdbconnect_async::{Connection, HdbError, HdbValue, ResultSet, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::time::Instant;
+use tracing::Instrument;
 
 use crate::constants::{MAX_RESPONSE_BYTES, MAX_VALUE_BYTES};
 use crate::pool::{Pool, SessionLease};
-use crate::types::QueryResult;
 use crate::{Error, PoolError};
 
 /// Get a connection from the pool.
 pub async fn get_connection(pool: &Pool) -> crate::Result<SessionLease> {
     let started = Instant::now();
-    let result = Box::pin(pool.get()).await;
+    let result = Box::pin(pool.get())
+        .instrument(tracing::info_span!("pool_wait"))
+        .await;
     record_pool(pool, started.elapsed(), result.is_err());
     result.map(SessionLease::new).map_err(pool_error)
 }
@@ -56,6 +58,10 @@ fn pool_error(error: managed::PoolError<HdbError>) -> Error {
         }
     }
 }
+
+/// Rows asked for by the first fetch of a result set, before their size is known.
+pub const FIRST_FETCH_ROWS: usize = 32;
+const MAX_FETCH_ROWS: usize = 1024;
 
 /// Pull at most `max` rows; the rest of the result set is never fetched.
 pub async fn take_rows(mut result_set: ResultSet, max: usize) -> Result<Vec<Row>, HdbError> {
@@ -207,47 +213,47 @@ impl ResponseBudget {
         }
     }
 
-    /// Build the result of a query, marked as truncated if any row was left out.
-    pub async fn query_result<'a, R>(
-        mut self,
-        columns: Vec<String>,
-        rows: impl IntoIterator<Item = R>,
-        max_rows: usize,
-    ) -> crate::Result<QueryResult>
-    where
-        R: IntoIterator<Item = HdbValue<'a>>,
-    {
-        let (rows, truncated) = self.convert_rows(rows, max_rows).await?;
-        Ok(QueryResult {
-            columns,
-            row_count: rows.len(),
-            rows,
-            truncated,
-        })
-    }
-
     /// Convert a single value, `None` if it does not fit into what is left.
     pub async fn convert_value(&mut self, value: HdbValue<'_>) -> crate::Result<Option<Value>> {
-        let (mut rows, _) = self.convert_rows([[value]], 1).await?;
+        let (mut rows, _) = self.convert_rows(1, std::iter::once([value])).await?;
         Ok(rows.pop().and_then(|mut row| row.pop()))
     }
 
-    /// Convert at most `max_rows` rows, reporting whether any row was left out.
+    /// Read and convert at most `max_rows` rows, reporting whether any row was left out.
     ///
-    /// The first row that exceeds the byte budget and all rows after it are omitted.
-    pub async fn convert_rows<'a, R>(
+    /// Each fetch asks for about as many rows as the byte budget still holds, so that a
+    /// wide result is not buffered before the limit applies. The first row that exceeds
+    /// the budget ends the read.
+    pub async fn read_rows(
         &mut self,
-        rows: impl IntoIterator<Item = R>,
+        conn: &Connection,
+        result_set: ResultSet,
         max_rows: usize,
+    ) -> crate::Result<(Vec<Vec<Value>>, bool)> {
+        self.convert_rows(max_rows, Fetching { conn, result_set })
+            .await
+    }
+
+    async fn convert_rows<'a, S>(
+        &mut self,
+        max_rows: usize,
+        mut source: S,
     ) -> crate::Result<(Vec<Vec<Value>>, bool)>
     where
-        R: IntoIterator<Item = HdbValue<'a>>,
+        S: RowSource,
+        S::Row: IntoIterator<Item = HdbValue<'a>>,
     {
         let (time_left, timeout) = (self.time_left, self.timeout);
+        let at_start = self.remaining_bytes;
         let started = Instant::now();
         let conversion = async {
             let mut converted = Vec::new();
-            for row in rows {
+            loop {
+                let used = at_start - self.remaining_bytes;
+                let size = fetch_size(self.remaining_bytes, used, converted.len(), max_rows);
+                let Some(row) = source.next_row(size).await? else {
+                    return Ok((converted, false));
+                };
                 if converted.len() >= max_rows {
                     return Ok((converted, true));
                 }
@@ -264,14 +270,68 @@ impl ResponseBudget {
                 }
                 converted.push(values);
             }
-            Ok::<_, HdbError>((converted, false))
         };
-        let result = tokio::time::timeout(time_left, conversion).await;
+        let result: Result<Result<_, HdbError>, _> =
+            tokio::time::timeout(time_left, conversion).await;
         self.time_left = time_left.saturating_sub(started.elapsed());
         result
             .map_err(|_| Error::QueryTimeout(timeout))?
-            .map_err(Error::from)
+            .map_err(|e| {
+                tracing::error!(error = ?e, "Reading rows failed");
+                Error::from(e)
+            })
     }
+}
+
+/// Rows handed out one at a time.
+trait RowSource {
+    type Row;
+
+    /// `fetch_size` is the number of rows to ask for, should the database have to be asked.
+    fn next_row(
+        &mut self,
+        fetch_size: u32,
+    ) -> impl Future<Output = Result<Option<Self::Row>, HdbError>> + Send;
+}
+
+/// The rows of a result set, fetched as they are asked for.
+struct Fetching<'a> {
+    conn: &'a Connection,
+    result_set: ResultSet,
+}
+
+impl RowSource for Fetching<'_> {
+    type Row = Row;
+
+    async fn next_row(&mut self, fetch_size: u32) -> Result<Option<Row>, HdbError> {
+        self.conn.set_fetch_size(fetch_size).await;
+        self.result_set.next_row().await
+    }
+}
+
+/// Rows that are already there.
+impl<I: Iterator + Send> RowSource for I
+where
+    I::Item: Send,
+{
+    type Row = I::Item;
+
+    fn next_row(
+        &mut self,
+        _fetch_size: u32,
+    ) -> impl Future<Output = Result<Option<I::Item>, HdbError>> + Send {
+        std::future::ready(Ok(self.next()))
+    }
+}
+
+/// Rows to fetch next: what the budget still holds, judged by the `read` rows that took
+/// `used` bytes, and no more than one past `max_rows`, which tells that the result is longer.
+fn fetch_size(remaining: usize, used: usize, read: usize, max_rows: usize) -> u32 {
+    let affordable = used.checked_div(read).map_or(FIRST_FETCH_ROWS, |row_size| {
+        (remaining / row_size.max(1)).clamp(1, MAX_FETCH_ROWS)
+    });
+    let wanted = max_rows.saturating_add(1).saturating_sub(read);
+    u32::try_from(affordable.min(wanted).max(1)).unwrap_or(u32::MAX)
 }
 
 /// Try to get a value from cache, falling back to a fetch function.
@@ -444,46 +504,55 @@ mod tests {
         assert_eq!(result["total_bytes"], json!(size));
     }
 
+    async fn convert<const N: usize>(
+        budget: &mut ResponseBudget,
+        rows: [Vec<HdbValue<'static>>; N],
+        max_rows: usize,
+    ) -> (Vec<Vec<Value>>, bool) {
+        budget
+            .convert_rows(max_rows, rows.into_iter())
+            .await
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn test_response_budget_omits_rows_that_do_not_fit() {
         let row = || vec![HdbValue::BINARY(vec![0; MAX_VALUE_BYTES])];
         let mut budget = ResponseBudget::new(Duration::from_secs(5));
 
-        let (rows, truncated) = budget
-            .convert_rows((0..10).map(|_| row()), usize::MAX)
-            .await
-            .unwrap();
+        let ten = std::array::from_fn::<_, 10, _>(|_| row());
+        let (rows, truncated) = convert(&mut budget, ten, usize::MAX).await;
         assert!(truncated);
         assert_eq!(
             rows.len(),
             MAX_RESPONSE_BYTES / (MAX_VALUE_BYTES * 4 / 3 + 6)
         );
 
-        let (rows, truncated) = budget.convert_rows([row()], usize::MAX).await.unwrap();
+        let (rows, truncated) = convert(&mut budget, [row()], usize::MAX).await;
         assert!(truncated && rows.is_empty());
     }
 
     #[tokio::test]
-    async fn test_query_result_is_truncated_only_when_rows_are_dropped() {
+    async fn test_rows_are_truncated_only_when_some_are_dropped() {
         for (max_rows, expected) in [(1, true), (2, false)] {
+            let mut budget = ResponseBudget::new(Duration::from_secs(5));
             let rows = [vec![HdbValue::INT(1)], vec![HdbValue::INT(2)]];
-            let result = ResponseBudget::new(Duration::from_secs(5))
-                .query_result(vec!["N".to_string()], rows, max_rows)
-                .await
-                .unwrap();
-            assert_eq!(result.truncated, expected);
-            assert_eq!(result.row_count, max_rows);
+            let (rows, truncated) = convert(&mut budget, rows, max_rows).await;
+            assert_eq!(truncated, expected);
+            assert_eq!(rows.len(), max_rows);
+            assert_eq!(rows[0], vec![json!(1)]);
         }
     }
 
-    #[tokio::test]
-    async fn test_response_budget_applies_row_limit() {
-        let mut budget = ResponseBudget::new(Duration::from_secs(5));
-        let rows = [vec![HdbValue::INT(1)], vec![HdbValue::INT(2)]];
-
-        let (rows, truncated) = budget.convert_rows(rows, 1).await.unwrap();
-        assert!(truncated);
-        assert_eq!(rows, vec![vec![json!(1)]]);
+    #[test]
+    fn fetch_size_follows_the_budget_and_the_row_limit() {
+        assert_eq!(fetch_size(MAX_RESPONSE_BYTES, 0, 0, usize::MAX), 32);
+        assert_eq!(fetch_size(MAX_RESPONSE_BYTES, 0, 0, 5), 6);
+        assert_eq!(fetch_size(1000, 3200, 32, usize::MAX), 10);
+        assert_eq!(fetch_size(50, 3200, 32, usize::MAX), 1);
+        assert_eq!(fetch_size(MAX_RESPONSE_BYTES, 32, 32, usize::MAX), 1024);
+        assert_eq!(fetch_size(MAX_RESPONSE_BYTES, 32, 32, 40), 9);
+        assert_eq!(fetch_size(MAX_RESPONSE_BYTES, 32, 32, 32), 1);
     }
 
     #[test]
@@ -507,10 +576,7 @@ mod tests {
         let timeout = Duration::from_millis(200);
         let mut budget = ResponseBudget::new(timeout);
         tokio::time::sleep(timeout).await;
-        budget
-            .convert_rows([vec![HdbValue::INT(1)]], 1)
-            .await
-            .unwrap();
+        convert(&mut budget, [vec![HdbValue::INT(1)]], 1).await;
         assert!(budget.time_left > timeout / 2);
     }
 
@@ -538,15 +604,21 @@ mod cache_tests {
     use parking_lot::RwLock;
 
     use super::*;
-    use crate::cache::{
-        CacheEntryMeta, CacheError, CacheKey, CacheProvider, CacheResult, CacheStats,
-    };
+    use crate::cache::{CacheEntry, CacheError, CacheKey, CacheProvider, CacheResult, CacheScope};
+
+    fn users_key() -> CacheKey {
+        let entry = CacheEntry::TableSchema {
+            schema: Some("test".to_owned()),
+            table: "users".to_owned(),
+        };
+        CacheKey::new(CacheScope::Shared, entry)
+    }
 
     #[derive(Default)]
     struct MockCache {
         get_calls: AtomicU64,
         set_calls: AtomicU64,
-        stored: RwLock<std::collections::HashMap<String, Vec<u8>>>,
+        stored: RwLock<std::collections::HashMap<CacheKey, Vec<u8>>>,
         fail_get: AtomicU64,
         fail_set: AtomicU64,
     }
@@ -559,7 +631,7 @@ mod cache_tests {
                 self.fail_get.fetch_sub(1, Ordering::Relaxed);
                 return Err(CacheError::Connection("mock failure".into()));
             }
-            Ok(self.stored.read().get(&key.to_key_string()).cloned())
+            Ok(self.stored.read().get(key).cloned())
         }
 
         async fn set(
@@ -573,64 +645,8 @@ mod cache_tests {
                 self.fail_set.fetch_sub(1, Ordering::Relaxed);
                 return Err(CacheError::Connection("mock failure".into()));
             }
-            self.stored
-                .write()
-                .insert(key.to_key_string(), value.to_vec());
+            self.stored.write().insert(key.clone(), value.to_vec());
             Ok(())
-        }
-
-        async fn delete(&self, key: &CacheKey) -> CacheResult<bool> {
-            Ok(self.stored.write().remove(&key.to_key_string()).is_some())
-        }
-
-        async fn exists(&self, key: &CacheKey) -> CacheResult<bool> {
-            Ok(self.stored.read().contains_key(&key.to_key_string()))
-        }
-
-        async fn delete_by_prefix(&self, prefix: &str) -> CacheResult<u64> {
-            let mut count = 0;
-            self.stored.write().retain(|k, _| {
-                if k.starts_with(prefix) {
-                    count += 1;
-                    false
-                } else {
-                    true
-                }
-            });
-            Ok(count)
-        }
-
-        async fn metadata(&self, key: &CacheKey) -> CacheResult<Option<CacheEntryMeta>> {
-            Ok(self
-                .stored
-                .read()
-                .get(&key.to_key_string())
-                .map(|data| CacheEntryMeta {
-                    size_bytes: Some(data.len()),
-                    ttl_remaining: None,
-                    compressed: false,
-                }))
-        }
-
-        async fn clear(&self) -> CacheResult<()> {
-            self.stored.write().clear();
-            Ok(())
-        }
-
-        async fn health_check(&self) -> CacheResult<()> {
-            Ok(())
-        }
-
-        async fn stats(&self) -> CacheStats {
-            CacheStats {
-                hits: 0,
-                misses: 0,
-                sets: self.set_calls.load(Ordering::Relaxed),
-                deletes: 0,
-                errors: 0,
-                size_bytes: None,
-                entry_count: Some(self.stored.read().len() as u64),
-            }
         }
     }
 
@@ -642,7 +658,7 @@ mod cache_tests {
     #[tokio::test]
     async fn test_cached_or_fetch_cache_miss() {
         let cache = Arc::new(MockCache::default());
-        let key = CacheKey::table_schema(Some("test"), "users");
+        let key = users_key();
         let fetch_count = Arc::new(AtomicU64::new(0));
         let fetch_count_clone = Arc::clone(&fetch_count);
 
@@ -668,7 +684,7 @@ mod cache_tests {
     #[tokio::test]
     async fn test_cached_or_fetch_cache_hit() {
         let cache = Arc::new(MockCache::default());
-        let key = CacheKey::table_schema(Some("test"), "users");
+        let key = users_key();
         let fetch_count = Arc::new(AtomicU64::new(0));
 
         // Pre-populate cache
@@ -705,7 +721,7 @@ mod cache_tests {
     async fn test_cached_or_fetch_cache_error_fallback() {
         let cache = Arc::new(MockCache::default());
         cache.fail_get.store(1, Ordering::Relaxed);
-        let key = CacheKey::table_schema(Some("test"), "users");
+        let key = users_key();
         let fetch_count = Arc::new(AtomicU64::new(0));
         let fetch_count_clone = Arc::clone(&fetch_count);
 
@@ -729,7 +745,7 @@ mod cache_tests {
     #[tokio::test]
     async fn test_cached_or_fetch_deserialization_error() {
         let cache = Arc::new(MockCache::default());
-        let key = CacheKey::table_schema(Some("test"), "users");
+        let key = users_key();
 
         // Pre-populate cache with invalid data
         cache.set(&key, b"invalid json", None).await.unwrap();
@@ -759,7 +775,7 @@ mod cache_tests {
     async fn test_cached_or_fetch_set_error_still_returns_value() {
         let cache = Arc::new(MockCache::default());
         cache.fail_set.store(1, Ordering::Relaxed);
-        let key = CacheKey::table_schema(Some("test"), "users");
+        let key = users_key();
 
         let result: TestData = cached_or_fetch(
             cache.as_ref(),

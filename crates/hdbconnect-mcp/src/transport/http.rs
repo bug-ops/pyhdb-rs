@@ -1,17 +1,19 @@
 //! HTTP/SSE transport implementation
 
-use std::future::IntoFuture;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, FromRequest, Request};
-use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::get;
 use axum::{Router, middleware};
-use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::transport::common::http_header::{
+    HEADER_LAST_EVENT_ID, HEADER_MCP_METHOD, HEADER_MCP_NAME, HEADER_MCP_PROTOCOL_VERSION,
+    HEADER_SESSION_ID,
+};
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
@@ -19,9 +21,14 @@ use tower_http::cors::CorsLayer;
 use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
 
-use super::auth::{AuthConfig, bearer_auth_middleware};
+use super::auth::{BearerAuth, bearer_auth_middleware};
 use super::numbers;
-use crate::bearer::BearerToken;
+use super::serve::{Limits, serve};
+use super::session::{MAX_SESSIONS, SessionRegistry, supervise};
+#[cfg(feature = "auth")]
+use crate::access::AccessGate;
+use crate::access::AccessMode;
+use crate::config::{Config, CorsOrigin};
 use crate::error::ConfigError;
 use crate::server::ServerHandler;
 use crate::{Result, TransportError};
@@ -33,125 +40,58 @@ struct HealthResponse {
     version: &'static str,
 }
 
-/// HTTP server configuration
-#[derive(Debug, Clone)]
-pub struct HttpConfig {
-    pub cors_origin: Option<String>,
-    pub bearer_token: Option<BearerToken>,
-    /// Accepted `Host` header values; `None` accepts loopback names only.
-    pub allowed_hosts: Option<Vec<String>>,
-}
-
-impl Default for HttpConfig {
-    fn default() -> Self {
-        Self {
-            cors_origin: Some("http://localhost:3000".to_string()),
-            bearer_token: None,
-            allowed_hosts: None,
-        }
-    }
-}
-
-impl HttpConfig {
-    /// Reads the HTTP settings from the environment.
-    ///
-    /// # Errors
-    ///
-    /// Returns a configuration error when `MCP_HTTP_BEARER_TOKEN` is set but empty, blank, not
-    /// valid Unicode or not presentable in an `Authorization` header, so a broken token never
-    /// silently disables or jams authentication.
-    pub fn from_env() -> Result<Self> {
-        Ok(Self {
-            cors_origin: std::env::var("MCP_CORS_ORIGIN").ok(),
-            bearer_token: parse_bearer_token(std::env::var(BEARER_TOKEN_VAR))?,
-            allowed_hosts: std::env::var("MCP_HTTP_ALLOWED_HOSTS")
-                .ok()
-                .and_then(|hosts| parse_hosts(&hosts)),
-        })
-    }
-}
-
-const BEARER_TOKEN_VAR: &str = "MCP_HTTP_BEARER_TOKEN";
-
-fn parse_bearer_token(
-    value: std::result::Result<String, std::env::VarError>,
-) -> Result<Option<BearerToken>> {
-    match value {
-        Ok(token) => BearerToken::new(token)
-            .map(Some)
-            .map_err(|e| ConfigError::unusable(BEARER_TOKEN_VAR, e).into()),
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        // VarError's Display prints the value, which is the secret.
-        Err(std::env::VarError::NotUnicode(_)) => {
-            Err(ConfigError::unusable(BEARER_TOKEN_VAR, "not valid Unicode").into())
-        }
-    }
-}
-
-fn parse_hosts(list: &str) -> Option<Vec<String>> {
-    let hosts: Vec<String> = list
-        .split(',')
-        .map(str::trim)
-        .filter(|host| !host.is_empty())
-        .map(str::to_string)
-        .collect();
-    (!hosts.is_empty()).then_some(hosts)
-}
-
 /// Run HTTP server with SSE transport
 pub async fn run_http(
     handler: ServerHandler,
-    host: IpAddr,
-    port: u16,
+    server_config: &Config,
     shutdown: CancellationToken,
     stop: CancellationToken,
 ) -> Result<()> {
-    let addr = SocketAddr::new(host, port);
-
-    // Load HTTP-specific config from environment
-    let http_config = HttpConfig::from_env()?;
-    let auth_config = AuthConfig::new(http_config.bearer_token.clone());
+    let http_config = server_config.http.clone();
+    let addr = SocketAddr::new(
+        server_config.transport.http_host,
+        server_config.transport.http_port,
+    );
+    let auth = BearerAuth::new(http_config.bearer_token.clone());
 
     // Warn about security configuration
-    emit_security_warnings(host, &http_config, &auth_config);
+    emit_security_warnings(addr.ip(), &auth, server_config.access_mode());
 
     // Create SSE service for MCP
-    let session_manager = Arc::new(LocalSessionManager::default());
+    let sessions = Arc::new(SessionRegistry::new(
+        MAX_SESSIONS,
+        server_config.access_mode(),
+    ));
     let mut config = StreamableHttpServerConfig::default();
     config.cancellation_token = stop.child_token();
-    if let Some(hosts) = http_config.allowed_hosts.clone() {
+    if let Some(hosts) = http_config.allowed_hosts {
         config = config.with_allowed_hosts(hosts);
     }
 
     let max_body_bytes = config.max_request_body_bytes;
     let mcp_service =
-        StreamableHttpService::new(move || Ok(handler.clone()), session_manager, config);
+        StreamableHttpService::new(move || Ok(handler.clone()), Arc::clone(&sessions), config);
     let mcp = screened(
         Router::new().nest_service("/mcp", mcp_service),
         max_body_bytes,
-    );
+    )
+    .layer(middleware::from_fn_with_state(sessions, supervise));
 
-    // Build CORS layer with configurable origin
-    let cors = build_cors_layer(&http_config);
-
-    #[cfg_attr(
-        not(feature = "metrics"),
-        expect(unused_mut, reason = "only the metrics feature adds a route")
-    )]
-    let mut app = Router::new().route("/health", get(health_handler));
+    let cors = build_cors_layer(&http_config.cors_origin)?;
 
     #[cfg(feature = "metrics")]
-    {
-        app = app.route("/metrics", get(metrics_handler));
-    }
+    let mcp = mcp.route("/metrics", get(metrics_handler));
 
-    let app = app
-        .merge(mcp)
-        .layer(middleware::from_fn_with_state(
-            axum::extract::Extension(auth_config.clone()),
-            bearer_auth_middleware,
-        ))
-        .layer(axum::extract::Extension(auth_config))
+    // Outermost on the protected routes, so that nothing is read for a refused request.
+    #[cfg(feature = "auth")]
+    let mcp = match &server_config.access {
+        Some(access) => AccessGate::connect(access, &server_config.schema_filter)
+            .await?
+            .guard(mcp),
+        None => mcp,
+    };
+
+    let app = app(mcp, auth)
         .layer(TraceLayer::new_for_http())
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
@@ -165,13 +105,33 @@ pub async fn run_http(
         .await
         .map_err(|source| TransportError::Bind { addr, source })?;
 
-    let serving = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown.cancelled_owned())
-        .into_future();
-    super::within_grace(&stop, serving)
-        .await
-        .unwrap_or(Ok(()))
-        .map_err(|e| TransportError::Http(e).into())
+    let serving = serve(listener, app, overflow(), Limits::default(), shutdown);
+    super::within_grace(&stop, serving).await;
+    Ok(())
+}
+
+/// `protected` behind the bearer token, next to the health check that probes reach without it.
+fn app(protected: Router, auth: BearerAuth) -> Router {
+    protected
+        .route_layer(middleware::from_fn_with_state(
+            axum::extract::Extension(auth.clone()),
+            bearer_auth_middleware,
+        ))
+        .route_layer(axum::extract::Extension(auth))
+        .route("/health", get(health_handler))
+}
+
+/// What a connection over the limit gets: the health check, and nothing that keeps it open.
+fn overflow() -> Router {
+    Router::new()
+        .route("/health", get(health_handler))
+        .fallback(async || StatusCode::SERVICE_UNAVAILABLE)
+        .layer(middleware::map_response(async |mut response: Response| {
+            response
+                .headers_mut()
+                .insert(header::CONNECTION, HeaderValue::from_static("close"));
+            response
+        }))
 }
 
 /// Put [`screen_numbers`] in front of `routes`, reading bodies of at most `max_body_bytes`.
@@ -199,29 +159,30 @@ async fn screen_numbers(request: Request, next: Next) -> Response {
         .await
 }
 
-fn build_cors_layer(config: &HttpConfig) -> CorsLayer {
-    config
-        .cors_origin
-        .as_ref()
-        .and_then(|o| o.parse::<HeaderValue>().ok())
-        .map_or_else(
-            || {
-                // Restrictive default: only localhost
-                CorsLayer::new()
-                    .allow_origin(HeaderValue::from_static("http://localhost:3000"))
-                    .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
-                    .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION])
-            },
-            |origin_value| {
-                CorsLayer::new()
-                    .allow_origin(origin_value)
-                    .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
-                    .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION])
-            },
-        )
+fn build_cors_layer(origin: &CorsOrigin) -> Result<CorsLayer> {
+    let origin = HeaderValue::from_str(origin.as_str())
+        .map_err(|e| ConfigError::unusable("Invalid CORS origin", e))?;
+    let mcp_header = |name: &str| {
+        HeaderName::try_from(name).map_err(|e| ConfigError::unusable("Invalid MCP header name", e))
+    };
+    let session_id = mcp_header(HEADER_SESSION_ID)?;
+    Ok(CorsLayer::new()
+        .allow_origin(origin)
+        .allow_methods([Method::GET, Method::POST, Method::DELETE])
+        .allow_headers([
+            header::CONTENT_TYPE,
+            header::AUTHORIZATION,
+            session_id.clone(),
+            mcp_header(HEADER_MCP_PROTOCOL_VERSION)?,
+            mcp_header(HEADER_LAST_EVENT_ID)?,
+            // Required of every request since protocol version 2026-07-28.
+            mcp_header(HEADER_MCP_METHOD)?,
+            mcp_header(HEADER_MCP_NAME)?,
+        ])
+        .expose_headers([session_id]))
 }
 
-fn emit_security_warnings(host: IpAddr, http_config: &HttpConfig, auth_config: &AuthConfig) {
+fn emit_security_warnings(host: IpAddr, auth: &BearerAuth, access: AccessMode) {
     let is_non_loopback = !host.is_loopback();
     let is_all_interfaces = host == IpAddr::V4(Ipv4Addr::UNSPECIFIED)
         || host == IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED);
@@ -238,17 +199,10 @@ fn emit_security_warnings(host: IpAddr, http_config: &HttpConfig, auth_config: &
         );
     }
 
-    if !auth_config.is_enabled() && is_non_loopback {
+    if access == AccessMode::Open && !auth.is_enabled() && is_non_loopback {
         tracing::warn!(
             "SECURITY WARNING: HTTP server accessible from network without authentication. \
              Set MCP_HTTP_BEARER_TOKEN environment variable to enable authentication."
-        );
-    }
-
-    if http_config.cors_origin.is_none() {
-        tracing::info!(
-            "CORS origin not configured (MCP_CORS_ORIGIN). \
-             Using restrictive default: http://localhost:3000"
         );
     }
 }
@@ -273,9 +227,12 @@ async fn metrics_handler() -> impl IntoResponse {
 
 #[cfg(test)]
 mod tests {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use std::future::IntoFuture;
+
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
     use super::*;
+    use crate::bearer::BearerToken;
 
     /// The status line answering a POST of `headers` and `body` behind a 16 byte limit.
     async fn post_status(headers: &str, body: &str) -> String {
@@ -291,6 +248,81 @@ mod tests {
         let mut status = String::new();
         BufReader::new(client).read_line(&mut status).await.unwrap();
         status
+    }
+
+    #[tokio::test]
+    async fn only_the_health_check_is_reached_without_the_token() {
+        let protected = Router::new().route("/mcp", get(|| async {}));
+        let token = BearerToken::new("s3cret").unwrap();
+        let routes = app(protected, BearerAuth::new(Some(token)));
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(axum::serve(listener, routes).into_future());
+        for (path, status) in [("/health", " 200 "), ("/mcp", " 401 ")] {
+            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let request = format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n");
+            client.write_all(request.as_bytes()).await.unwrap();
+            let mut line = String::new();
+            BufReader::new(client).read_line(&mut line).await.unwrap();
+            assert!(line.contains(status), "{path}: {line}");
+        }
+    }
+
+    #[tokio::test]
+    async fn over_the_connection_limit_only_the_health_check_answers() {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(axum::serve(listener, overflow()).into_future());
+        for (path, status) in [("/health", " 200 "), ("/mcp", " 503 ")] {
+            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let request = format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n");
+            client.write_all(request.as_bytes()).await.unwrap();
+            let mut reply = String::new();
+            client.read_to_string(&mut reply).await.unwrap();
+            assert!(reply.contains(status), "{path}: {reply}");
+            assert!(reply.contains("connection: close"), "{path}: {reply}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_preflight_allows_the_request_headers_of_mcp() {
+        let routes = Router::new()
+            .route("/mcp", axum::routing::post(|| async {}))
+            .layer(build_cors_layer(&CorsOrigin::default()).unwrap());
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(axum::serve(listener, routes).into_future());
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let request = "OPTIONS /mcp HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\
+                       Origin: http://localhost:3000\r\n\
+                       Access-Control-Request-Method: POST\r\n\r\n";
+        client.write_all(request.as_bytes()).await.unwrap();
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).await.unwrap();
+        let allowed = reply
+            .lines()
+            .find_map(|line| line.strip_prefix("access-control-allow-headers: "))
+            .unwrap();
+        for header in [
+            "content-type",
+            "authorization",
+            "mcp-session-id",
+            "mcp-protocol-version",
+            "last-event-id",
+            "mcp-method",
+            "mcp-name",
+        ] {
+            assert!(
+                allowed.split(',').any(|a| a == header),
+                "{header}: {allowed}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -312,100 +344,5 @@ mod tests {
         let json = serde_json::to_string(&response).unwrap();
         assert!(json.contains("ok"));
         assert!(json.contains("0.3.2"));
-    }
-
-    #[test]
-    fn test_http_config_default() {
-        let config = HttpConfig::default();
-        assert_eq!(
-            config.cors_origin,
-            Some("http://localhost:3000".to_string())
-        );
-        assert!(config.bearer_token.is_none());
-    }
-
-    #[test]
-    fn test_build_cors_layer_with_origin() {
-        let config = HttpConfig {
-            cors_origin: Some("https://example.com".to_string()),
-            bearer_token: None,
-            allowed_hosts: None,
-        };
-        let _cors = build_cors_layer(&config);
-    }
-
-    #[test]
-    fn test_build_cors_layer_without_origin() {
-        let config = HttpConfig {
-            cors_origin: None,
-            bearer_token: None,
-            allowed_hosts: None,
-        };
-        let _cors = build_cors_layer(&config);
-    }
-
-    #[test]
-    fn test_security_warnings_emitted_for_non_loopback() {
-        let host = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1));
-        let http_config = HttpConfig::default();
-        let auth_config = AuthConfig::new(None);
-        emit_security_warnings(host, &http_config, &auth_config);
-    }
-
-    #[test]
-    fn test_loopback_no_warning_needed() {
-        let host = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        let http_config = HttpConfig::default();
-        let auth_config = AuthConfig::new(Some(BearerToken::new("token").unwrap()));
-        emit_security_warnings(host, &http_config, &auth_config);
-    }
-
-    #[test]
-    fn an_empty_or_blank_bearer_token_is_a_configuration_error() {
-        for value in ["", "  "] {
-            let error = parse_bearer_token(Ok(value.to_string())).unwrap_err();
-            assert!(error.is_config(), "{error}");
-            assert!(error.to_string().contains(BEARER_TOKEN_VAR), "{error}");
-        }
-    }
-
-    #[test]
-    fn a_token_no_client_can_send_is_a_configuration_error() {
-        for value in ["s3cret ", "s3cret\n", "tökén"] {
-            let error = parse_bearer_token(Ok(value.to_string())).unwrap_err();
-            assert!(error.is_config(), "{error}");
-            assert!(!error.to_string().contains("s3cret"), "{error}");
-        }
-    }
-
-    #[test]
-    fn a_missing_bearer_token_disables_auth_and_a_set_one_is_kept() {
-        assert!(
-            parse_bearer_token(Err(std::env::VarError::NotPresent))
-                .unwrap()
-                .is_none()
-        );
-        let token = parse_bearer_token(Ok("s3cret".to_string()))
-            .unwrap()
-            .unwrap();
-        assert_eq!(token.as_str(), "s3cret");
-    }
-
-    #[test]
-    fn a_non_unicode_bearer_token_is_a_configuration_error() {
-        let value = std::ffi::OsString::from("s3cret-tok");
-        let error = parse_bearer_token(Err(std::env::VarError::NotUnicode(value))).unwrap_err();
-        assert!(error.is_config());
-        assert!(error.to_string().contains(BEARER_TOKEN_VAR), "{error}");
-        assert!(!format!("{error:?}{error}").contains("s3cret-tok"));
-    }
-
-    #[test]
-    fn allowed_hosts_are_split_and_blank_lists_keep_the_default() {
-        assert_eq!(
-            parse_hosts(" mcp, mcp.ns.svc:8080 ,"),
-            Some(vec!["mcp".to_string(), "mcp.ns.svc:8080".to_string()])
-        );
-        assert_eq!(parse_hosts(" , "), None);
     }
 }

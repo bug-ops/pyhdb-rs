@@ -7,7 +7,7 @@ use tracing::Instrument;
 
 use super::error::CacheResult;
 use super::key::CacheKey;
-use super::provider::{CacheEntryMeta, CacheProvider, CacheStats};
+use super::provider::CacheProvider;
 
 /// Wrapper that adds tracing to any `CacheProvider`
 ///
@@ -49,10 +49,10 @@ impl<C> TracedCache<C> {
 #[async_trait]
 impl<C: CacheProvider> CacheProvider for TracedCache<C> {
     async fn get(&self, key: &CacheKey) -> CacheResult<Option<Vec<u8>>> {
+        let namespace = key.namespace().as_str();
         let span = tracing::debug_span!(
             "cache.get",
-            cache.key = %key,
-            cache.namespace = key.namespace().as_str(),
+            cache.namespace = namespace,
             otel.name = "cache.get",
         );
 
@@ -60,17 +60,19 @@ impl<C: CacheProvider> CacheProvider for TracedCache<C> {
 
         match &result {
             Ok(Some(data)) => {
+                record_lookup(namespace, true);
                 tracing::debug!(
                     cache.result = "hit",
-                    cache.key = %key,
+                    cache.namespace = namespace,
                     cache.size_bytes = data.len(),
                 );
             }
             Ok(None) => {
-                tracing::debug!(cache.result = "miss", cache.key = %key);
+                record_lookup(namespace, false);
+                tracing::debug!(cache.result = "miss", cache.namespace = namespace);
             }
             Err(e) => {
-                tracing::warn!(cache.result = "error", cache.key = %key, error = %e);
+                tracing::warn!(cache.result = "error", cache.namespace = namespace, error = %e);
             }
         }
 
@@ -78,10 +80,10 @@ impl<C: CacheProvider> CacheProvider for TracedCache<C> {
     }
 
     async fn set(&self, key: &CacheKey, value: &[u8], ttl: Option<Duration>) -> CacheResult<()> {
+        let namespace = key.namespace().as_str();
         let span = tracing::debug_span!(
             "cache.set",
-            cache.key = %key,
-            cache.namespace = key.namespace().as_str(),
+            cache.namespace = namespace,
             cache.value_size = value.len(),
             cache.ttl_secs = ttl.map(|d| d.as_secs()),
             otel.name = "cache.set",
@@ -92,229 +94,69 @@ impl<C: CacheProvider> CacheProvider for TracedCache<C> {
         if let Err(ref e) = result {
             tracing::warn!(
                 cache.operation = "set",
-                cache.key = %key,
+                cache.namespace = namespace,
                 error = %e,
             );
         }
 
         result
     }
+}
 
-    async fn delete(&self, key: &CacheKey) -> CacheResult<bool> {
-        let span = tracing::debug_span!(
-            "cache.delete",
-            cache.key = %key,
-            cache.namespace = key.namespace().as_str(),
-            otel.name = "cache.delete",
-        );
-
-        let result = self.inner.delete(key).instrument(span).await;
-
-        match &result {
-            Ok(deleted) => {
-                tracing::debug!(
-                    cache.operation = "delete",
-                    cache.key = %key,
-                    cache.deleted = deleted,
-                );
-            }
-            Err(e) => {
-                tracing::warn!(
-                    cache.operation = "delete",
-                    cache.key = %key,
-                    error = %e,
-                );
-            }
-        }
-
-        result
-    }
-
-    async fn exists(&self, key: &CacheKey) -> CacheResult<bool> {
-        let span = tracing::debug_span!(
-            "cache.exists",
-            cache.key = %key,
-            cache.namespace = key.namespace().as_str(),
-            otel.name = "cache.exists",
-        );
-
-        self.inner.exists(key).instrument(span).await
-    }
-
-    async fn delete_by_prefix(&self, prefix: &str) -> CacheResult<u64> {
-        let span = tracing::debug_span!(
-            "cache.delete_by_prefix",
-            cache.prefix = prefix,
-            otel.name = "cache.delete_by_prefix",
-        );
-
-        let result = self.inner.delete_by_prefix(prefix).instrument(span).await;
-
-        match &result {
-            Ok(count) => {
-                tracing::debug!(
-                    cache.operation = "delete_by_prefix",
-                    cache.prefix = prefix,
-                    cache.deleted_count = count,
-                );
-            }
-            Err(e) => {
-                tracing::warn!(
-                    cache.operation = "delete_by_prefix",
-                    cache.prefix = prefix,
-                    error = %e,
-                );
-            }
-        }
-
-        result
-    }
-
-    async fn metadata(&self, key: &CacheKey) -> CacheResult<Option<CacheEntryMeta>> {
-        let span = tracing::debug_span!(
-            "cache.metadata",
-            cache.key = %key,
-            cache.namespace = key.namespace().as_str(),
-            otel.name = "cache.metadata",
-        );
-
-        self.inner.metadata(key).instrument(span).await
-    }
-
-    async fn clear(&self) -> CacheResult<()> {
-        let span = tracing::debug_span!("cache.clear", otel.name = "cache.clear",);
-
-        let result = self.inner.clear().instrument(span).await;
-
-        if result.is_ok() {
-            tracing::debug!(cache.operation = "clear");
-        } else if let Err(ref e) = result {
-            tracing::warn!(cache.operation = "clear", error = %e);
-        }
-
-        result
-    }
-
-    async fn health_check(&self) -> CacheResult<()> {
-        let span = tracing::debug_span!("cache.health_check", otel.name = "cache.health_check",);
-
-        self.inner.health_check().instrument(span).await
-    }
-
-    async fn stats(&self) -> CacheStats {
-        self.inner.stats().await
+#[cfg(feature = "metrics")]
+fn record_lookup(namespace: &str, hit: bool) {
+    if hit {
+        crate::observability::record_cache_hit(namespace);
+    } else {
+        crate::observability::record_cache_miss(namespace);
     }
 }
 
+#[cfg(not(feature = "metrics"))]
+const fn record_lookup(_: &str, _: bool) {}
+
 #[cfg(test)]
 mod tests {
+    use super::super::key::tests::table;
     use super::super::noop::NoopCache;
     use super::*;
 
     #[tokio::test]
-    async fn test_traced_cache_get_miss() {
-        let inner = NoopCache::new();
-        let traced = TracedCache::new(inner, "test-service");
-        let key = CacheKey::table_schema(Some("test"), "users");
-
-        let result = traced.get(&key).await.unwrap();
-        assert!(result.is_none());
-    }
-
-    #[tokio::test]
-    async fn test_traced_cache_set() {
-        let inner = NoopCache::new();
-        let traced = TracedCache::new(inner, "test-service");
-        let key = CacheKey::table_schema(Some("test"), "users");
-
-        let result = traced
+    async fn test_traced_cache_passes_through() {
+        let traced = TracedCache::new(NoopCache::new(), "test-service");
+        let key = table("users");
+        traced
             .set(&key, b"test data", Some(Duration::from_mins(1)))
-            .await;
-        assert!(result.is_ok());
+            .await
+            .unwrap();
+        assert_eq!(traced.get(&key).await.unwrap(), None);
     }
 
-    #[tokio::test]
-    async fn test_traced_cache_delete() {
-        let inner = NoopCache::new();
-        let traced = TracedCache::new(inner, "test-service");
-        let key = CacheKey::table_schema(Some("test"), "users");
-
-        let result = traced.delete(&key).await.unwrap();
-        assert!(!result);
-    }
-
-    #[tokio::test]
-    async fn test_traced_cache_exists() {
-        let inner = NoopCache::new();
-        let traced = TracedCache::new(inner, "test-service");
-        let key = CacheKey::table_schema(Some("test"), "users");
-
-        let result = traced.exists(&key).await.unwrap();
-        assert!(!result);
-    }
-
-    #[tokio::test]
-    async fn test_traced_cache_delete_by_prefix() {
-        let inner = NoopCache::new();
-        let traced = TracedCache::new(inner, "test-service");
-
-        let result = traced.delete_by_prefix("tbl_schema").await.unwrap();
-        assert_eq!(result, 0);
-    }
-
-    #[tokio::test]
-    async fn test_traced_cache_metadata() {
-        let inner = NoopCache::new();
-        let traced = TracedCache::new(inner, "test-service");
-        let key = CacheKey::table_schema(Some("test"), "users");
-
-        let result = traced.metadata(&key).await.unwrap();
-        assert!(result.is_none());
-    }
-
-    #[tokio::test]
-    async fn test_traced_cache_clear() {
-        let inner = NoopCache::new();
-        let traced = TracedCache::new(inner, "test-service");
-
-        let result = traced.clear().await;
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_traced_cache_health_check() {
-        let inner = NoopCache::new();
-        let traced = TracedCache::new(inner, "test-service");
-
-        let result = traced.health_check().await;
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_traced_cache_stats() {
-        let inner = NoopCache::new();
-        let traced = TracedCache::new(inner, "test-service");
-
-        let stats = traced.stats().await;
-        assert_eq!(stats.hits, 0);
-    }
-
-    #[tokio::test]
-    async fn test_traced_cache_clone() {
-        let inner = NoopCache::new();
-        let traced = TracedCache::new(inner, "test-service");
-        let cloned = traced.clone();
-
-        let key = CacheKey::table_schema(Some("test"), "users");
-        assert!(cloned.get(&key).await.unwrap().is_none());
-    }
-
+    #[cfg(all(feature = "cache", feature = "metrics"))]
     #[test]
-    fn test_traced_cache_debug() {
-        let inner = NoopCache::new();
-        let traced = TracedCache::new(inner, "test-service");
-        let debug_str = format!("{traced:?}");
-        assert!(debug_str.contains("TracedCache"));
-        assert!(debug_str.contains("test-service"));
+    fn hits_misses_evictions_and_size_are_exported() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        metrics::with_local_recorder(&recorder, || {
+            runtime.block_on(async {
+                let cache = super::super::InMemoryCache::new().with_max_entries(1);
+                let traced = TracedCache::new(cache, "test-service");
+                traced.get(&table("t1")).await.unwrap();
+                traced.set(&table("t1"), b"data", None).await.unwrap();
+                traced.get(&table("t1")).await.unwrap();
+                traced.set(&table("t2"), b"data", None).await.unwrap();
+            });
+        });
+        let exported = recorder.handle().render();
+        for line in [
+            r#"hdbconnect_mcp_cache_hits_total{type="tbl_schema"} 1"#,
+            r#"hdbconnect_mcp_cache_misses_total{type="tbl_schema"} 1"#,
+            r#"hdbconnect_mcp_cache_evictions_total{type="tbl_schema"} 1"#,
+            r#"hdbconnect_mcp_cache_size{type="memory"} 1"#,
+        ] {
+            assert!(exported.contains(line), "{line}: {exported}");
+        }
     }
 }

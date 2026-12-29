@@ -7,6 +7,10 @@ mod auth;
 #[cfg(feature = "http")]
 mod http;
 pub(crate) mod numbers;
+#[cfg(feature = "http")]
+mod serve;
+#[cfg(feature = "http")]
+mod session;
 mod stdio;
 
 use std::future::Future;
@@ -51,16 +55,7 @@ pub async fn run_transport(
     let served = match config.transport.mode {
         TransportMode::Stdio => Box::pin(run_stdio(handler, stop)).await,
         #[cfg(feature = "http")]
-        TransportMode::Http => {
-            http::run_http(
-                handler,
-                config.transport.http_host,
-                config.transport.http_port,
-                stopper_signal,
-                stop,
-            )
-            .await
-        }
+        TransportMode::Http => http::run_http(handler, config, stopper_signal, stop).await,
         #[cfg(not(feature = "http"))]
         TransportMode::Http => Err(TransportError::HttpUnavailable.into()),
     };

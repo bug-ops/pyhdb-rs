@@ -109,7 +109,7 @@ impl PyCursor {
     }
 
     fn run(&self, py: Python<'_>, sql: &str, parameters: Option<ParameterRow>) -> PyResult<()> {
-        let executed = blocking(py, self.session.execute(sql, parameters))?;
+        let executed = blocking(py, self.session.execute(sql, parameters))??;
         self.apply(executed)?;
         Ok(())
     }
@@ -186,7 +186,7 @@ impl PyCursor {
             return self.run(py, sql, None);
         };
         let batch = ParameterBatch::from_python(sequence)?;
-        let executed = blocking(py, self.session.execute_batch(sql, batch))?;
+        let executed = blocking(py, self.session.execute_batch(sql, batch))??;
         self.apply(executed)?;
         Ok(())
     }
@@ -226,7 +226,7 @@ impl PyCursor {
     ) -> PyResult<()> {
         self.reset();
         let stream = ArrowParameterStream::from_python(data)?;
-        let rowcount = blocking(py, self.session.execute_arrow_batches(sql, stream))?;
+        let rowcount = blocking(py, self.session.execute_arrow_batches(sql, stream))??;
         self.data.lock().rowcount = rowcount;
         Ok(())
     }
@@ -384,6 +384,7 @@ impl PyCursor {
     /// Args:
     ///     sql: SQL query string
     ///     config: Optional Arrow configuration (`batch_size`, etc.)
+    ///     parameters: Values for the `?` placeholders, bound as by `execute`
     ///
     /// Returns:
     ///     `RecordBatchReader` for streaming results
@@ -400,16 +401,20 @@ impl PyCursor {
     /// # With custom batch size
     /// config = ArrowConfig(batch_size=10000)
     /// reader = cursor.execute_arrow("SELECT * FROM T", config=config)
+    ///
+    /// reader = cursor.execute_arrow("SELECT * FROM T WHERE ID = ?", parameters=[1])
     /// ```
-    #[pyo3(signature = (sql, config=None))]
+    #[pyo3(signature = (sql, config=None, *, parameters=None))]
     fn execute_arrow(
         &self,
         py: Python<'_>,
         sql: &str,
         config: Option<&PyArrowConfig>,
+        parameters: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyRecordBatchReader> {
         self.reset();
-        let Executed { outcome, statement } = blocking(py, self.session.execute(sql, None))?;
+        let row = parameters.map(ParameterRow::from_python).transpose()?;
+        let Executed { outcome, statement } = blocking(py, self.session.execute(sql, row))??;
         if let StatementOutcome::RowCount(count) = outcome {
             self.data.lock().rowcount = count;
         }
