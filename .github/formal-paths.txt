@@ -21,3 +21,4 @@ rust-toolchain.toml
 .github/workflows/formal.yml
 .github/actions/setup-mise/*
 specs/009-formal-numeric-kernels/spec.md
+specs/011-arrow-timestamp-unit/spec.md

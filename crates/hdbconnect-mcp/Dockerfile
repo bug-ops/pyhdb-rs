@@ -1,5 +1,5 @@
 # Build stage (the toolchain must satisfy rust-version in Cargo.toml)
-FROM rust:1.100-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS builder
+FROM rust:1.100-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f AS builder
 WORKDIR /build
 
 COPY Cargo.toml Cargo.lock ./
@@ -8,11 +8,11 @@ COPY crates/ crates/
 # Cache mounts keep dependencies between builds; the binary is copied out of the mount.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/build/target \
-    cargo build --locked --release -p hdbconnect-mcp --features http,telemetry && \
+    cargo build --locked --release -p hdbconnect-mcp --features http,telemetry,metrics,auth && \
     cp target/release/hdbconnect-mcp /usr/local/bin/
 
 # Runtime stage
-FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates curl && \
     rm -rf /var/lib/apt/lists/*
@@ -23,9 +23,9 @@ COPY --from=builder /usr/local/bin/hdbconnect-mcp /usr/local/bin/
 RUN printf '#!/bin/sh\n\
 if [ "$MCP_HTTP_HOST" = "0.0.0.0" ] || [ "$MCP_HTTP_HOST" = "::" ]; then\n\
   echo "WARNING: Binding to all interfaces ($MCP_HTTP_HOST). Ensure proper network security." >&2\n\
-  if [ -z "$MCP_HTTP_BEARER_TOKEN" ]; then\n\
-    echo "SECURITY WARNING: No authentication configured (MCP_HTTP_BEARER_TOKEN not set)." >&2\n\
-    echo "Set MCP_HTTP_BEARER_TOKEN environment variable for production use." >&2\n\
+  if [ -z "$MCP_HTTP_BEARER_TOKEN$MCP_HTTP_BEARER_TOKEN_FILE$MCP_AUTH_ISSUER" ]; then\n\
+    echo "SECURITY WARNING: No authentication configured in the environment." >&2\n\
+    echo "Set MCP_HTTP_BEARER_TOKEN_FILE or the MCP_AUTH_* settings for production use." >&2\n\
   fi\n\
 fi\n\
 exec hdbconnect-mcp "$@"\n' > /entrypoint.sh && chmod +x /entrypoint.sh

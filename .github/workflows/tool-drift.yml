@@ -1,0 +1,32 @@
+# The tool pins of .config/mise and the mise version of setup-mise have no update bot. This report
+# fails when one of them is behind, so that the drift is noticed.
+name: Tool drift
+
+on:
+  schedule:
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  MISE_TASK_RUN_AUTO_INSTALL: "false"
+
+jobs:
+  report:
+    name: Report outdated tool pins
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-mise
+        with:
+          install-args: python
+      - name: Compare the pins with the newest releases
+        run: mise run tool-drift
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}

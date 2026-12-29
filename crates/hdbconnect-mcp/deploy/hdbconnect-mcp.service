@@ -1,3 +1,11 @@
+# Sample unit. The binary must be built with the `http` feature, as the release archives and the
+# image are: the default stdio transport has no client under systemd and exits at once.
+#
+# Files the unit reads, all owned by root with mode 0600 (systemd hands the service a copy):
+#   /etc/hdbconnect-mcp/env            settings without secrets, for example
+#                                      HANA_URL=hdbsql://user@hana-host:39017
+#   /etc/hdbconnect-mcp/hana-password  the HANA password
+#   /etc/hdbconnect-mcp/bearer-token   the token HTTP clients must send
 [Unit]
 Description=MCP Server for SAP HANA
 Documentation=https://github.com/bug-ops/pyhdb-rs
@@ -8,21 +16,45 @@ Type=simple
 User=mcp
 Group=mcp
 
-# Environment file for secrets
+Environment=MCP_TRANSPORT=http
+Environment=MCP_HTTP_HOST=127.0.0.1
+Environment=MCP_HTTP_PORT=8080
 EnvironmentFile=-/etc/hdbconnect-mcp/env
+
+LoadCredential=hana-password:/etc/hdbconnect-mcp/hana-password
+LoadCredential=bearer-token:/etc/hdbconnect-mcp/bearer-token
+Environment=HANA_PASSWORD_FILE=%d/hana-password
+Environment=MCP_HTTP_BEARER_TOKEN_FILE=%d/bearer-token
 
 ExecStart=/usr/local/bin/hdbconnect-mcp
 Restart=on-failure
 RestartSec=5s
 
-# Security hardening
+# Sandbox: the server needs the network, its binary and the two credentials, and writes nothing.
 NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
 PrivateDevices=true
 ReadOnlyPaths=/
-ReadWritePaths=/var/log
+ProtectClock=true
+ProtectHostname=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+UMask=0077
 
 # Resource limits
 LimitNOFILE=65536

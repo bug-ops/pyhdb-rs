@@ -6,14 +6,14 @@
 
 [tools]
 python = "3.12"
-uv = "0.13"
+uv = "0.14"
 cargo-nextest = "0.9"
 cargo-deny = "0.22"
 "aqua:taiki-e/cargo-llvm-cov" = "0.9"
 "github:taiki-e/cargo-hack" = "0.6"
-zizmor = "1.32"
+zizmor = "1.33"
 actionlint = "1.7"
-lean = "4.36.0"
+lean = "4.37.1"
 
 [env]
 UV_PYTHON = "3.12"
@@ -38,6 +38,10 @@ run = "cargo clippy --workspace --all-features --all-targets -- -D warnings"
 [tasks."lint:clippy-features"]
 description = "Clippy for each hdbconnect-mcp feature on its own (the features are additive and must build alone)"
 run = "cargo hack clippy -p hdbconnect-mcp --each-feature --all-targets -- -D warnings"
+
+[tasks."lint:feature-powerset"]
+description = "cargo check every feature combination (with dev-dependencies: without them cargo::unused_workspace_dependencies fails)"
+run = "cargo hack check --workspace --feature-powerset"
 
 [tasks."lint:python"]
 description = "ruff check, ruff format --check and mypy (package, examples and notebooks)"
@@ -83,6 +87,17 @@ run = "cargo doc --no-deps --workspace"
 [tasks.deny]
 description = "cargo-deny policy check"
 run = "cargo deny check"
+
+[tasks."audit:lockfiles"]
+description = "Audit the lockfiles that cargo deny check does not read: fuzz/Cargo.lock and python/uv.lock"
+run = [
+  "cargo deny --manifest-path fuzz/Cargo.toml --all-features check -D yanked advisories sources",
+  "uv audit --locked --preview-features audit-command",
+]
+
+[tasks."tool-drift"]
+description = "Report pinned tools that are behind their newest release; fails when any is"
+run = "python .github/scripts/tool-drift.py"
 
 [tasks.msrv]
 description = "cargo check on the rust-version from Cargo.toml"

@@ -10,14 +10,7 @@ data:
   RUST_LOG: "info"
 ---
 apiVersion: v1
-kind: Secret
-metadata:
-  name: hana-credentials
-type: Opaque
-stringData:
-  url: "hdbsql://user:password@hana-host:39017"
----
-apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: hdbconnect-mcp
+automountServiceAccountToken: false

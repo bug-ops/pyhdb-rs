@@ -1,3 +1,14 @@
+# /metrics needs the same bearer token as /mcp, so plain scrape annotations would only collect
+# 401 answers. Scrape with a credential read from the `bearer-token` key of the Secret:
+#
+#   - job_name: hdbconnect-mcp
+#     authorization:
+#       credentials_file: /etc/prometheus/secrets/hdbconnect-mcp/bearer-token
+#     kubernetes_sd_configs: [{role: pod}]
+#     relabel_configs:
+#     - source_labels: [__meta_kubernetes_pod_label_app, __meta_kubernetes_pod_container_port_name]
+#       regex: hdbconnect-mcp;http
+#       action: keep
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -13,13 +24,11 @@ spec:
     metadata:
       labels:
         app: hdbconnect-mcp
-      annotations:
-        prometheus.io/scrape: "true"
-        prometheus.io/port: "8080"
     spec:
       containers:
       - name: mcp
-        image: hdbconnect-mcp:latest
+        # Must name the release version; release.yml checks it before anything is published.
+        image: hdbconnect-mcp:0.8.0
         ports:
         - containerPort: 8080
           name: http
@@ -29,6 +38,10 @@ spec:
             secretKeyRef:
               name: hana-credentials
               key: url
+        - name: HANA_PASSWORD_FILE
+          value: "/run/secrets/hana/password"
+        - name: MCP_HTTP_BEARER_TOKEN_FILE
+          value: "/run/secrets/hana/bearer-token"
         - name: MCP_TRANSPORT
           value: "http"
         - name: MCP_HTTP_HOST
@@ -49,6 +62,10 @@ spec:
         - configMapRef:
             name: hdbconnect-mcp-config
             optional: true
+        volumeMounts:
+        - name: credentials
+          mountPath: /run/secrets/hana
+          readOnly: true
         resources:
           requests:
             memory: "128Mi"
@@ -84,4 +101,17 @@ spec:
         runAsNonRoot: true
         runAsUser: 1000
         fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
       serviceAccountName: hdbconnect-mcp
+      automountServiceAccountToken: false
+      volumes:
+      - name: credentials
+        secret:
+          secretName: hana-credentials
+          defaultMode: 0440
+          items:
+          - key: password
+            path: password
+          - key: bearer-token
+            path: bearer-token

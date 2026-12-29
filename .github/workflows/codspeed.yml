@@ -5,6 +5,27 @@ on:
     # Run weekly on Sunday at 02:00 UTC
     - cron: "0 2 * * 0"
   workflow_dispatch:
+  # Python benchmarks only, so that a row-fetch regression shows on its pull request; the push
+  # runs give CodSpeed the baseline of main.
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "python/**"
+      - "tests/python/benchmarks/**"
+      - "tests/e2e/hana_standin.py"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/codspeed.yml"
+  pull_request:
+    paths:
+      - "crates/**"
+      - "python/**"
+      - "tests/python/benchmarks/**"
+      - "tests/e2e/hana_standin.py"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/codspeed.yml"
 
 permissions:
   contents: read
@@ -16,6 +37,7 @@ jobs:
   # CPU simulation benchmarks (instruction counting)
   simulation:
     name: Benchmarks (simulation)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -46,6 +68,7 @@ jobs:
   # Memory profiling benchmarks (heap allocation tracking)
   memory:
     name: Benchmarks (memory)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -76,6 +99,7 @@ jobs:
   # Walltime benchmarks (real execution time)
   walltime:
     name: Benchmarks (walltime)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     permissions:
       contents: read

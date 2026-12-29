@@ -4,6 +4,8 @@ on:
   push:
     tags:
       - "v*"
+  # Dry run: every build, smoke test and check; nothing is published, attested or released.
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -12,6 +14,36 @@ permissions:
   contents: read
 
 jobs:
+  # Publishing waits for this: the tag, the crate version and the image that the sample
+  # Deployment names must agree. A dry run publishes nothing and has no tag, so it only warns when
+  # the other two differ, as they do until the version bump.
+  verify-version:
+    name: Verify release version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare the versions
+        run: |
+          set -euo pipefail
+          version=$(sed -n '/^version/{s/.*version = "\(.*\)".*/\1/p;q;}' Cargo.toml)
+          mismatch() {
+            if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+              echo "::error::$1"
+              exit 1
+            fi
+            echo "::warning::$1"
+          }
+          if [[ "$GITHUB_EVENT_NAME" == push && "${GITHUB_REF#refs/tags/v}" != "$version" ]]; then
+            mismatch "tag ${GITHUB_REF#refs/tags/v} does not match Cargo.toml version $version"
+          fi
+          sample=crates/hdbconnect-mcp/deploy/k8s/deployment.yaml
+          if ! grep -qE "image: hdbconnect-mcp:${version//./\\.}\$" "$sample"; then
+            mismatch "$sample must name the image hdbconnect-mcp:$version"
+          fi
+
   build-wheels:
     name: Build wheels (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
@@ -27,11 +59,11 @@ jobs:
           # Linux glibc
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            manylinux: auto
+            manylinux: "2_28"
             interpreters: image
-          - os: ubuntu-latest
+          - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-            manylinux: auto
+            manylinux: "2_28"
             interpreters: image
           # Linux musl (Alpine, static builds)
           - os: ubuntu-latest
@@ -57,8 +89,7 @@ jobs:
             target: x86_64-pc-windows-msvc
             manylinux: "off"
             interpreters: host
-          # NOTE: aarch64-pc-windows-msvc disabled until upstream deps
-          # (advapi32-sys, username) support Windows ARM64
+          # No Windows ARM64: see the note in ci.yml.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -70,13 +101,6 @@ jobs:
           target: ${{ matrix.target }}
           manylinux: ${{ matrix.manylinux }}
           profile-args: --release
-        env:
-          # The manylinux2014-cross aarch64 gcc does not predefine __ARM_ARCH, which the
-          # assembly built by aws-lc-sys may require.
-          CFLAGS_aarch64_unknown_linux_gnu: "-D__ARM_ARCH=8"
-          # The old ld.bfd of that image warns about GNU properties of newer objects, and
-          # build.warnings="deny" would fail the build on it.
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-A linker-messages"
       - name: Upload wheels
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -117,44 +141,45 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Linux x86_64 (glibc)
+          # Linux glibc: built natively inside manylinux_2_28 (the glibc floor of the binary).
+          # The digest is the pin, the tag says which image it names.
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             archive: tar.gz
-            use_cross: false
+            image: quay.io/pypa/manylinux_2_28_x86_64:2026.12.19-1@sha256:70ef1f19865cfe172f19bc340a8937d119f29a00822803ae3f1880a6e5ae4de7
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
+            image: quay.io/pypa/manylinux_2_28_aarch64:2026.12.19-1@sha256:1f465d74b21124b939ef162897c89b92d97d287e3e82480618edd5a9ae5126a6
           # Linux x86_64 (musl - static binary)
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
             archive: tar.gz
-            use_cross: false
-          # Linux aarch64 (glibc)
-          - os: ubuntu-latest
-            target: aarch64-unknown-linux-gnu
-            archive: tar.gz
-            use_cross: true
           # macOS x86_64
           - os: macos-latest
             target: x86_64-apple-darwin
             archive: tar.gz
-            use_cross: false
           # macOS ARM64 (M1/M2)
           - os: macos-latest
             target: aarch64-apple-darwin
             archive: tar.gz
-            use_cross: false
           # Windows x86_64
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             archive: zip
-            use_cross: false
+    env:
+      TARGET: ${{ matrix.target }}
+      IMAGE: ${{ matrix.image }}
+      ARCHIVE: hdbconnect-mcp-${{ matrix.target }}.${{ matrix.archive }}
+      BINARY_NAME: ${{ matrix.os == 'windows-latest' && 'hdbconnect-mcp.exe' || 'hdbconnect-mcp' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3 # v1.3.0
+        if: "!matrix.image"
         with:
           targets: ${{ matrix.target }}
-          bins: cross
           cache: false # published binaries are built without caches
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -163,55 +188,68 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y musl-tools
-      - name: Get binary name
-        id: binary
-        run: |
-          if [[ "${{ matrix.os }}" == "windows-latest" ]]; then
-            echo "name=hdbconnect-mcp.exe" >> "$GITHUB_OUTPUT"
-          else
-            echo "name=hdbconnect-mcp" >> "$GITHUB_OUTPUT"
-          fi
+      - name: Build binary (manylinux_2_28 image)
+        if: matrix.image
+        run: docker run --rm -v "$PWD:/io" -w /io "$IMAGE" bash .github/scripts/build-linux-binary.sh "$TARGET"
+      - name: Build binary
+        if: "!matrix.image"
         shell: bash
-      - name: Build binary (cross)
-        if: matrix.use_cross
-        run: cross build --package hdbconnect-mcp --release --target ${{ matrix.target }}
-      - name: Build binary (native)
-        if: "!matrix.use_cross"
-        run: cargo build --package hdbconnect-mcp --release --target ${{ matrix.target }}
-      - name: Strip binary (Linux/macOS, native only)
-        if: matrix.os != 'windows-latest' && !matrix.use_cross
-        run: strip "target/${{ matrix.target }}/release/$BINARY_NAME"
-        env:
-          BINARY_NAME: ${{ steps.binary.outputs.name }}
-      - name: Create archive (Unix)
-        if: matrix.archive == 'tar.gz'
+        run: cargo build --locked --release -p hdbconnect-mcp --features http,auth --target "$TARGET"
+      - name: Smoke test on the oldest supported distributions
+        if: matrix.image
         run: |
-          cd target/${{ matrix.target }}/release
-          tar czf ../../../hdbconnect-mcp-${{ matrix.target }}.tar.gz "$BINARY_NAME"
-          cd ../../..
-          shasum -a 256 hdbconnect-mcp-${{ matrix.target }}.tar.gz > hdbconnect-mcp-${{ matrix.target }}.tar.gz.sha256
-        env:
-          BINARY_NAME: ${{ steps.binary.outputs.name }}
-      - name: Create archive (Windows)
-        if: matrix.archive == 'zip'
+          for distro in debian:12 ubuntu:22.04 rockylinux:9; do
+            echo "$distro"
+            docker run --rm --network none -v "$PWD/target/$TARGET/release:/release:ro" "$distro" \
+              "/release/$BINARY_NAME" --version
+          done
+      - name: Create archive
+        shell: bash
         run: |
-          cd target/${{ matrix.target }}/release
-          7z a ../../../hdbconnect-mcp-${{ matrix.target }}.zip %BINARY_NAME%
-          cd ../../..
-          certUtil -hashfile hdbconnect-mcp-${{ matrix.target }}.zip SHA256 > hdbconnect-mcp-${{ matrix.target }}.zip.sha256
-        shell: cmd # zizmor: ignore[misfeature] certUtil step kept as released; its output name arrives via env
-        env:
-          BINARY_NAME: ${{ steps.binary.outputs.name }}
+          set -euo pipefail
+          if [[ "$ARCHIVE" == *.zip ]]; then
+            (cd "target/$TARGET/release" && 7z a "../../../$ARCHIVE" "$BINARY_NAME")
+          else
+            tar czf "$ARCHIVE" -C "target/$TARGET/release" "$BINARY_NAME"
+          fi
+          # One checksum format on every runner: Windows marks binary mode with an asterisk.
+          sha256sum "$ARCHIVE" | sed 's/ \*/  /' > "$ARCHIVE.sha256"
       - name: Upload archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mcp-binary-${{ matrix.target }}
           path: hdbconnect-mcp-${{ matrix.target }}.*
+          if-no-files-found: error
           retention-days: 3
+
+  attest-mcp:
+    name: Attest MCP archives
+    if: github.event_name == 'push'
+    needs: [build-mcp-binaries]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      contents: read
+      attestations: write
+    steps:
+      - name: Download archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: mcp-binary-*
+          path: dist
+          merge-multiple: true
+      - name: Generate attestations
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.zip
 
   publish-pypi:
     name: Publish to PyPI
-    needs: [build-wheels, build-sdist]
+    if: github.event_name == 'push'
+    needs: [verify-version, build-wheels, build-sdist]
     runs-on: ubuntu-latest
     environment: release
     permissions:
@@ -241,7 +279,8 @@ jobs:
 
   publish-crates:
     name: Publish to crates.io
-    needs: [build-wheels, build-mcp-binaries]
+    if: github.event_name == 'push'
+    needs: [verify-version, build-wheels, build-mcp-binaries]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: release
@@ -257,14 +296,6 @@ jobs:
           cache: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      - name: Verify version matches tag
-        run: |
-          TAG_VERSION="${GITHUB_REF#refs/tags/v}"
-          CARGO_VERSION=$(sed -n '/^version/{s/.*version = "\(.*\)".*/\1/p;q;}' Cargo.toml)
-          if [ "$TAG_VERSION" != "$CARGO_VERSION" ]; then
-            echo "Tag version ($TAG_VERSION) does not match Cargo.toml version ($CARGO_VERSION)"
-            exit 1
-          fi
       # OIDC trusted publishing - no manual token needed
       # Requires trusted publisher configured on crates.io for each crate
       # See .github/TRUSTED_PUBLISHING.md for setup instructions
@@ -272,20 +303,19 @@ jobs:
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: auth
       - name: Publish crates to crates.io
-        uses: katyo/publish-crates@02cc2f1ad653fb25c7d1ff9eb590a8a50d06186b # v2
-        with:
-          registry-token: ${{ steps.auth.outputs.token }}
-          ignore-unpublished-changes: true
-          publish-delay: 15000  # 15s delay between publishes
+        run: .github/scripts/publish-crates.sh
         env:
-          # Sibling crates were published seconds ago; Cargo.lock still pins third-party versions.
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          # Sibling crates may have been published seconds ago, by this run or the one it repeats;
+          # Cargo.lock still pins third-party versions.
           CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE: allow
 
   create-release:
     name: Create GitHub Release
+    if: github.event_name == 'push'
     permissions:
       contents: write
-    needs: [publish-pypi, publish-crates]
+    needs: [publish-pypi, publish-crates, attest-mcp]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -307,6 +337,7 @@ jobs:
 
   update-release-notes:
     name: Update Release Notes
+    if: github.event_name == 'push'
     permissions:
       contents: write
     needs: create-release
@@ -330,9 +361,9 @@ jobs:
 
             Download the appropriate binary for your platform:
 
-            - **Linux x86_64 (glibc)**: `hdbconnect-mcp-x86_64-unknown-linux-gnu.tar.gz`
+            - **Linux x86_64 (glibc 2.28 or newer)**: `hdbconnect-mcp-x86_64-unknown-linux-gnu.tar.gz`
             - **Linux x86_64 (musl, static)**: `hdbconnect-mcp-x86_64-unknown-linux-musl.tar.gz`
-            - **Linux aarch64**: `hdbconnect-mcp-aarch64-unknown-linux-gnu.tar.gz`
+            - **Linux aarch64 (glibc 2.28 or newer)**: `hdbconnect-mcp-aarch64-unknown-linux-gnu.tar.gz`
             - **macOS x86_64**: `hdbconnect-mcp-x86_64-apple-darwin.tar.gz`
             - **macOS ARM64**: `hdbconnect-mcp-aarch64-apple-darwin.tar.gz`
             - **Windows x64**: `hdbconnect-mcp-x86_64-pc-windows-msvc.zip`
@@ -364,10 +395,12 @@ jobs:
                 "hana": {
                   "command": "hdbconnect-mcp",
                   "args": [
-                    "--url", "hdbsql://user:password@host:39017",
-                    "--read-only", "true",
+                    "--url", "hdbsql://user@host:39017",
                     "--row-limit", "10000"
-                  ]
+                  ],
+                  "env": {
+                    "HANA_PASSWORD_FILE": "/absolute/path/to/hana-password"
+                  }
                 }
               }
             }
@@ -384,3 +417,8 @@ jobs:
             ## Checksums
 
             SHA256 checksums are available for all binary artifacts (`.sha256` files).
+            The MCP archives carry a build provenance attestation:
+
+            ```bash
+            gh attestation verify hdbconnect-mcp-*.tar.gz --repo bug-ops/pyhdb-rs
+            ```

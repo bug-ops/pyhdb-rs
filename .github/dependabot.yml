@@ -22,7 +22,7 @@ updates:
           - patch
 
   # Python dependencies
-  - package-ecosystem: pip
+  - package-ecosystem: uv
     directory: "/python"
     schedule:
       interval: weekly
