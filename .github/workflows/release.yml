@@ -321,7 +321,6 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       # OIDC trusted publishing - no manual token needed
       # Requires trusted publisher configured on crates.io for each crate
-      # See .github/TRUSTED_PUBLISHING.md for setup instructions
       - name: Authenticate with crates.io (OIDC)
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: auth
