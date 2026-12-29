@@ -18,7 +18,7 @@ related:
 > [!info] Metadata
 > **Baseline**: version 0.6.0, commit e4f1339
 > **Evidence**: code reading unless an issue states otherwise.
-> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA. The backlog sweep delta (`changes/archive/2026-12-07-p0-p3-backlog-sweep.md`) is applied with the same level of evidence, as is the second sweep (`changes/archive/2026-12-08-p1-p4-backlog-sweep.md`).
+> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA. The backlog sweep delta (`changes/archive/2026-12-07-p0-p3-backlog-sweep.md`) is applied with the same level of evidence, as is the second sweep (`changes/archive/2026-12-08-p1-p4-backlog-sweep.md`). The 0.8.0 backlog sweep rejects `max_size(0)` and applies the driver panic rule of [[005-python-dbapi/spec|005]] FR-010 to every awaitable.
 
 ## 1. Overview
 
@@ -66,7 +66,7 @@ WHEN `execute_arrow` is awaited on a direct or pooled connection THE SYSTEM SHAL
 
 ### FR-004
 
-WHEN a pool is built (`ConnectionPoolBuilder`: url, max_size default 10, connection_timeout default 30 s, TLS, config, network group) THE SYSTEM SHALL honor every setting or reject it. `connection_timeout` bounds the whole acquisition (waiting, connecting and resetting) and raises `OperationalError`; 0 is rejected with `ProgrammingError`.
+WHEN a pool is built (`ConnectionPoolBuilder`: url, max_size default 10, connection_timeout default 30 s, TLS, config, network group) THE SYSTEM SHALL honor every setting or reject it. `connection_timeout` bounds the whole acquisition (waiting, connecting and resetting) and raises `OperationalError`; A timeout of 0 and `max_size(0)` are rejected with `ProgrammingError`.
 
 **Priority**: must
 

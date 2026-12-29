@@ -6,7 +6,7 @@ tags:
   - spec
   - arrow
 created: 2026-12-28
-status: draft
+status: permanent
 related:
   - "[[constitution]]"
   - "[[004-arrow-conversion/spec|004 Arrow conversion]]"
@@ -19,7 +19,8 @@ related:
 > [!info] Metadata
 > **Issue**: #473
 > **Extends**: 004, 005, 006 (Arrow export). **Amends**: 004 FR-003, data model and edge cases; 009 calendar note
-> **Evidence**: code reading only; not verified against a real SAP HANA
+> **Status**: implemented; tasks in [[011-arrow-timestamp-unit/tasks|tasks]]
+> **Evidence**: unit tests, differential tests against the Lean model, machine-checked proofs of the FR-003 statements (approved, target L1) and the in-repository HANA stand-in; not verified against a real SAP HANA
 
 ## 1. Overview
 
@@ -142,9 +143,10 @@ All behaviour is testable offline with `MockRow`. Public schema-mapping signatur
 
 ## 7. Formal Verification Impact
 
+- Implemented as `parse_datetime_micros`, modelled by `parseTimestampMicros` with oracle op `timestamp_micros`.
 - `parse_datetime` and its statements (009 FR-009-008, FR-009-009, `formal/trace.yaml`) stay unchanged for nanosecond mode.
 - The 009 note "no accepted value depends on the calendar" holds only for nanoseconds and needs rewording at spec sync.
-- FR-003 builds on the existing `parse_datetime_label`, which the Lean model does not cover (it is tested against a port of the driver decode). Formalizing it needs a model, an oracle op, statements (result relation, no `i64` overflow, floor of the fraction, error branches), human approval and a `Formalize FR-003 (L1)` task.
+- The model covers `parse_datetime_label`; the statements give the result relation, the floor of the fraction, the `i64` bounds and every error branch.
 
 ## 8. Success Criteria
 
@@ -153,7 +155,11 @@ All behaviour is testable offline with `MockRow`. Public schema-mapping signatur
 | SC-001 | Valid raw `SECONDDATE`/`LONGDATE` values converted in microsecond mode (property test) | 100%, no panic |
 | SC-002 | Microsecond value vs DB-API `datetime` for the same label | Identical |
 | SC-003 | Existing tests and schemas with the default unit | Unchanged |
-| SC-004 | `9999-12-31` read through Polars, PyArrow and pandas (pandas behaviour unverified) | Value preserved |
+| SC-004 | `9999-12-31` read through Polars, PyArrow and pandas (pandas 3 verified, pandas 2 not) | Value preserved |
+
+### Deviations and unverified criteria
+
+- NFR-PERF-001: in `benches/conversion.rs` all-null temporal columns measure 4 to 8% slower on the default path (Apple Silicon); tracked in #539.
 
 ## 9. Agent Boundaries
 
@@ -170,12 +176,19 @@ All behaviour is testable offline with `MockRow`. Public schema-mapping signatur
 
 ## 10. Open Questions
 
-- [NEEDS CLARIFICATION: is formalizing FR-003 at L1 in this feature wanted, or is differential testing enough? The tag assumes L1; other temporal kernels are at L2.]
+Resolved:
+
+- FR-003 is formalized at L1; its statements are also proved.
+- `numpy.datetime64` parameters are refused with a `DataError` that names `.item()` and `pandas.Timestamp` ([[005-python-dbapi/spec|005]] FR-005).
+
+Open:
+
 - [NEEDS CLARIFICATION: is an error-on-inexact microsecond variant needed? Assumed no until requested.]
 - [NEEDS CLARIFICATION: confirm the calendar reading against a real SAP HANA; inherited from 009.]
 
 ## 11. See Also
 
+- [[011-arrow-timestamp-unit/tasks|tasks]]
 - [[004-arrow-conversion/spec|Arrow conversion]]
 - [[009-formal-numeric-kernels/spec|Formal numeric and temporal kernels]]
 - [[MOC-specs]]

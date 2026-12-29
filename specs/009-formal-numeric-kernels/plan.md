@@ -38,7 +38,7 @@ graph TD
 | Temporal grammar | Exactly hdbconnect's ISO Display language, strict | Removes silent normalization and the `unwrap_or(0)` and the multibyte panic | Lenient parse (keeps defects) |
 | Typed input | `CivilDate`, `TimeOfDay` with checked constructors | Day 0 and month 13 unrepresentable for `days_from_civil` | Raw `u32`/`i32` |
 | Model strings | `List Char`, non-ASCII is `malformed` on both sides | No `String` lemmas; bytes vs chars cannot diverge | `String` model |
-| Witnesses | `decide +kernel` (kernel-checked, no extra axiom), never `native_decide`; a derived `DecidableEq` for `Except` lives in a Spec file; Model parsers structurally recursive | Lean 4.36 core has no `DecidableEq` for `Except`; the kernel reduces structural recursion | `rfl` (fails on deep recursion), well-founded recursion |
+| Witnesses | `decide +kernel` (kernel-checked, no extra axiom), never `native_decide`; a derived `DecidableEq` for `Except` lives in a Spec file; Model parsers structurally recursive | Lean core has no `DecidableEq` for `Except`; the kernel reduces structural recursion | `rfl` (fails on deep recursion), well-founded recursion |
 | D4 HalfEven | Equation against `halfEvenAt` defined via `RoundsHalfEven` | A characterization, not a copy of the model | Compare with model |
 | Gate source | Pinned pjs commit, ancestor of its `main`, fetched by task | One place for the SHA; rejects fork-network commits | Vendor scripts (drift) |
 | Delivery | Single PR, commits in fixed order: Rust behaviour, Lean L0/L1 + oracle, mise/CI, L2 proofs | Reviewable size is smaller than the line count (proofs need no line review) | Stacked PRs (cut at commit boundaries if review stalls) |
@@ -60,7 +60,7 @@ formal/                                 Lean package `hdb`
 ├── Hdb/Proofs/{Rescale,Rounding,Convert,Calendar,Temporal}.lean
 ├── Oracle.lean, trace.yaml, events/
 .github/formal-paths.txt, workflows/{ci,formal}.yml
-.config/mise/config.toml                lean 4.36.0, formal:* tasks
+.config/mise/config.toml                lean 4.37.1, formal:* tasks
 ```
 
 Layout slots for the deferred work: D5-D7 add `Model/{Wire,Fit}.lean`, `Spec/Binding.lean`, `Proofs/Binding.lean`; L3 adds `formal/Extracted/` as a separate Lake package.

@@ -18,7 +18,7 @@ related:
 > [!info] Metadata
 > **Baseline**: version 0.6.0, commit e4f1339
 > **Scope**: `Connection`, `ConnectionBuilder`, `Cursor`, Arrow export, TLS, configuration, exceptions, type stubs.
-> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA. The backlog sweep delta (`changes/archive/2026-12-07-p0-p3-backlog-sweep.md`) is applied with the same level of evidence, as is the second sweep (`changes/archive/2026-12-08-p1-p4-backlog-sweep.md`) and the third (`changes/archive/2026-12-08-issue-365-backlog-sweep.md`) and the float binding delta (`changes/archive/2026-12-08-issue-379-binding-outcomes.md`). The parameter range fixes (`changes/archive/2026-12-08-issue-387-binding-and-mcp-fixes.md`) are applied with the same level of evidence, as is the hybrid calendar delta (`changes/archive/2026-12-21-issue-419-hybrid-calendar-binding.md`, shipped in 0.7.0). Free-threaded interpreters and the threading contract are specified in [[010-python-315-free-threaded/spec|010]].
+> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA. The backlog sweep delta (`changes/archive/2026-12-07-p0-p3-backlog-sweep.md`) is applied with the same level of evidence, as is the second sweep (`changes/archive/2026-12-08-p1-p4-backlog-sweep.md`) and the third (`changes/archive/2026-12-08-issue-365-backlog-sweep.md`) and the float binding delta (`changes/archive/2026-12-08-issue-379-binding-outcomes.md`). The parameter range fixes (`changes/archive/2026-12-08-issue-387-binding-and-mcp-fixes.md`) are applied with the same level of evidence, as is the hybrid calendar delta (`changes/archive/2026-12-21-issue-419-hybrid-calendar-binding.md`, shipped in 0.7.0). The 0.8.0 backlog sweep (row lengths, NumPy and pandas values, `execute_arrow` parameters, timestamp unit, driver panics) is verified by unit tests and the stand-in. Free-threaded interpreters and the threading contract are specified in [[010-python-315-free-threaded/spec|010]].
 
 ## 1. Overview
 
@@ -54,7 +54,7 @@ SO THAT Polars, pandas and PyArrow load them directly
 
 ### FR-001
 
-WHEN a connection is created from `connect(url, config=None)`, `Connection(url)` or `ConnectionBuilder` THE SYSTEM SHALL accept `hdbsql://` and `hdbsqls://` URLs (percent-encoded credentials, default port 30015, optional database) and builder settings for host, port, credentials, database, TLS, configuration, cursor holdability, network group and application metadata. Supported URL query options apply on every connection path (sync, async, pool); an unknown or invalid option raises `InterfaceError`.
+WHEN a connection is created from `connect(url, config=None)`, `Connection(url)` or `ConnectionBuilder` THE SYSTEM SHALL accept `hdbsql://` and `hdbsqls://` URLs (percent-encoded credentials, default port 30015, optional database; any other scheme raises `InterfaceError` without echoing the URL) and builder settings for autocommit, host, port, credentials, database, TLS, configuration, cursor holdability, network group and application metadata. Supported URL query options apply on every connection path (sync, async, pool); an unknown or invalid option raises `InterfaceError`.
 
 **Priority**: must
 
@@ -80,6 +80,8 @@ WHEN `executemany` receives a sequence of parameter rows THE SYSTEM SHALL execut
 
 WHEN parameters are bound THE SYSTEM SHALL preserve `None`, `bool`, `int`, `float`, `str`, `bytes`, `Decimal`, `date`, `time` and `datetime` values exactly, and raise `DataError` for unsupported types or values it cannot represent. `bytearray` is accepted and bound like `bytes`. A timezone-aware `datetime` is converted to UTC. A `time` with microseconds or a time zone raises `DataError`. `execute`, `executemany`, `callproc` and `execute_arrow` parameters, sync and async, are checked against the parameter types of the prepared statement: an `int` for a date, time or timestamp parameter raises `ProgrammingError`; an `int` for a `DOUBLE` parameter, or an `int` or `float` for a `REAL` parameter, that cannot be held exactly raises `DataError`. A `Decimal` or `str` number too large for a `DOUBLE` or `REAL` parameter raises `DataError`; otherwise the driver rounds it to the nearest float (underflow gives zero), and text spelling infinity or NaN is passed on unchanged. A `float` for a `DECIMAL` parameter is sent as the shortest text that reads back as the same float; NaN and infinity raise `DataError`, and a column with a fixed scale cuts off further digits, as for `Decimal` values. A number out of range for a `DECIMAL` or `FIXED` parameter raises `DataError`. A floating `DECIMAL` cannot receive every 34 or 35 digit number intact: such a number raises `DataError` if it would otherwise be sent exactly, and a longer one, which is cut off anyway, may lose one more digit. A `date` or `datetime` keeps its day on every parameter type that holds a date: see FR-017 for the encoding and the types that accept it. A row of `executemany` that is refused, or that the driver rejects while adding it to the batch, sends nothing, and the error names the row.
 
+A parameter row holds one value per input parameter; another length raises `ProgrammingError` with both counts (and, in `executemany`, the row counted from 1) and nothing is sent. An object with `__index__` binds like an `int` and `numpy.float32` like a `float`. The nanoseconds of a `pandas.Timestamp` are kept to 100 ns, a finer value raises `DataError`, and `pandas.NaT` binds NULL. `numpy.datetime64` raises `DataError` that names `.item()` and `pandas.Timestamp`. `OverflowError`, `ValueError` and `UnicodeEncodeError` raised while a value is read become `DataError` with the original as `__cause__`.
+
 **Priority**: must
 
 ### FR-006
@@ -90,7 +92,7 @@ WHEN `callproc` is called THE SYSTEM SHALL validate the procedure name, bind the
 
 ### FR-007
 
-WHEN rows are fetched (`fetchone`, `fetchmany`, `fetchall`, iteration) THE SYSTEM SHALL return tuples of native Python values with full LOB content. Fetching without a result set SHALL raise `ProgrammingError`; a negative size SHALL raise `ProgrammingError`.
+WHEN rows are fetched (`fetchone`, `fetchmany`, `fetchall`, iteration) THE SYSTEM SHALL return tuples of native Python values with full LOB content. Fetching without a result set SHALL raise `ProgrammingError`; a negative size SHALL raise `ProgrammingError`. A `24:00:00` value raises `DataError`.
 
 **Priority**: must
 
@@ -102,13 +104,15 @@ WHEN any execute call fails THE SYSTEM SHALL clear the previous result, `descrip
 
 ### FR-009
 
-WHEN `Connection.execute_arrow`, `Cursor.execute_arrow` or `Cursor.fetch_arrow` is called THE SYSTEM SHALL return a one-shot reader that streams batches of `ArrowConfig.batch_size` rows and raises on any fetch or conversion failure. A statement without a result set (DML, DDL) yields an empty reader with no columns; several result sets raise `ProgrammingError`. `ArrowConfig.max_lob_bytes` limits LOB size. Closing the connection invalidates its readers.
+WHEN `Connection.execute_arrow`, `Cursor.execute_arrow` or `Cursor.fetch_arrow` is called THE SYSTEM SHALL return a one-shot reader (`execute_arrow` binds `parameters=` under the rules of `execute`; `ArrowConfig(timestamp_unit=)` selects the unit of [[011-arrow-timestamp-unit/spec|011]]) that streams batches of `ArrowConfig.batch_size` rows and raises on any fetch or conversion failure. A statement without a result set (DML, DDL) yields an empty reader with no columns; several result sets raise `ProgrammingError`. `ArrowConfig.max_lob_bytes` limits LOB size. Closing the connection invalidates its readers. Concurrent use of an exported Arrow stream is serialized: each batch is delivered once and the first error is terminal.
 
 **Priority**: must
 
 ### FR-010
 
 THE SYSTEM SHALL raise the PEP 249 exception hierarchy, choosing the class from the server error code or SQLSTATE and keeping code, text, severity and position in the exception. Exception classes belong to module `pyhdb_rs` and can be pickled.
+
+WHEN the driver panics on a server reply THE SYSTEM SHALL raise `DataError` "internal failure while handling the server reply (file:line)" without the panic text, keep the connection and discard the result. In a later fetch of an Arrow stream the same message arrives as a stream error.
 
 **Priority**: must
 
@@ -207,7 +211,7 @@ See [[nfr]]; in particular NFR-REL-001, NFR-PERF-002 and NFR-SEC-001.
 | Entity | Key Attributes |
 |--------|----------------|
 | `ConnectionConfig` | fetch_size, lob_read_length, lob_write_length, max_buffer_size, min_compression_size, read_timeout (seconds; unset or 0 means none; negative, non-finite, too large or sub-nanosecond values raise `ProgrammingError`), max_cached_statements (default 16, 0 disables) |
-| `ArrowConfig` | batch_size (default 65536), max_lob_bytes (optional, greater than 0), floating_decimal_scale (optional, 0 to 38: Decimal128(38, s) instead of Decimal256(76, 38)), decimal_rounding (`DecimalRounding.Exact` default, or `HalfEven`) |
+| `ArrowConfig` | batch_size (default 65536), timestamp_unit (`TimestampUnit.Nanosecond` default, or `Microsecond`), max_lob_bytes (optional, greater than 0), floating_decimal_scale (optional, 0 to 38: Decimal128(38, s) instead of Decimal256(76, 38)), decimal_rounding (`DecimalRounding.Exact` default, or `HalfEven`) |
 | `Cursor` state | idle, one result set, or multiple return values |
 | `description` | name, type_code, display_size, internal_size, precision, scale, null_ok |
 

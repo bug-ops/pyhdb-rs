@@ -17,7 +17,7 @@ related:
 > [!info] Metadata
 > **Baseline**: version 0.6.0, commit e4f1339
 > **Evidence**: current behavior below comes from code reading unless an issue states otherwise; no live HANA was available.
-> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA. The backlog sweep delta (`changes/archive/2026-12-07-p0-p3-backlog-sweep.md`) is applied with the same level of evidence, as is the second sweep (`changes/archive/2026-12-08-p1-p4-backlog-sweep.md`) and the third (`changes/archive/2026-12-08-issue-365-backlog-sweep.md`). The parameter range fixes (`changes/archive/2026-12-08-issue-387-binding-and-mcp-fixes.md`) are applied with the same level of evidence. Strict temporal parsing (`changes/archive/2026-12-21-formal-numeric-kernels.md`, [[009-formal-numeric-kernels/spec|009]]) is verified by unit tests, differential tests against the Lean model and machine-checked proofs of the model, not against a real SAP HANA. The schema errors and hybrid calendar delta (`changes/archive/2026-12-21-issues-406-417-419.md`, shipped in 0.7.0) is applied with the same level of evidence.
+> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA. The backlog sweep delta (`changes/archive/2026-12-07-p0-p3-backlog-sweep.md`) is applied with the same level of evidence, as is the second sweep (`changes/archive/2026-12-08-p1-p4-backlog-sweep.md`) and the third (`changes/archive/2026-12-08-issue-365-backlog-sweep.md`). The parameter range fixes (`changes/archive/2026-12-08-issue-387-binding-and-mcp-fixes.md`) are applied with the same level of evidence. Strict temporal parsing (`changes/archive/2026-12-21-formal-numeric-kernels.md`, [[009-formal-numeric-kernels/spec|009]]) is verified by unit tests, differential tests against the Lean model and machine-checked proofs of the model, not against a real SAP HANA. The schema errors and hybrid calendar delta (`changes/archive/2026-12-21-issues-406-417-419.md`, shipped in 0.7.0) is applied with the same level of evidence. The 0.8.0 backlog sweep (processor failure behaviour, column names in errors, `ArrowTypeOptions`, microsecond timestamps of [[011-arrow-timestamp-unit/spec|011]], `Identifier`) is verified by unit tests, differential tests and the stand-in.
 
 ## 1. Overview
 
@@ -63,13 +63,15 @@ WHEN rows are appended THE SYSTEM SHALL emit a batch each time the batch size is
 
 ### FR-003
 
-IF a value cannot be represented in its target type (overflow, range, unexpected variant) THEN THE SYSTEM SHALL return a typed `ArrowConversionError` and SHALL NOT wrap, truncate or format it as debug text, unless the caller opted into `DecimalRounding::HalfEven`, which rounds half to even at the column scale. Conversion errors name the kind of value and the failing part, never the value. A temporal value whose text is not a valid ISO rendering (`24:00:00`, an impossible date, a fraction that is not seven digits) is such a value. A DAYDATE, SECONDDATE or LONGDATE date label is read on HANA's hybrid calendar (Julian up to 1582-10-04, Gregorian from 1582-10-15): a label in the gap 1582-10-05..14, a year 0 and a Julian date that does not exist are such values; the labels `0001-01-01` and `0001-01-02` read as `0001-01-01`. `HanaDate::from_datetime_label` reads a SECONDDATE or LONGDATE label into the same date and its time of day. A datetime keeps the proleptic Gregorian reading.
+IF a value cannot be represented in its target type (overflow, range, unexpected variant) THEN THE SYSTEM SHALL return a typed `ArrowConversionError` and SHALL NOT wrap, truncate or format it as debug text, unless the caller opted into `DecimalRounding::HalfEven`, which rounds half to even at the column scale. Conversion errors name the kind of value and the failing part, never the value. A temporal value whose text is not a valid ISO rendering (`24:00:00`, an impossible date, a fraction that is not seven digits) is such a value. A DAYDATE, SECONDDATE or LONGDATE date label is read on HANA's hybrid calendar (Julian up to 1582-10-04, Gregorian from 1582-10-15): a label in the gap 1582-10-05..14, a year 0 and a Julian date that does not exist are such values; the labels `0001-01-01` and `0001-01-02` read as `0001-01-01`. `HanaDate::from_datetime_label` reads a SECONDDATE or LONGDATE label into the same date and its time of day. A datetime keeps the proleptic Gregorian reading. In microsecond mode (011 FR-003) a datetime is read on the hybrid calendar instead. An error of a row value carries the column name and keeps the driver or kernel error as `source()`. A nanosecond out-of-range error names the microsecond option.
+
+WHEN a row fails to convert, a LOB fails to load or a batch fails to assemble THE SYSTEM SHALL mark the processor failed: every later `process_row` or `flush` returns a processor-failed error, so no batch with columns of different length is emitted and no row is silently lost.
 
 **Priority**: must
 
 ### FR-004
 
-WHEN a row's column count differs from the schema THE SYSTEM SHALL return a schema mismatch error.
+WHEN a row's column count differs from the schema THE SYSTEM SHALL return a schema mismatch error before appending any value; the processor stays usable.
 
 **Priority**: must
 
@@ -87,7 +89,7 @@ WHEN a LOB column is converted THE SYSTEM SHALL materialize its full content, an
 
 ### FR-007
 
-WHEN a column type has no mapping THE SYSTEM SHALL report the unsupported type rather than guess one. The schema mapping (`hana_type_to_arrow`, `SchemaMapper`, `SchemaFromHana`) returns a `Result`: a `BLOCATOR` column is rejected with `ArrowConversionError::unsupported_type` when the schema is built, not on its first value.
+WHEN a column type has no mapping THE SYSTEM SHALL report the unsupported type rather than guess one. The schema mapping (`hana_type_to_arrow`, `SchemaMapper`) returns a `Result`: a `BLOCATOR` column is rejected with `ArrowConversionError::unsupported_type` when the schema is built, not on its first value.
 
 **Priority**: should
 
@@ -97,11 +99,17 @@ THE SYSTEM SHALL provide the range checks that parameter binding applies before 
 
 **Priority**: must
 
+### FR-009
+
+THE SYSTEM SHALL provide `Identifier` as the one rule for names written into SQL text by the Python package and the MCP server: 1 to 127 ASCII letters, digits, `_`, `$` or `#`, not starting with a digit.
+
+**Priority**: must
+
 ## 4. Non-Functional Requirements
 
 ### NFR-PERF-001
 
-Conversion memory is proportional to one batch. Benchmarks live in `benches/conversion.rs`.
+Conversion memory is proportional to one batch: the first string batch is bounded by `BatchConfig::string_capacity`, later byte buffers follow the previous batch, capped at 256 MB. Benchmarks live in `benches/conversion.rs`.
 
 ### NFR-MNT-001
 
@@ -123,10 +131,10 @@ Conversion is testable offline through `RowLike` and `MockRow` (feature `test-ut
 | BLOB, BINTEXT | LargeBinary |
 | DAYDATE | Date32 |
 | SECONDTIME | Time64(Nanosecond) |
-| SECONDDATE, LONGDATE | Timestamp(Nanosecond, no zone) |
+| SECONDDATE, LONGDATE | Timestamp(Nanosecond, no zone); Timestamp(Microsecond, no zone) when selected ([[011-arrow-timestamp-unit/spec|011]]) |
 | FIXED8 / FIXED12 / FIXED16 (wire formats of DECIMAL) | Decimal128(p, s) |
 
-`BatchConfig`: `batch_size` (default 65536, presets 1024 and 131072), string and binary capacity hints, `max_lob_bytes`, `decimal_rounding` (default `Exact`). The schema mapping functions take the floating decimal type as an argument (`Decimal256` or `Decimal128`); a processor follows the schema it is given. `DecimalRounding` applies to every decimal column.
+`BatchConfig`: `batch_size` (default 65536, presets 1024 and 131072), string and binary capacity hints, `max_lob_bytes`, `decimal_rounding` (default `Exact`). The schema mapping functions take `ArrowTypeOptions` (floating decimal type `Decimal256` or `Decimal128`, `TimestampUnit`); a processor follows the schema it is given. `BatchConfig` and the listed public enums are `#[non_exhaustive]`; `TimestampUnit` is closed. `DecimalRounding` applies to every decimal column.
 
 ## 6. Edge Cases and Error Handling
 
@@ -134,7 +142,7 @@ Conversion is testable offline through `RowLike` and `MockRow` (feature `test-ut
 |----------|-------------------|
 | Empty result | Schema with no batches |
 | NULL in any type | Arrow null |
-| Dates outside the nanosecond timestamp range (about 1677 to 2262), such as `9999-12-31` | Conversion error; the time unit stays nanoseconds |
+| Dates outside the nanosecond timestamp range (about 1677 to 2262), such as `9999-12-31` | Conversion error naming the microsecond option; with the microsecond unit the value is converted |
 | DECIMAL without a fixed scale | Exact in Decimal256(76, 38) by default; a value not representable there is an error. Polars 2.0 cannot read Decimal256: select Decimal128(38, s) or cast to `DECIMAL(p, s)` in SQL |
 | Value with more fraction digits than the column scale | Error, not truncation; with `DecimalRounding::HalfEven` rounded half to even. Overflow after rounding is an error |
 | `SECONDTIME` raw 86401 (`24:00:00`) | Conversion error; previously an invalid Time64 |
@@ -143,7 +151,7 @@ Conversion is testable offline through `RowLike` and `MockRow` (feature `test-ut
 | DAYDATE labels `1582-10-05` to `1582-10-14` | `ArrowConversionError` (invalid date) |
 | DAYDATE raw 0, 1 and 2 (labels `0001-01-01`, `0001-01-02`) | `Date32` -719 162, the day `0001-01-01` (unchanged from 0.6.0) |
 | Julian leap day, `1500-02-29` | Converted (day -171 596); `1501-02-29` is an error |
-| One rejected temporal value | The whole batch call fails, not only the row (`conversion/batch.rs:50`) |
+| One rejected value | The batch call fails and the processor accepts nothing further |
 | Unsupported Arrow type in a caller schema, or invalid decimal precision and scale | Constructor returns an error |
 
 ## 7. Current Gaps
@@ -151,6 +159,8 @@ Conversion is testable offline through `RowLike` and `MockRow` (feature `test-ut
 | Gap | Requirement | Evidence | Reference |
 |-----|-------------|----------|-----------|
 | The floating `DECIMAL` digit limit in `DecimalParameter` is a workaround for the driver encoder | FR-008 (workaround) | driver code | #394 |
+| Tables with many integer columns convert 16 to 27% slower than in 0.7.0 (measured on Apple Silicon) | NFR-PERF-001 | `benches/conversion.rs` | #539 |
+| An out-of-range raw date or time panics inside the driver; the Python package and the MCP server contain it | FR-005 | stand-in | #540 |
 
 ## 8. Success Criteria
 
