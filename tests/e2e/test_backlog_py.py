@@ -75,21 +75,20 @@ assert text.startswith("{start}"), text
 
 
 def test_executemany_arrow_counts_the_rows_of_earlier_chunks(standin: Server) -> None:
+    # A chunk holds at most 10,000 rows, however the input is batched.
     run(
         standin.url,
         FAILED_BATCH
         + """
-schema = pa.schema([("a", pa.int32())])
-chunks = [pa.record_batch([pa.array(range(5), pa.int32())], schema=schema) for _ in range(2)]
-data = pa.RecordBatchReader.from_batches(schema, chunks)
+data = pa.table({"a": pa.array(range(10_005), pa.int32())})
 text = message_of(
     lambda: cur.executemany_arrow("INSERT INTO BATCHERR_11X11_E1_AT2 VALUES (?)", data),
     pyhdb_rs.IntegrityError,
 )
-assert text.startswith("row 8: [301]"), text
+assert text.startswith("row 10003: [301]"), text
 """,
     )
-    assert [e["parameter_rows"] for e in standin.executions()] == [5, 5]
+    assert [e["parameter_rows"] for e in standin.executions()] == [10_000, 5]
 
 
 @pytest.mark.parametrize("marker", ["NONE_E1", "0_E1", "XXXXX_E1"])
