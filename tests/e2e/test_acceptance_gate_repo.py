@@ -11,7 +11,11 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 
-pytestmark = pytest.mark.skipif(shutil.which("cargo") is None, reason="needs cargo")
+# Only the CI job that builds the MCP server from source sets up a Rust toolchain.
+pytestmark = pytest.mark.skipif(
+    os.environ.get("HDB_MCP_BIN") is None or shutil.which("cargo") is None,
+    reason="needs HDB_MCP_BIN and cargo: a run from source with the repository toolchain",
+)
 
 
 def check(crate: Path, features: str, path: str) -> subprocess.CompletedProcess[str]:
@@ -25,8 +29,9 @@ def check(crate: Path, features: str, path: str) -> subprocess.CompletedProcess[
     (crate / "src/lib.rs").write_text(f"pub use {path};\n")
     shutil.copy(ROOT / "Cargo.lock", crate / "Cargo.lock")
     return subprocess.run(
-        ["cargo", "check", "--quiet"],
-        cwd=crate,
+        ["cargo", "check", "--quiet", "--manifest-path", str(crate / "Cargo.toml")],
+        # rustup picks the toolchain of the working directory, not that of the manifest.
+        cwd=ROOT,
         env={**os.environ, "CARGO_TARGET_DIR": str(ROOT / "target/acceptance-probe")},
         capture_output=True,
         text=True,

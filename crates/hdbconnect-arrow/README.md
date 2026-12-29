@@ -47,6 +47,7 @@ cargo add hdbconnect-arrow
 - Removed: `LendingBatchIterator`, `BatchProcessor`, `StreamingProcessor`, `FromHanaValue`, `SchemaFromHana`, `TypeCategory`, `HanaCompatibleBuilder::reset`, and `with_capacity` of `StringBuilderWrapper` and `LargeStringBuilderWrapper`.
 - A `HanaBatchProcessor` that could not convert a row refuses every later call.
 - The `profiling` feature installs no global allocator. See [Profiling Support](#profiling-support).
+- `traits::row::MockRow` and `traits::row::MockRowBuilder` need the `test-utils` feature, like their re-exports.
 
 ## Upgrading to 0.7
 
