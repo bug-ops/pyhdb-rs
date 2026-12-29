@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check that the formal-verify jobs stay isolated from the proof-building jobs.
+"""Check that the formal verify jobs stay isolated from the proof-building jobs.
 
 Spec 009 NFR-SEC-009-001. `formal-build` runs project proof code, so nothing it
 reports is a verdict; `formal-verify` is the verdict and must re-check the export
@@ -15,6 +15,12 @@ actions and every `mise run <task>` transitively (depends, depends_post, wait_fo
   `lean`, `elan`, `cargo`, and no task `formal`, `formal:build` or `formal:diff`;
 * the gate script `check-gate.sh` is only called with `verify` as its first argument;
 * no secrets, `github.token` or output of the build job.
+
+`formal-extract-verify` in `.github/workflows/formal.yml`, the L3 verdict over what `formal-extract`
+built, follows the same rules and may also run the two L3 fetch scripts, and `check-axioms.sh` with
+`verify` as its first argument. Since it trusts relative script paths, that job also must not set
+`defaults`, `working-directory`, `shell`, `BASH_ENV` or `continue-on-error` (except on the artifact
+download, whose absence the check step reports), and its run steps must not `cd`.
 
 An unresolved task fails. The script first checks itself: every forbidden sample
 below must be reported and the clean sample must pass.
@@ -36,7 +42,7 @@ level deep. A partial descent gives false assurance (the next level stays invisi
 so review of such scripts is the backstop.
 
 Usage: check-formal-isolation.py [--repo-root DIR]
-Exit status: 0 when both jobs pass, 1 on a violation, 2 on a usage or parse error.
+Exit status: 0 when every job passes, 1 on a violation, 2 on a usage or parse error.
 """
 
 from __future__ import annotations
@@ -57,7 +63,19 @@ from typing import cast
 import fast_yaml
 
 JOB = "formal-verify"
-WORKFLOWS = (".github/workflows/ci.yml", ".github/workflows/formal.yml")
+L3_JOB = "formal-extract-verify"
+TARGETS = (
+    (".github/workflows/ci.yml", JOB),
+    (".github/workflows/formal.yml", JOB),
+    (".github/workflows/formal.yml", L3_JOB),
+)
+L3_SCRIPTS = "formal/Extracted/scripts/"
+L3_FETCH_SCRIPTS = frozenset({L3_SCRIPTS + "fetch-tools.sh", L3_SCRIPTS + "fetch-mathlib.sh"})
+L3_VERIFY_SCRIPT = L3_SCRIPTS + "check-axioms.sh"
+L3_STARTUP_FILE = re.compile(r"\bBASH_ENV\b")
+L3_CHANGE_DIR = re.compile(
+    r"(?:^\s*|[;&|({]\s*|\b(?:then|do|else|builtin|command)\s+)(?:cd|pushd)\b", re.MULTILINE
+)
 ALLOWED_ACTIONS = frozenset(
     {
         "actions/checkout",
@@ -67,7 +85,7 @@ ALLOWED_ACTIONS = frozenset(
     }
 )
 CACHE_REQUIRED_ACTIONS = frozenset({"jdx/mise-action"})
-FORBIDDEN_TASKS = frozenset({"formal", "formal:build", "formal:diff"})
+FORBIDDEN_TASKS = frozenset({"formal", "formal:build", "formal:diff", "formal:extract"})
 MISE_CONFIG_DIRS = (".", ".config", ".mise", "mise", ".config/mise")
 CONF_D_DIRS = (".config/mise/conf.d", "mise/conf.d", ".mise/conf.d", ".config/mise.d")
 FILE_TASK_DIRS = (
@@ -91,7 +109,10 @@ FORBIDDEN_TEXT: tuple[tuple[re.Pattern[str], str], ...] = (
         re.compile(r"\bsecrets\b|\bgithub\s*(?:\.\s*token\b|\[)"),
         "uses a secret or the github token",
     ),
-    (re.compile(r"needs\.formal-build\.outputs"), "reads an output of formal-build"),
+    (
+        re.compile(r"needs\.formal-(?:build|extract)\.outputs"),
+        "reads an output of a job that builds proofs",
+    ),
 )
 MISE_CALL = re.compile(r"(?<![\w./-])mise\b([^\n;&|]*)")
 MISE_BUILTINS = frozenset(
@@ -122,7 +143,7 @@ MISE_BUILTINS = frozenset(
 )
 INTERPRETER_CALL = re.compile(
     r"(?:^|[;&|(]\s*|\bxargs\s+|\bexec\s+)(?:\w+=\S*\s+)*"
-    r"(?:(?:\S*/)?(?:bash|sh|zsh|python3?)|source|\.|uv\s+run)\s+(?:-\S+\s+)*(\S+)",
+    r"(?:(?:\S*/)?(?:bash|sh|zsh|python3?)|source|\.|uv\s+run)\s+(?:-\S+\s+)*(\S+)([^\n;&|]*)",
     re.MULTILINE,
 )
 OPAQUE_EXECUTION = re.compile(r"\beval\b|(?:bash|sh|zsh)\s+-\w*c\b|`|\|\s*(?:ba|z)?sh\b")
@@ -181,6 +202,7 @@ class Check:
     mise: Mise
     read_action: ActionReader
     repo_files: RepoFiles
+    job: str = JOB
     violations: list[str] = field(default_factory=list)
     gate_args: dict[str, set[str | None]] = field(default_factory=lambda: defaultdict(set))
     gate_tasks: set[str] = field(default_factory=set)
@@ -417,7 +439,7 @@ def scan_execution(text: str, check: Check, task: str | None) -> None:
             "opaque execution (eval, `sh -c`, backticks, pipe into a shell) cannot be checked"
         )
     for call in INTERPRETER_CALL.finditer(text):
-        if not call[1].endswith("check-gate.sh"):
+        if not (call[1].endswith("check-gate.sh") or allowed_l3_call(call[1], call[2], check.job)):
             check.fail(f"runs a script the check does not follow: {call[0].strip()}")
     for call in LOCAL_SCRIPT.finditer(text):
         check.fail(f"runs a script the check does not follow: {call[0].strip()}")
@@ -425,6 +447,14 @@ def scan_execution(text: str, check: Check, task: str | None) -> None:
         for expression in EXPRESSION.finditer(text):
             if expression[1] not in ALLOWED_EXPRESSIONS:
                 check.fail(f"expression `{expression[0]}` in a run step is not on the allow-list")
+
+
+def allowed_l3_call(script: str, arguments: str, job: str) -> bool:
+    if job != L3_JOB:
+        return False
+    if script == L3_VERIFY_SCRIPT:
+        return _first_word(arguments) == "verify"
+    return script in L3_FETCH_SCRIPTS
 
 
 def _first_word(text: str) -> str | None:
@@ -445,12 +475,35 @@ def check_step(step: dict[str, object], check: Check, depth: int) -> None:
     for pattern, reason in FORBIDDEN_TEXT:
         if pattern.search(serialized):
             check.fail(f"step `{step.get('name') or step.get('uses') or step.get('run')}` {reason}")
+    if check.job == L3_JOB:
+        check_l3_step(step, check, depth)
     uses = step.get("uses")
     run = step.get("run")
     if isinstance(run, str):
         scan_shell(run, check, None)
     if isinstance(uses, str):
         check_uses(uses, as_dict(step.get("with")), check, depth)
+
+
+def check_l3_step(step: dict[str, object], check: Check, depth: int) -> None:
+    """Reject what would change which file a relative script path of the L3 job runs."""
+    label = step.get("name") or step.get("uses") or step.get("run")
+    uses = str(step.get("uses", ""))
+    run = step.get("run")
+    problems: list[str] = []
+    if L3_STARTUP_FILE.search(json.dumps(step, default=str)):
+        problems.append("uses BASH_ENV")
+    if "working-directory" in step:
+        problems.append("sets working-directory")
+    # A composite action must name a shell.
+    if "shell" in step and not (depth and step["shell"] == "bash"):
+        problems.append("sets shell")
+    if "continue-on-error" in step and uses.split("@", 1)[0] != "actions/download-artifact":
+        problems.append("sets continue-on-error")
+    if isinstance(run, str) and L3_CHANGE_DIR.search(re.sub(r"[\"'\\]", "", run)):
+        problems.append("changes the directory")
+    for problem in problems:
+        check.fail(f"step `{label}` {problem}")
 
 
 def check_uses(uses: str, inputs: dict[str, object], check: Check, depth: int) -> None:
@@ -491,11 +544,12 @@ def check_job(
     where: str,
     repo_files: RepoFiles,
     read_action: ActionReader,
+    name: str = JOB,
 ) -> list[str]:
-    job = as_dict(as_dict(workflow.get("jobs")).get(JOB))
-    check = Check(where, Mise(), read_action, repo_files)
+    job = as_dict(as_dict(workflow.get("jobs")).get(name))
+    check = Check(where, Mise(), read_action, repo_files, name)
     if not job:
-        check.fail(f"job `{JOB}` not found")
+        check.fail(f"job `{name}` not found")
         return check.violations
     runs_on = job.get("runs-on")
     if not (isinstance(runs_on, str) and runs_on.startswith("ubuntu-")):
@@ -503,7 +557,15 @@ def check_job(
     for key in ("container", "services"):
         if key in job:
             check.fail(f"`{key}` is not allowed")
+    if name == L3_JOB:
+        for key in ("defaults", "continue-on-error"):
+            if key in job:
+                check.fail(f"job sets `{key}`")
+        if "defaults" in workflow:
+            check.fail("the workflow sets `defaults`")
     for source in (as_dict(workflow.get("env")), as_dict(job.get("env"))):
+        if name == L3_JOB and L3_STARTUP_FILE.search(json.dumps(source, default=str)):
+            check.fail("env uses BASH_ENV")
         for pattern, reason in FORBIDDEN_TEXT:
             if pattern.search(json.dumps(source, default=str)):
                 check.fail(f"env {reason}")
@@ -581,9 +643,23 @@ run = "bash .local/formal-gate/check-gate.sh"
 run = "lake build --wfail"
 [tasks."formal:diff"]
 run = "cargo test"
+[tasks."formal:extract"]
+run = "bash formal/Extracted/scripts/extract.sh"
 [tasks.formal]
 run = [{ task = "formal:build" }, { task = "formal:diff" }]
 """
+L3_CALL = f"bash {L3_VERIFY_SCRIPT} verify --export x"
+CLEAN_L3_JOB = (
+    CLEAN_JOB.replace("  formal-verify:", "  formal-extract-verify:")
+    .replace(
+        "mise run formal:gate -- verify --formal-dir formal",
+        f"bash {L3_SCRIPTS}fetch-tools.sh && {L3_CALL}",
+    )
+    .replace(
+        "      - uses: actions/download-artifact@",
+        "      - continue-on-error: true\n        uses: actions/download-artifact@",
+    )
+)
 
 
 @dataclass(frozen=True)
@@ -596,10 +672,22 @@ class Sample:
     action: str = CLEAN_ACTION
     extra_files: tuple[tuple[str, str], ...] = ()
     clean: bool = False
+    target: str = JOB
 
 
 def _run_step(command: str) -> str:
     return CLEAN_JOB.replace("mise run formal:gate -- verify --formal-dir formal", command)
+
+
+def _l3_sample(name: str, command: str) -> Sample:
+    return Sample(name, job=CLEAN_L3_JOB.replace(L3_CALL, command), target=L3_JOB)
+
+
+def _l3_key(name: str, key: str, before: str = "      - run:") -> Sample:
+    """The clean L3 job with `key` added to its run step, or to the line that `before` starts."""
+    step = before == "      - run:"
+    new = f"      - {key}\n        run:" if step else f"{key}\n{before}"
+    return Sample(name, job=CLEAN_L3_JOB.replace(before, new), target=L3_JOB)
 
 
 SAMPLES: tuple[Sample, ...] = (
@@ -714,6 +802,31 @@ SAMPLES: tuple[Sample, ...] = (
             ),
         ),
     ),
+    Sample("clean L3 job", job=CLEAN_L3_JOB, clean=True, target=L3_JOB),
+    _l3_sample("check-axioms.sh build", f"bash {L3_VERIFY_SCRIPT} build --export-out x"),
+    _l3_sample("check-axioms.sh without a subcommand", f"bash {L3_VERIFY_SCRIPT}"),
+    _l3_sample("second check-axioms.sh call", f"{L3_CALL} && bash {L3_VERIFY_SCRIPT}"),
+    _l3_sample("extract.sh in the L3 verify job", f"bash {L3_SCRIPTS}extract.sh"),
+    _l3_sample("formal:extract in the L3 verify job", "mise run formal:extract"),
+    _l3_sample("L3 build job output", "echo ${{ needs.formal-extract.outputs.x }}"),
+    Sample("L3 script in formal-verify", job=_run_step(L3_CALL)),
+    _l3_key("L3 step working-directory", "working-directory: dl"),
+    _l3_key("L3 step shell", "shell: bash --rcfile dl/x {0}"),
+    _l3_key("L3 step BASH_ENV", "env: {BASH_ENV: dl/x}"),
+    _l3_key("L3 step continue-on-error", "continue-on-error: true"),
+    _l3_key("L3 job BASH_ENV", "    env: {BASH_ENV: dl/x}", "    steps:"),
+    _l3_key("L3 job continue-on-error", "    continue-on-error: true", "    steps:"),
+    _l3_key("L3 job defaults", "    defaults: {run: {working-directory: dl}}", "    steps:"),
+    _l3_key("L3 workflow defaults", "defaults: {run: {shell: sh}}", "jobs:"),
+    _l3_sample("L3 leading cd", f"cd dl && {L3_CALL}"),
+    _l3_sample("L3 cd after a separator", f"true; pushd dl; {L3_CALL}"),
+    Sample(
+        "L3 indented cd",
+        job=CLEAN_L3_JOB.replace(
+            "- run: ", "- run: |\n          true\n            cd dl\n          "
+        ),
+        target=L3_JOB,
+    ),
 )
 
 
@@ -724,7 +837,7 @@ def run_sample(sample: Sample) -> list[str]:
     def read_action(_: str) -> dict[str, object] | None:
         return parse_yaml(sample.action, sample.name)
 
-    return check_job(workflow, sample.name, RepoFiles(None, files), read_action)
+    return check_job(workflow, sample.name, RepoFiles(None, files), read_action, sample.target)
 
 
 def self_check() -> list[str]:
@@ -749,13 +862,13 @@ def check_repository(root: Path) -> list[str]:
         return None
 
     violations: list[str] = []
-    for workflow_path in WORKFLOWS:
+    for workflow_path, job in TARGETS:
         text = repo_files.read(workflow_path)
         if text is None:
             violations.append(f"{workflow_path}: file not found")
             continue
         workflow = parse_yaml(text, workflow_path)
-        violations += check_job(workflow, f"{workflow_path}:{JOB}", repo_files, read_action)
+        violations += check_job(workflow, f"{workflow_path}:{job}", repo_files, read_action, job)
     return violations
 
 
@@ -773,7 +886,7 @@ def main() -> int:
     if violations:
         return 1
     print(
-        f"formal-verify isolation holds in {len(WORKFLOWS)} workflows; {len(SAMPLES)} self-check samples behave"
+        f"formal verify isolation holds in {len(TARGETS)} jobs; {len(SAMPLES)} self-check samples behave"
     )
     return 0
 

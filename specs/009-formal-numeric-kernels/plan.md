@@ -60,10 +60,10 @@ formal/                                 Lean package `hdb`
 ├── Hdb/Proofs/{Rescale,Rounding,Convert,Calendar,Temporal}.lean
 ├── Oracle.lean, trace.yaml, events/
 .github/formal-paths.txt, workflows/{ci,formal}.yml
-.config/mise/config.toml                lean 4.37.1, formal:* tasks
+.config/mise/config.toml                lean 4.36.0, formal:* tasks
 ```
 
-Layout slots for the deferred work: D5-D7 add `Model/{Wire,Fit}.lean`, `Spec/Binding.lean`, `Proofs/Binding.lean`; L3 adds `formal/Extracted/` as a separate Lake package.
+Layout slots for the deferred work: D5-D7 add `Model/{Wire,Fit}.lean`, `Spec/Binding.lean`, `Proofs/Binding.lean`; L3 is `formal/Extracted/`, a separate Lake package (`Generated/`, `External/`, `Spec/`, `Proofs/`, `scripts/`, `tools.toml`), with the tasks `formal:extract` and `formal:verify` and the `formal-extract*` jobs of `formal.yml`.
 
 ## 3. Data Model
 
@@ -125,7 +125,7 @@ Single PR; Rust behaviour change first. Statements go to the user for approval a
 ## 10. Follow-ups (not in this change)
 
 - The upstream isolation check of the verify job is not parameterized for a consumer repository; fix upstream: tech-debt, P3.
-- L3: #418. Live verification of the hybrid calendar (A2) and of the 112-bit wire behaviour (A7) needs a HANA server (#354).
+- L3 for the kernels other than `days_from_civil`, `divide_half_even` and `rescale_i128`. Live verification of the hybrid calendar (A2) and of the 112-bit wire behaviour (A7) needs a HANA server (#354).
 
 ## 11. Deviations
 

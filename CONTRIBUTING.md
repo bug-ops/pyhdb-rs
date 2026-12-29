@@ -164,8 +164,8 @@ cd python && mypy pyhdb_rs
 cargo nextest run --workspace --all-features --exclude hdbconnect-py
 cargo nextest run -p hdbconnect-py --all-features
 
-# Doc tests
-cargo test --doc -p hdbconnect-arrow --all-features
+# Doc tests of every crate (`mise run test:doc` also links libpython)
+cargo test --doc --workspace --all-features
 
 # Python tests (run from python/, with the extension built)
 cd python && pytest --benchmark-disable
@@ -174,7 +174,7 @@ cd python && pytest --benchmark-disable
 cargo llvm-cov --workspace --all-features --exclude hdbconnect-py
 ```
 
-The same checks run as mise tasks: `mise run test:rust`, `mise run test:rust-py`, `mise run test:python` (after `mise run wheel:build` and `mise run py:install-wheel`) and `mise run coverage:rust`. Python benchmarks run with `mise run bench:python`.
+The same checks run as mise tasks: `mise run test:rust`, `mise run test:rust-py`, `mise run test:doc`, `mise run test:python` (after `mise run wheel:build` and `mise run py:install-wheel`) and `mise run coverage:rust`. Python benchmarks run with `mise run bench:python`.
 
 ### End-to-end tests
 
@@ -241,18 +241,30 @@ The Lean toolchain is pinned in `.config/mise/config.toml`; install it with `mis
 mise run formal:build   # lake build --wfail: model, statements and proofs, warnings are errors
 mise run formal:diff    # differential tests of the Rust kernels against the Lean oracle
 mise run formal:gate    # lean-verify gate: statements are traced, approved and proved
-mise run formal         # all three, in order
+mise run formal:extract # L3: extract the kernels, fail on drift, build their proofs
+mise run formal:verify  # L3: check those proofs and the statement approval
+mise run formal         # all five, in order
 ```
 
 `formal:diff` runs 5000 cases by default; raise it with `PROPTEST_CASES=50000 mise run formal:diff`. `formal:gate` fetches the pinned gate scripts into `.local/formal-gate`, so it needs network access on the first run.
 
+### Extracted kernels (L3)
+
+The layers above prove the model; differential tests tie the Rust code to it. For three kernels (`days_from_civil`, `divide_half_even`, `rescale_i128`) `formal/Extracted/`, a separate Lake package, closes that gap: Charon and Aeneas translate the Rust code to Lean (`Generated/`), and proofs show that on the inputs their statements cover the translation does not panic and returns the model's result (`divide_half_even` is covered for divisors `10^0` to `10^38` only). The proofs rest on that translation and on the hand-written models of standard-library functions in `External/`.
+
+`formal:extract` downloads Aeneas and Mathlib (about 7 GB on disk) and a Rust nightly, with every download checked against a digest pinned in `formal/Extracted/tools.toml`. It needs Linux x86_64 or macOS on Apple silicon. Each run uninstalls the `nightly-2026-11-25` toolchain of your rustup home and installs it again with the components Charon needs, so other components or targets you added to that nightly are lost. `mise run formal` includes this task. When a change to a kernel moves the extracted code, run `bash formal/Extracted/scripts/extract.sh --update`, review the diff of `Generated/` and fix the proofs.
+
+`formal:verify` re-checks the export of `formal:extract` against statements built without the proofs. Run on the machine that built the proofs it contains nothing; the verdict is the `formal-extract-verify` job.
+
 ### When CI runs it
 
-The formal jobs run on a pull request only when it touches a path listed in `.github/formal-paths.txt`. Edit that list when you add a file the kernels or the Lean package depend on. A scheduled run (`.github/workflows/formal.yml`) repeats the checks every night with more differential cases and catches dependency or toolchain drift.
+The formal jobs run on a pull request only when it touches a path listed in `.github/formal-paths.txt`. Edit that list when you add a file the kernels or the Lean package depend on. A scheduled run (`.github/workflows/formal.yml`) repeats the checks every night with more differential cases and catches dependency or toolchain drift. L3 runs only there, not on pull requests: after changing an extracted kernel or anything under `formal/Extracted/`, start `formal.yml` on your branch.
 
 ### Changing statements
 
 The approved statements in `formal/Hdb/Spec/` and the definitions they rely on in `formal/Hdb/Model/` are hashed by the gate. Do not edit them to make a proof pass. A change goes through the statement-approval flow: propose the new statements, record the approval as a `formal/events/` entry, then prove. Without a matching approval the gate fails. Proofs in `formal/Hdb/Proofs/` can change freely as long as they still prove the approved statements.
+
+The same holds for L3: `formal/Extracted/Spec/` and `formal/Extracted/External/` are hashed together with the L2 statements, and an approval record in `formal/Extracted/approvals/` must match them.
 
 ## Pull Request Process
 
@@ -267,7 +279,7 @@ The approved statements in `formal/Hdb/Spec/` and the definitions they rely on i
    mise run deny
    ```
 
-   `mise run ci` runs the `CI Gate` checks in order: formatting, clippy (workspace and per MCP feature), ruff and mypy, the workflow checks (actionlint, zizmor, formal-verify isolation), Rust tests including `hdbconnect-py`, the MSRV check, the wheel build, Python tests, the stub check and the end-to-end tests. The MCP Docker image and the Python 3.13, 3.14, 3.14t, 3.15 and 3.15t legs run only in CI (set `MISE_ENV=py313`, `py314`, `py314t`, `py315` or `py315t` to run the Python tasks, for example `MISE_ENV=py315 mise run test:python`, on that interpreter). No task needs a HANA instance: the end-to-end tests use the in-repository stand-in, and Python tests that need a live database skip themselves when `HANA_TEST_URI` is unset.
+   `mise run ci` runs the `CI Gate` checks in order: formatting, clippy (workspace and per MCP feature), ruff and mypy, the workflow checks (actionlint, zizmor, formal-verify isolation), Rust tests including `hdbconnect-py`, doc tests, the MSRV check, the wheel build, Python tests, the stub check and the end-to-end tests. The MCP Docker image and the Python 3.13, 3.14, 3.14t, 3.15 and 3.15t legs run only in CI (set `MISE_ENV=py313`, `py314`, `py314t`, `py315` or `py315t` to run the Python tasks, for example `MISE_ENV=py315 mise run test:python`, on that interpreter). No task needs a HANA instance: the end-to-end tests use the in-repository stand-in, and Python tests that need a live database skip themselves when `HANA_TEST_URI` is unset.
 
 4. **Update documentation**: If your changes affect the public API, update the relevant documentation
 
