@@ -12,7 +12,7 @@ use tracing_subscriber::{EnvFilter, Layer};
 
 use super::fmt_layer;
 use crate::Result;
-use crate::config::{TelemetryConfig, redacted_endpoint};
+use crate::config::{RedactedEndpoint, TelemetryConfig, redacted_endpoint};
 
 static TRACER_PROVIDER: std::sync::OnceLock<SdkTracerProvider> = std::sync::OnceLock::new();
 
@@ -33,12 +33,15 @@ pub fn init_telemetry(config: &TelemetryConfig) -> Result<()> {
             .with_endpoint(endpoint)
             .build()
             .map_err(|e| {
-                // The error quotes the endpoint, so it is shown only if nothing of that is hidden.
                 let shown = redacted_endpoint(endpoint);
-                let cause = if shown == endpoint.as_str() {
-                    e.to_string()
-                } else {
-                    "the reason is withheld, as it can quote the secrets of the endpoint".to_owned()
+                // The error quotes the endpoint, so it is shown only if nothing of that is hidden.
+                let cause = match &shown {
+                    RedactedEndpoint::Whole(_) => e.to_string(),
+                    RedactedEndpoint::Unparsable(reason) => reason.to_string(),
+                    RedactedEndpoint::Partial(_) => {
+                        "the reason is withheld, as it can quote the secrets of the endpoint"
+                            .to_owned()
+                    }
                 };
                 crate::ConfigError::unusable(
                     format!("Failed to create OTLP exporter for {shown}"),

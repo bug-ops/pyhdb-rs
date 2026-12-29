@@ -62,7 +62,7 @@ IF a configuration value or a key of a configuration file is invalid or unknown 
 
 ### FR-003
 
-THE SYSTEM SHALL support stdio (default) and, with feature `http`, streamable HTTP at `/mcp` with `/health`, configurable bind address (default 127.0.0.1:8080) and CORS origin. `/health` needs no credentials and returns `status` and `version`; `/metrics` and `/mcp` are behind authentication. CORS allows GET, POST and DELETE with the MCP request headers and exposes `Mcp-Session-Id`; an invalid origin is a configuration error. Unless the configured origin is `*`, a request to `/mcp` with another `Origin` gets 403 before any tool runs, and one without `Origin` is not affected; a configured origin of a scheme without a default port and without a port matches every port. A request header must arrive within 10 s. At most 512 connections are served; above that `/health` still answers and other requests get 503 with `Connection: close` (at most 32 such connections). At most 256 sessions exist, and with JWT authentication at most 32 per subject; an `initialize` above a limit gets 503 with `Retry-After`. A slot is reserved before the session is created and freed when creation fails, is cancelled or the session ends.
+THE SYSTEM SHALL support stdio (default) and, with feature `http`, streamable HTTP at `/mcp` with `/health`, configurable bind address (default 127.0.0.1:8080) and CORS origin. `/health` needs no credentials and returns `status` and `version`; `/metrics` and `/mcp` are behind authentication. CORS allows GET, POST and DELETE with the MCP request headers and exposes `Mcp-Session-Id`; an invalid origin is a configuration error; the default port of the scheme may be written and is dropped. Unless the configured origin is `*`, a request to `/mcp` with another `Origin` gets 403 before any tool runs, and one without `Origin` is not affected; a configured origin of a scheme without a default port and without a port matches every port. A request header must arrive within 10 s. At most 512 connections are served; above that `/health` still answers and other requests get 503 with `Connection: close` (at most 32 such connections). At most 256 sessions exist, and with JWT authentication at most 32 per subject; an `initialize` above a limit gets 503 with `Retry-After`. A slot is reserved before the session is created and freed when creation fails, is cancelled or the session ends.
 
 **Priority**: must
 
@@ -115,7 +115,7 @@ WHERE feature `telemetry` is enabled THE SYSTEM SHALL export traces over OTLP to
 
 ### FR-011
 
-THE SYSTEM SHALL write logs to stderr, optionally as JSON, keeping stdout for the stdio protocol and omitting credentials. Of the OTLP endpoint only scheme, host and port are shown, and nothing of it if an `@` follows the authority.
+THE SYSTEM SHALL write logs to stderr, optionally as JSON, keeping stdout for the stdio protocol and omitting credentials. Of the OTLP endpoint only scheme, host and port are shown, and nothing of it if an `@` follows the authority or it is not a URL. The exporter's reason for refusing an endpoint is shown only when nothing of the endpoint is hidden; for an endpoint that is not a URL, the parse error is shown instead.
 
 **Priority**: must
 
@@ -127,7 +127,7 @@ THE SYSTEM SHALL ship a Dockerfile, Kubernetes manifests and a systemd unit that
 
 ### FR-013
 
-THE SYSTEM SHALL establish TLS to HANA, identity providers and telemetry collectors without panicking, preferring hybrid post-quantum key exchange. Sessions to HANA report application `hdbconnect-mcp` and the server version.
+THE SYSTEM SHALL establish TLS to HANA, identity providers and telemetry collectors without panicking, preferring hybrid post-quantum key exchange. Sessions to HANA report application `hdbconnect-mcp` and the server version, and as application source the name of the tool that is using them.
 
 **Priority**: must
 
@@ -159,7 +159,7 @@ WHERE feature `auth` is enabled THE SYSTEM SHALL let a library user restrict tok
 
 ### FR-018
 
-WHEN tool results are read THE SYSTEM SHALL fetch and convert rows one by one and keep the retained JSON of a response within 8 MiB, procedure result sets included, marking a stopped read `truncated`.
+WHEN tool results are read THE SYSTEM SHALL fetch and convert rows one by one and keep the retained JSON of a response within 8 MiB, procedure result sets included, marking a stopped read `truncated`. A fetch asks for about as many rows as the budget still holds, judged by the average row read so far, and, after the first 32 rows, for at most the largest power of two among the rows read, up to 1024. This bounds rows that turn out much wider than the earlier ones only early in a result: after about a thousand narrow rows, one fetch can still buffer 1024 wide ones (about 200 MB at 200 kB a row).
 
 **Priority**: must
 

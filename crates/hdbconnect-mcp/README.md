@@ -44,6 +44,7 @@ cargo install --path .
 - An unknown key in the config file stops the server, and a file in the working directory [may not set some keys](#configuration-file).
 - A limit of `0` and a CORS origin that no browser would send are rejected.
 - Library users: the error enums, `CacheNamespace` and the configuration structs are `#[non_exhaustive]`. Add a wildcard arm to a `match`, and build a configuration from `new()`, `default()` or `ConfigBuilder` and then set its fields.
+- Library users: `Error::RelationNotFound` holds `name` as a `CatalogName`, spelled as the caller wrote it.
 - In a build with `auth` and `http`, an `[auth]` table or any `MCP_AUTH_*` variable now turns on [JWT authentication](#jwt-authentication), and incomplete settings stop the server.
 
 ## Upgrading to 0.7
@@ -144,7 +145,7 @@ hdbconnect-mcp --url "hdbsql://host:39017"
 
 `HANA_PASSWORD_FILE` names a file that holds the password instead; one trailing newline is removed. Setting both variables is an error.
 
-HANA shows the sessions of the server as application `hdbconnect-mcp`, with its version.
+HANA shows the sessions of the server as application `hdbconnect-mcp`, with its version. The application source of a session is the name of the tool that last used it.
 
 ### TLS certificates
 
@@ -201,7 +202,7 @@ With the stdio transport, closing standard input asks the server to exit: calls 
 With the HTTP transport:
 
 - Set `MCP_HTTP_ALLOWED_HOSTS` (or `[http] allowed_hosts`) to the `Host` header values the server accepts, for example when clients reach it through a public DNS name. It accepts loopback names otherwise.
-- Set `MCP_CORS_ORIGIN` (or `[http] cors_origin`) to the browser origin that may call the server, `*` or `scheme://host[:port]`. The default is `http://localhost:3000`. A request to `/mcp` with any other `Origin` header gets 403, unless the value is `*`; a request without that header is not affected. For a scheme without a default port, such as `tauri://localhost`, an origin without a port matches every port.
+- Set `MCP_CORS_ORIGIN` (or `[http] cors_origin`) to the browser origin that may call the server, `*` or `scheme://host[:port]`; a default port such as `:443` for `https` may be written. The default is `http://localhost:3000`. A request to `/mcp` with any other `Origin` header gets 403, unless the value is `*`; a request without that header is not affected. For a scheme without a default port, such as `tauri://localhost`, an origin without a port matches every port.
 - The server holds at most 256 MCP sessions (32 per subject with [JWT authentication](#jwt-authentication)) and 512 connections, and closes a connection that does not send its request headers within 10 seconds, which includes an idle keep-alive connection: give a reverse proxy a shorter keep-alive timeout towards the server. It does not share these limits fairly between clients: without authentication one client can take all of them, so put a reverse proxy in front of an exposed server.
 
 ### Docker
@@ -329,7 +330,7 @@ Execute SQL queries with configurable row limits.
 
 A LOB or binary value larger than 1 MiB is cut and returned as `{ "truncated": true, "total_bytes": 5242880, "data": "..." }`.
 
-Row data in one response is limited to 8 MiB, and rows are fetched in batches sized to what is left of that limit. The result's `truncated` field is `true` when rows are omitted because of this limit or the row limit. Value conversion, including LOB reads, must finish within `--query-timeout`.
+Row data in one response is limited to 8 MiB, and rows are fetched in batches sized to what is left of that limit, judged by the average size of the rows read so far. A batch also at most doubles what was read, up to 1024 rows. Rows that are much wider than the ones before them are therefore held back early in a result only: after about a thousand narrow rows, a single batch can still hold 1024 wide ones in memory, which is about 200 MB at 200 kB a row. The result's `truncated` field is `true` when rows are omitted because of this limit or the row limit. Value conversion, including LOB reads, must finish within `--query-timeout`.
 
 > [!CAUTION]
 > In read-only mode (default), each statement must be one of:

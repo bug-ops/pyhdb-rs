@@ -161,20 +161,36 @@ pub enum Tool {
 }
 
 impl Tool {
+    const ALL: [Self; 9] = [
+        Self::Ping,
+        Self::ListSchemas,
+        Self::ListTables,
+        Self::DescribeTable,
+        Self::ExecuteSql,
+        Self::ExecuteDml,
+        Self::ListProcedures,
+        Self::DescribeProcedure,
+        Self::CallProcedure,
+    ];
+
+    /// What clients call the tool.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Ping => "ping",
+            Self::ListSchemas => "list_schemas",
+            Self::ListTables => "list_tables",
+            Self::DescribeTable => "describe_table",
+            Self::ExecuteSql => "execute_sql",
+            Self::ExecuteDml => "execute_dml",
+            Self::ListProcedures => "list_procedures",
+            Self::DescribeProcedure => "describe_procedure",
+            Self::CallProcedure => "call_procedure",
+        }
+    }
+
     /// The tool that clients call `name`.
     pub fn named(name: &str) -> Option<Self> {
-        Some(match name {
-            "ping" => Self::Ping,
-            "list_schemas" => Self::ListSchemas,
-            "list_tables" => Self::ListTables,
-            "describe_table" => Self::DescribeTable,
-            "execute_sql" => Self::ExecuteSql,
-            "execute_dml" => Self::ExecuteDml,
-            "list_procedures" => Self::ListProcedures,
-            "describe_procedure" => Self::DescribeProcedure,
-            "call_procedure" => Self::CallProcedure,
-            _ => return None,
-        })
+        Self::ALL.into_iter().find(|tool| tool.name() == name)
     }
 }
 
@@ -222,18 +238,6 @@ mod tests {
     use super::*;
     use crate::security::SchemaFilter;
 
-    const TOOLS: [Tool; 9] = [
-        Tool::Ping,
-        Tool::ListSchemas,
-        Tool::ListTables,
-        Tool::DescribeTable,
-        Tool::ExecuteSql,
-        Tool::ExecuteDml,
-        Tool::ListProcedures,
-        Tool::DescribeProcedure,
-        Tool::CallProcedure,
-    ];
-
     fn caller(access: AccessLevel, tenant: Option<&str>) -> Caller {
         let tenant = tenant
             .map(|schema| TenantSchema::new(Identifier::try_from(schema.to_string()).unwrap()));
@@ -242,7 +246,7 @@ mod tests {
 
     fn allowed(caller: &Caller, sql: &str) -> Vec<Tool> {
         let arguments = json!({ "sql": sql });
-        TOOLS
+        Tool::ALL
             .into_iter()
             .filter(|&tool| caller.authorize(tool, arguments.as_object()).is_ok())
             .collect()
@@ -259,7 +263,7 @@ mod tests {
         assert!(!execute.contains(&Tool::ExecuteDml) && !execute.contains(&Tool::ExecuteSql));
 
         let write = allowed(&caller(AccessLevel::Write, None), "DELETE FROM T");
-        assert_eq!(write, TOOLS);
+        assert_eq!(write, Tool::ALL);
     }
 
     #[test]

@@ -10,7 +10,7 @@ use url::Url;
 
 use super::auth::AuthSettings;
 use super::dml::{AllowedOperations, DmlConfig};
-use super::http::{CorsOrigin, HttpConfig};
+use super::http::{CorsOrigin, HttpConfig, spells};
 use super::procedure::ProcedureConfig;
 use crate::access::AccessMode;
 #[cfg(all(feature = "auth", feature = "http"))]
@@ -39,25 +39,56 @@ impl std::fmt::Debug for Redacted<'_> {
     }
 }
 
+/// What may be shown of an endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RedactedEndpoint {
+    /// The text stands for the whole endpoint: nothing of it is left out.
+    Whole(String),
+    /// Something that can be secret is left out.
+    Partial(String),
+    /// Not a URL, so nothing of it is shown; the reason quotes nothing of it either.
+    Unparsable(url::ParseError),
+}
+
+/// Stands for text that cannot be shown at all.
+const HIDDEN_ENDPOINT: &str = "<redacted>";
+
+impl std::fmt::Display for RedactedEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Whole(shown) | Self::Partial(shown) => shown,
+            Self::Unparsable(_) => HIDDEN_ENDPOINT,
+        })
+    }
+}
+
 /// The `scheme://host[:port]` of `endpoint`, which is all that is shown of it.
 ///
 /// `<redacted>` without a host, or with an `@` behind it: an unescaped `/`, `?` or `#` in a
 /// password moves the rest of the credentials there and leaves their start as host and port.
-pub fn redacted_endpoint(endpoint: &str) -> String {
-    let url = Url::parse(endpoint).ok().filter(|url| {
-        [Some(url.path()), url.query(), url.fragment()]
-            .into_iter()
-            .flatten()
-            .all(|part| !part.contains('@'))
-    });
-    let Some((url, host)) = url.as_ref().and_then(|url| Some((url, url.host_str()?))) else {
-        return "<redacted>".to_owned();
+pub fn redacted_endpoint(endpoint: &str) -> RedactedEndpoint {
+    let url = match Url::parse(endpoint) {
+        Ok(url) => url,
+        Err(reason) => return RedactedEndpoint::Unparsable(reason),
+    };
+    let moved = [Some(url.path()), url.query(), url.fragment()]
+        .into_iter()
+        .flatten()
+        .any(|part| part.contains('@'));
+    let Some(host) = url.host_str().filter(|_| !moved) else {
+        return RedactedEndpoint::Partial(HIDDEN_ENDPOINT.to_owned());
     };
     let scheme = url.scheme();
-    url.port().map_or_else(
+    let shown = url.port().map_or_else(
         || format!("{scheme}://{host}"),
         |port| format!("{scheme}://{host}:{port}"),
-    )
+    );
+    // Judged by the text, as parsing drops things such as `secret/..` that were written.
+    if spells(endpoint.trim_suffix('/'), &shown, &url) {
+        RedactedEndpoint::Whole(shown)
+    } else {
+        RedactedEndpoint::Partial(shown)
+    }
 }
 
 /// Server configuration
@@ -284,7 +315,9 @@ impl std::fmt::Debug for TelemetryConfig {
         f.debug_struct("TelemetryConfig")
             .field(
                 "otlp_endpoint",
-                &otlp_endpoint.as_deref().map(redacted_endpoint),
+                &otlp_endpoint
+                    .as_deref()
+                    .map(|endpoint| redacted_endpoint(endpoint).to_string()),
             )
             .field("service_name", service_name)
             .field("log_level", log_level)
@@ -1229,6 +1262,35 @@ mod tests {
     }
 
     #[test]
+    fn only_an_endpoint_shown_in_full_counts_as_whole() {
+        for endpoint in [
+            "http://collector",
+            "http://collector/",
+            "http://collector:80",
+            "https://collector:443/",
+            "http://collector:4317",
+        ] {
+            let shown = redacted_endpoint(endpoint);
+            assert!(matches!(shown, RedactedEndpoint::Whole(_)), "{endpoint}");
+        }
+        for endpoint in [
+            "http://user@collector",
+            "http://collector//",
+            "http://collector/v1",
+            "http://collector/s3cret/..",
+            "http://collector?s3cret",
+            "http://collector#s3cret",
+        ] {
+            let shown = redacted_endpoint(endpoint);
+            assert!(matches!(shown, RedactedEndpoint::Partial(_)), "{endpoint}");
+        }
+        assert_eq!(
+            redacted_endpoint("http://user:s3cret@exa mple"),
+            RedactedEndpoint::Unparsable(url::ParseError::IdnaError)
+        );
+    }
+
+    #[test]
     fn the_endpoint_keeps_no_secret_when_shown() {
         for (endpoint, shown) in [
             ("http://collector:4317", "http://collector:4317"),
@@ -1243,7 +1305,7 @@ mod tests {
             ("http://user:s3cret@exa mple", "<redacted>"),
             ("user:s3cret@nowhere", "<redacted>"),
         ] {
-            assert_eq!(redacted_endpoint(endpoint), shown, "{endpoint}");
+            assert_eq!(redacted_endpoint(endpoint).to_string(), shown, "{endpoint}");
         }
 
         let builder = ConfigBuilder::new()
