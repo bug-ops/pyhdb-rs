@@ -28,15 +28,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A working-directory config file that would hide an operator file with `[auth]` stops startup (#550)
   - Every `call_procedure` discards its database session (#550)
   - The sample k8s Secret moved to `secret.yaml.example` and needs `password` and `bearer-token` keys (#550)
-- **`hdbconnect-arrow`**: `FixedSizeBinaryBuilderWrapper::new` returns `Result` and rejects a negative width
+- **`hdbconnect-arrow`**: `FixedSizeBinaryBuilderWrapper::new` returns `Result` and rejects a negative width (#568)
 - **`pyhdb-rs`**
   - Parameters that are not a sequence raise `ProgrammingError` instead of `TypeError`
   - `hour`, `minute`, `second` and `microsecond` overrides of `datetime`/`time` subclasses are ignored when a parameter is bound
-  - Rust API: `get_*_cls`, `PoolConfig`, `CachedPreparedStatement` and `PreparedStatementCache::get_mut`/`peek` are removed; `PreparedStatementCache::new` takes `NonZeroUsize`
+  - Rust API: `get_*_cls`, `PoolConfig`, `CachedPreparedStatement` and `PreparedStatementCache::get_mut`/`peek` are removed; `PreparedStatementCache::new` takes `NonZeroUsize` (#568)
 - **`hdbconnect-mcp`**
   - HTTP `/mcp` answers 403 to an `Origin` other than the configured one, unless it is `*`
   - `TransportMode`, `DmlOperation`, `AuthMode`, `SchemaMappingStrategy`, `InvalidBearerToken`, `CacheBackend`, `CacheScope`, `CacheEntry`, `SchemaFilter`, `PingStatus`, `ProcedureStatus` and `DmlStatus` are `#[non_exhaustive]`
-  - The `Config` getters that duplicated public fields are removed
+  - The `Config` getters that duplicated public fields are removed (#568)
 
 ### Added
 
@@ -48,14 +48,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `HANA_PASSWORD_FILE`, `MCP_HTTP_BEARER_TOKEN_FILE`, `[dml]`, `[procedure]` and `[http]` config sections (#550)
   - Cancellation of tool calls, tracing spans, connection and session limits (#550)
 - **CI**: tool drift report, lockfile audit, release dry run (#550)
-- **Docs**: `hdbconnect-arrow` API examples compile as doc tests
+- **Docs**: `hdbconnect-arrow` API examples compile as doc tests (#568)
 
 ### Changed
 
 - **Build**: Lean 4.37.1, updated tools, hardened systemd and Kubernetes samples (#550)
-- **`hdbconnect-mcp`**: HANA sessions report the application name and version; `rmcp` is built without default features; the README states what happens to running calls when stdio input closes
-- **Release**: crates are verified in a job without a publishing token; Linux MCP binaries are built with a pinned, checksum-verified rustup and Rust version
-- **CI**: the tool drift report covers the release build pins; the Safety Review Audit workflow is removed
+- **`hdbconnect-mcp`**: HANA sessions report the application name and version; `rmcp` is built without default features; the README states what happens to running calls when stdio input closes (#568)
+- **Release**: crates are verified in a job without a publishing token; Linux MCP binaries are built with a pinned, checksum-verified rustup and Rust version (#568)
+- **CI**: the tool drift report covers the release build pins; the Safety Review Audit workflow is removed (#568)
 
 ### Fixed
 
@@ -67,12 +67,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Health checks work with a bearer token; CORS allows browser MCP clients (#550)
   - Config errors no longer quote file content; session-changing statements do not affect other clients (#550)
   - Response and cache sizes are bounded by bytes; cache metrics are recorded; a driver panic returns an error reply (#550)
-- **`pyhdb-rs`**: `executemany` and `executemany_arrow` name the refused row in server errors when the reply identifies it
+- **`pyhdb-rs`**: `executemany` and `executemany_arrow` name the refused row in server errors when the reply identifies it (#568)
 - **`hdbconnect-mcp`**
   - Logs, `Debug` output and exporter errors show only scheme, host and port of the OTLP endpoint
   - A cache TTL too large for the clock no longer panics
-  - The DML confirmation no longer asks to type `yes`; the `describe_table` not-found message keeps schema and name apart
-- **Docs**: stale Python and MCP doc examples are corrected
+  - The DML confirmation no longer asks to type `yes`; the `describe_table` not-found message keeps schema and name apart (#568)
+- **Docs**: stale Python and MCP doc examples are corrected (#568)
 
 ## [0.7.0] - 2026-12-21
 
