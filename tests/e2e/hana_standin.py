@@ -33,6 +33,10 @@ Statements are answered by the case-insensitive markers they contain:
 ``SLOWFETCH``       every fetch is answered after 100 ms
 ``SLEEP_<ms>``      delayed answer
 ``AFFECT_<n>``      DML reports ``n`` affected rows
+``BATCHERR_<r>_E<n>``  DML fails with ``n`` server errors next to the row results ``r``, one
+                    character per result (``1`` done, ``0`` no row, ``X`` failed) or ``NONE``
+                    for no results; ``_AT<k>`` fails only the k-th execution of the session,
+                    ``_C<code>`` replaces the unique constraint error 301
 ``BINPARAM``        placeholders are described as VARBINARY instead of INTEGER
 ``TSPARAM``         placeholders are described as TIMESTAMP instead of INTEGER
 ``REALPARAM``       placeholders are described as REAL instead of INTEGER
@@ -199,11 +203,21 @@ class CloseSessionError(Exception):
 
 
 class ServerError(Exception):
-    def __init__(self, code: int, message: str, sqlstate: bytes = b"HY000") -> None:
+    def __init__(
+        self,
+        code: int,
+        message: str,
+        sqlstate: bytes = b"HY000",
+        *,
+        count: int = 1,
+        row_results: tuple[int, ...] = (),
+    ) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
         self.sqlstate = sqlstate
+        self.count = count
+        self.row_results = row_results
 
 
 def _padding(length: int) -> int:
@@ -247,10 +261,19 @@ def _reply(
     return message + segment + body
 
 
-def _error_part(error: ServerError) -> bytes:
+def _error_parts(error: ServerError) -> list[bytes]:
     text = error.message.encode()
-    body = struct.pack("<iiib", error.code, 0, len(text), 1) + error.sqlstate + text
-    return _part(PartKind.ERROR, body + b"\0" * (8 - (18 + len(text)) % 8))
+    entry = struct.pack("<iiib", error.code, 0, len(text), 1) + error.sqlstate + text
+    entry += b"\0" * (8 - (18 + len(text)) % 8)
+    parts = [_part(PartKind.ERROR, entry * error.count, error.count)]
+    if results := error.row_results:
+        body = struct.pack(f"<{len(results)}i", *results)
+        parts.append(_part(PartKind.ROWS_AFFECTED, body, len(results)))
+    return parts
+
+
+_BATCH_ERROR = re.compile(r"BATCHERR_([10X]+|NONE)_E(\d+)(?:_AT(\d+))?(?:_C(\d+))?")
+_ROW_RESULTS = {"1": 1, "0": 0, "X": -3}
 
 
 def _length_prefixed(data: bytes) -> bytes:
@@ -798,6 +821,7 @@ class Session:
     stall_reset: bool = False
     fail_commit: bool = False
     stall_commit: bool = False
+    batch_executions: int = 0
 
     def _new_id(self) -> int:
         self.next_id += 1
@@ -945,6 +969,7 @@ class Session:
         verb = words[0] if words else ""
         match verb:
             case "INSERT" | "UPSERT" | "UPDATE" | "DELETE":
+                self._fail_batch(upper)
                 affected = re.search(r"AFFECT_(\d+)", upper)
                 counts = [int(affected.group(1))] if affected else [1] * parameter_rows
                 body = struct.pack(f"<{len(counts)}i", *counts)
@@ -966,6 +991,21 @@ class Session:
                 return FunctionCode.PROCEDURE_CALL, [_part(PartKind.OUTPUT_PARAMETERS, body)]
             case _:
                 return self._select(sql, parameters or [])
+
+    def _fail_batch(self, upper: str) -> None:
+        if (marker := _BATCH_ERROR.search(upper)) is None:
+            return
+        results, errors, at, code = marker.groups()
+        self.batch_executions += 1
+        if at is not None and int(at) != self.batch_executions:
+            return
+        raise ServerError(
+            int(code or 301),
+            "stand-in: batch failure",
+            b"23000" if code is None else b"HY000",
+            count=int(errors),
+            row_results=() if results == "NONE" else tuple(_ROW_RESULTS[r] for r in results),
+        )
 
     def _select(self, sql: str, parameters: Parameters) -> tuple[FunctionCode, list[bytes]]:
         upper = sql.upper()
@@ -1074,7 +1114,7 @@ class StandIn:
                     session_id,
                     request.sequence,
                     FunctionCode.NIL,
-                    [_error_part(error)],
+                    _error_parts(error),
                     error=True,
                 )
             writer.write(reply)
