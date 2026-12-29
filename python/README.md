@@ -258,6 +258,17 @@ HANA counts days in a hybrid calendar: labels up to `1582-10-04` are Julian, lab
 
 In `executemany`, a `DataError` or `ProgrammingError` raised while a row is added to the batch names that row (`row N: ...`). An error of the server, such as a constraint violation, also names the first refused row if the reply reports one result for every row of the batch, an error for every failed one and a success for the last row. Otherwise no row is named. In particular, none is named when the last row of the batch was refused, which includes every batch of one row.
 
+After a successful `executemany` or `executemany_arrow`, `cursor.rowcount` is the total and `cursor.rowcounts` has the affected count of each input row:
+
+```python
+cursor.executemany("UPDATE SALES_ORDERS SET ORDER_STATUS = ? WHERE CUSTOMER_ID = ?", rows)
+unchanged = [row for row, count in zip(rows, cursor.rowcounts or ()) if count == 0]
+```
+
+- `rowcounts` is a tuple, and `None` before any batch, after any other statement, after a failure, and when the server did not send exactly one count per row.
+- A count of 0 means that the row changed nothing or that the server did not report a count.
+- Until the next statement the cursor keeps 4 bytes per input row, and at least 8 more once `rowcounts` has been read. This matters when `executemany_arrow` streams very large data.
+
 ## Bulk writes from Arrow data
 
 `executemany_arrow` runs a DML statement once per row of a Polars, PyArrow or pandas frame, without building Python tuples. Columns bind to the `?` placeholders in order.

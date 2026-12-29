@@ -36,6 +36,13 @@ related:
 
 pytest with the HANA stand-in (`tests/e2e`): concurrency limits, timeouts, restart, cancellation, release order.
 
+### Cases to run against a live SAP HANA
+
+Not yet written; they belong in `tests/python` behind `HANA_TEST_URI`.
+
+- **Pool**: waiting while exhausted, acquire timeout, health check on recycle, rollback on a pooled connection, `execute_arrow` and `cursor().execute` through the pool, concurrent acquire and release, `close()` returning every connection, `status` during operations, acquiring after `close()`.
+- **Connection**: statement cache use, manual commit and rollback with autocommit off, `execute_arrow` batch size and large results, `description` after `execute`, several concurrent connections, cleanup when the context manager exits on an exception.
+
 ## 4. Contracts
 
 | Item | Preconditions | Postconditions | Undefined behaviour |

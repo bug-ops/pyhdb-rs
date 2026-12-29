@@ -6,7 +6,7 @@ use pyo3::exceptions::{PyOverflowError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{
     PyByteArray, PyBytes, PyDate, PyDateTime, PyFloat, PyInt, PySequence, PyString, PyTime,
-    PyTimeAccess,
+    PyTimeAccess, PyTzInfo,
 };
 use serde::{Serialize, Serializer};
 
@@ -366,12 +366,7 @@ fn python_datetime(obj: &Bound<'_, PyAny>) -> Result<(HanaDate, DayTicks), Conve
     let value = if obj.call_method0("utcoffset")?.is_none() {
         obj.clone()
     } else {
-        let utc = obj
-            .py()
-            .import("datetime")?
-            .getattr("timezone")?
-            .getattr("utc")?;
-        obj.call_method1("astimezone", (utc,))?
+        obj.call_method1("astimezone", (PyTzInfo::utc(obj.py())?,))?
     };
     let (hour, minute, second, microsecond) = clock_fields(&value)?;
     let time = DayTicks::from_clock(hour, minute, second, microsecond)

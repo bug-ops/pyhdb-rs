@@ -24,6 +24,7 @@ Statements are answered by the case-insensitive markers they contain:
 ``SELECT_TYPES``    one row covering the common column types
 ``STAMPS_<n>``      ``n`` rows of LONGDATE, SECONDDATE and DAYDATE
 ``BIGCOL``          three rows with a 5000 character string
+``SKEWED_NxMxL``    column ``S``: ``N`` rows "x", then ``M`` rows of ``L`` characters each
 ``FAIL_QUERY``      server error instead of an answer
 ``FAILPROC``        same, readable as a procedure name
 ``FAIL_SYNTAX42``   server error 257 with SQLSTATE 42000 (the others report HY000)
@@ -33,6 +34,7 @@ Statements are answered by the case-insensitive markers they contain:
 ``SLOWFETCH``       every fetch is answered after 100 ms
 ``SLEEP_<ms>``      delayed answer
 ``AFFECT_<n>``      DML reports ``n`` affected rows
+``PERROW``          DML reports one count per parameter row: that row's first bound value
 ``BATCHERR_<r>_E<n>``  DML fails with ``n`` server errors next to the row results ``r``, one
                     character per result (``1`` done, ``0`` no row, ``X`` failed) or ``NONE``
                     for no results; ``_AT<k>`` fails only the k-th execution of the session,
@@ -801,6 +803,10 @@ def _query(sql: str, parameters: Parameters) -> tuple[list[Column], list[list[Va
         return columns, [["x" * length] * width] * count
     if match := re.search(r"ROWS_(\d+)", upper):
         return [Column("N", TypeId.INT, 10)], [[i] for i in range(int(match.group(1)))]
+    if match := re.search(r"SKEWED_(\d+)X(\d+)X(\d+)", upper):
+        narrow, wide, length = map(int, match.groups())
+        rows: list[list[Value]] = [["x"]] * narrow + [["x" * length]] * wide
+        return [Column("S", TypeId.NVARCHAR, 5000)], rows
     if "BIGCOL" in upper:
         return [Column("S", TypeId.NVARCHAR, 5000)], [["x" * 5000] for _ in range(3)]
     return [Column("ONE", TypeId.INT, 10)], [[1]]
@@ -980,6 +986,8 @@ class Session:
                 self._fail_batch(upper)
                 affected = re.search(r"AFFECT_(\d+)", upper)
                 counts = [int(affected.group(1))] if affected else [1] * parameter_rows
+                if "PERROW" in upper:
+                    counts = [int(str(v)) for v in (parameters or [])[:: _input_count(sql)]]
                 body = struct.pack(f"<{len(counts)}i", *counts)
                 function = FunctionCode["INSERT" if verb == "UPSERT" else verb]
                 return function, [_part(PartKind.ROWS_AFFECTED, body, len(counts))]

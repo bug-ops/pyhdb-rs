@@ -204,6 +204,16 @@ The truncation reproduces client-side what the server did with text; it is state
 
 **Priority**: must
 
+### FR-018
+
+WHEN `executemany` or `executemany_arrow` of a sync or async cursor succeeds THE SYSTEM SHALL provide `rowcounts`, a tuple whose entry `i` is the affected count of input row `i`, counted over the whole call, with a sum equal to `rowcount`; empty Arrow data gives `()`. Repeated reads return the same tuple.
+
+`rowcounts` is `None` before any batch, after any other statement (including `executemany` without a sequence), after a failed call, and when a reply does not hold exactly one count per row. A count of 0 does not tell "no row changed" from "count unknown", which the driver reports alike.
+
+Until the next statement the cursor keeps 4 bytes per input row, and at least 8 more once `rowcounts` has been read.
+
+**Priority**: should
+
 ## 4. Non-Functional Requirements
 
 See [[nfr]]; in particular NFR-REL-001, NFR-PERF-002 and NFR-SEC-001.
