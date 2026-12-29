@@ -159,7 +159,7 @@ All behaviour is testable offline with `MockRow`. Public schema-mapping signatur
 
 ### Deviations and unverified criteria
 
-- NFR-PERF-001: in `benches/conversion.rs` all-null temporal columns measure 4 to 8% slower on the default path (Apple Silicon); tracked in #539.
+- NFR-PERF-001: inconclusive for all-null temporal columns. The fastest runs of `benches/conversion.rs` show no slowdown on the default path (0.95 to 0.98 of the time before the unit option), but the spread on a loaded Apple Silicon host exceeded 3%; x86_64 not measured (#567).
 
 ## 9. Agent Boundaries
 

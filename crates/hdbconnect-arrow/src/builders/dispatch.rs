@@ -356,8 +356,9 @@ mod tests {
 
     #[test]
     fn test_builder_enum_fixed_size_binary() {
-        let builder =
-            BuilderEnum::FixedSizeBinary(Box::new(FixedSizeBinaryBuilderWrapper::new(10, 8)));
+        let builder = BuilderEnum::FixedSizeBinary(Box::new(
+            FixedSizeBinaryBuilderWrapper::new(10, 8).unwrap(),
+        ));
         assert_eq!(builder.kind(), BuilderKind::FixedSizeBinary);
     }
 
@@ -662,7 +663,9 @@ mod tests {
             BuilderEnum::LargeUtf8(Box::new(LargeStringBuilderWrapper::new(1, 100))),
             BuilderEnum::Binary(Box::new(BinaryBuilderWrapper::new(1, 10))),
             BuilderEnum::LargeBinary(Box::new(LargeBinaryBuilderWrapper::new(1, 100))),
-            BuilderEnum::FixedSizeBinary(Box::new(FixedSizeBinaryBuilderWrapper::new(1, 8))),
+            BuilderEnum::FixedSizeBinary(Box::new(
+                FixedSizeBinaryBuilderWrapper::new(1, 8).unwrap(),
+            )),
             BuilderEnum::Date32(Date32BuilderWrapper::new(1)),
             BuilderEnum::Time64Nanosecond(Time64NanosecondBuilderWrapper::new(1)),
             BuilderEnum::TimestampNanosecond(TimestampNanosecondBuilderWrapper::new(1)),

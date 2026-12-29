@@ -12,11 +12,15 @@
 //!
 //! ```python
 //! # Both APIs stream efficiently
-//! sync_conn = pyhdb_rs.connect(uri)
-//! reader = sync_conn.execute_arrow("SELECT * FROM large_table", batch_size=10000)
+//! from pyhdb_rs import ArrowConfig, aio, connect
 //!
-//! async_conn = await pyhdb_rs.connect_async(uri)
-//! reader = await async_conn.execute_arrow("SELECT * FROM large_table", batch_size=10000)
+//! config = ArrowConfig(batch_size=10000)
+//!
+//! sync_conn = connect(uri)
+//! reader = sync_conn.execute_arrow("SELECT * FROM large_table", config=config)
+//!
+//! async_conn = await aio.connect(uri)
+//! reader = await async_conn.execute_arrow("SELECT * FROM large_table", config=config)
 //! ```
 //!
 //! Both readers surface fetch and conversion errors to the consumer: a failed

@@ -32,7 +32,7 @@ def test_discovery_covers_schemas_tables_and_views(standin: Server, tmp_path: Pa
         assert {"name": "V_ORDERS", "kind": "VIEW", "table_type": "ROW"} in tables
         assert client.result("describe_table", table="v_orders")["table_name"] == "V_ORDERS"
         message = error_message(client.call("describe_table", table="NOSUCH"))
-    assert "No table or view SYSTEM.NOSUCH" in message
+    assert 'No table or view "NOSUCH" found in schema "SYSTEM"' in message
 
 
 def test_lists_honor_the_row_limit(standin: Server, tmp_path: Path) -> None:

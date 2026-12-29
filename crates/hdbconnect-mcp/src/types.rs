@@ -10,6 +10,7 @@ use crate::identifier::{CatalogName, QualifiedName};
 /// Outcome of a health check; a failed one is reported as an error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum PingStatus {
     /// The database answered.
     Ok,
@@ -18,6 +19,7 @@ pub enum PingStatus {
 /// Outcome of a procedure call; a failed one is reported as an error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum ProcedureStatus {
     /// The procedure ran.
     Success,
@@ -35,6 +37,8 @@ pub struct PingResult {
 }
 
 /// Whether a relation is a table or a view.
+///
+/// The variants are closed: matching them exhaustively is intended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum RelationKind {
@@ -208,6 +212,7 @@ pub struct ExecuteDmlParams {
 /// Outcome of an executed DML statement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum DmlStatus {
     /// The statement was executed and committed.
     Success,
@@ -243,6 +248,8 @@ elicit_safe!(DmlConfirmation);
 // Procedure-related types
 
 /// Procedure parameter direction
+///
+/// The variants are closed, as HANA knows no other direction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum ParameterDirection {

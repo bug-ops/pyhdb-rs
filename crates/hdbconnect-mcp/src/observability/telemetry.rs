@@ -10,8 +10,9 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Layer};
 
+use super::fmt_layer;
 use crate::Result;
-use crate::config::TelemetryConfig;
+use crate::config::{TelemetryConfig, redacted_endpoint};
 
 static TRACER_PROVIDER: std::sync::OnceLock<SdkTracerProvider> = std::sync::OnceLock::new();
 
@@ -19,20 +20,6 @@ static TRACER_PROVIDER: std::sync::OnceLock<SdkTracerProvider> = std::sync::Once
 pub fn init_telemetry(config: &TelemetryConfig) -> Result<()> {
     // `log_level` already reflects `RUST_LOG` and the command line, in that order.
     let filter = EnvFilter::new(config.log_level.as_str());
-
-    // Write logs to stderr to avoid mixing with JSON-RPC on stdout
-    let fmt_layer = if config.json_logs {
-        tracing_subscriber::fmt::layer()
-            .json()
-            .with_writer(std::io::stderr)
-            .with_target(true)
-            .boxed()
-    } else {
-        tracing_subscriber::fmt::layer()
-            .with_writer(std::io::stderr)
-            .with_target(true)
-            .boxed()
-    };
 
     // Build subscriber with optional OTLP layer
     if let Some(ref endpoint) = config.otlp_endpoint {
@@ -45,7 +32,19 @@ pub fn init_telemetry(config: &TelemetryConfig) -> Result<()> {
             .with_tonic()
             .with_endpoint(endpoint)
             .build()
-            .map_err(|e| crate::ConfigError::unusable("Failed to create OTLP exporter", e))?;
+            .map_err(|e| {
+                // The error quotes the endpoint, so it is shown only if nothing of that is hidden.
+                let shown = redacted_endpoint(endpoint);
+                let cause = if shown == endpoint.as_str() {
+                    e.to_string()
+                } else {
+                    "the reason is withheld, as it can quote the secrets of the endpoint".to_owned()
+                };
+                crate::ConfigError::unusable(
+                    format!("Failed to create OTLP exporter for {shown}"),
+                    cause,
+                )
+            })?;
 
         let provider = SdkTracerProvider::builder()
             .with_resource(resource)
@@ -69,15 +68,18 @@ pub fn init_telemetry(config: &TelemetryConfig) -> Result<()> {
 
         tracing_subscriber::registry()
             .with(filter)
-            .with(fmt_layer)
+            .with(fmt_layer(config))
             .with(otel_layer)
             .init();
 
-        tracing::info!("OpenTelemetry initialized with endpoint: {}", endpoint);
+        tracing::info!(
+            "OpenTelemetry initialized with endpoint: {}",
+            redacted_endpoint(endpoint)
+        );
     } else {
         tracing_subscriber::registry()
             .with(filter)
-            .with(fmt_layer)
+            .with(fmt_layer(config))
             .init();
 
         tracing::debug!("OpenTelemetry disabled (no endpoint configured)");

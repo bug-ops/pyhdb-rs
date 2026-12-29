@@ -124,13 +124,19 @@ impl PyHdbError {
         }
     }
 
-    /// Name the 1-based `executemany` row of a refused value.
+    /// Name the 1-based `executemany` row the error belongs to.
     #[must_use]
     pub(crate) fn in_row(self, row: usize) -> Self {
+        let name = |msg: String| format!("row {row}: {msg}");
         match self {
-            Self::Data(msg) => Self::Data(format!("row {row}: {msg}")),
-            Self::Programming(msg) => Self::Programming(format!("row {row}: {msg}")),
-            other => other,
+            Self::Interface(msg) => Self::Interface(name(msg)),
+            Self::Operational(msg) => Self::Operational(name(msg)),
+            Self::Programming(msg) => Self::Programming(name(msg)),
+            Self::Integrity(msg) => Self::Integrity(name(msg)),
+            Self::Data(msg) => Self::Data(name(msg)),
+            Self::NotSupported(msg) => Self::NotSupported(name(msg)),
+            Self::Internal(msg) => Self::Internal(name(msg)),
+            Self::Arrow(msg) => Self::Arrow(name(msg)),
         }
     }
 
@@ -212,6 +218,57 @@ fn map_hdbconnect_error(err: &hdbconnect_async::HdbError) -> PyHdbError {
         HdbError::ConnParams { .. } => PyHdbError::Interface(msg),
         _ => PyHdbError::Operational(msg),
     }
+}
+
+/// Map the error of one batch execution of `rows` rows, sent after `earlier_rows` rows of the
+/// same call. It names the first row the server refused, counted from 1, if the reply tells.
+pub(crate) fn map_batch_error(
+    err: &hdbconnect_async::HdbError,
+    earlier_rows: usize,
+    rows: usize,
+) -> PyHdbError {
+    let hdbconnect_async::HdbError::ExecutionResults(results) = err else {
+        return map_hdbconnect_error(err);
+    };
+    first_refused_row(&results[..], rows).map_or_else(
+        || map_hdbconnect_error(err),
+        |(index, server)| {
+            classify_server_error(
+                server.code(),
+                server.sqlstate(),
+                format_server_error(server),
+            )
+            .in_row(earlier_rows + index + 1)
+        },
+    )
+}
+
+/// The index and error of the first failed row.
+///
+/// The driver hands the server errors to the failed results in order and appends those left
+/// over as further failures. A position is known only if every row has one result, every
+/// failure its error, and the list ends in a success: only then was nothing appended to it.
+fn first_refused_row(
+    results: &[hdbconnect_async::ExecutionResult],
+    rows: usize,
+) -> Option<(usize, &hdbconnect_async::ServerError)> {
+    use hdbconnect_async::ExecutionResult;
+
+    let unmatched = |result: &ExecutionResult| matches!(result, ExecutionResult::Failure(None));
+    let ends_in_success = matches!(
+        results.last(),
+        Some(ExecutionResult::RowsAffected(_) | ExecutionResult::SuccessNoInfo)
+    );
+    if results.len() != rows || !ends_in_success || results.iter().any(unmatched) {
+        return None;
+    }
+    results
+        .iter()
+        .enumerate()
+        .find_map(|(index, result)| match result {
+            ExecutionResult::Failure(Some(server)) => Some((index, server)),
+            _ => None,
+        })
 }
 
 /// Classify a server error by HANA error code first, then by SQLSTATE class.
@@ -306,6 +363,26 @@ mod tests {
         assert_matches!(map_hdbconnect_error(&io), PyHdbError::Operational(_));
         let usage = HdbError::Usage("connection timeout".into());
         assert_matches!(map_hdbconnect_error(&usage), PyHdbError::Programming(_));
+    }
+
+    #[test]
+    fn a_row_is_named_in_every_class() {
+        let error = PyHdbError::integrity("[301] duplicate").in_row(3);
+        assert_matches!(error, PyHdbError::Integrity(msg) if msg == "row 3: [301] duplicate");
+        assert_eq!(
+            PyHdbError::operational("lost").in_row(1).to_string(),
+            "OperationalError: row 1: lost"
+        );
+    }
+
+    #[test]
+    fn a_batch_reply_without_every_result_names_no_row() {
+        use hdbconnect_async::ExecutionResult::{Failure, RowsAffected};
+
+        assert!(first_refused_row(&[], 2).is_none());
+        assert!(first_refused_row(&[RowsAffected(1)], 2).is_none());
+        assert!(first_refused_row(&[RowsAffected(1), Failure(None)], 2).is_none());
+        assert!(first_refused_row(&[RowsAffected(1), RowsAffected(1)], 2).is_none());
     }
 
     // ═══════════════════════════════════════════════════════════════════════════

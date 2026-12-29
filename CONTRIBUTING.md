@@ -165,7 +165,7 @@ cargo nextest run --workspace --all-features --exclude hdbconnect-py
 cargo nextest run -p hdbconnect-py --all-features
 
 # Doc tests
-cargo test --doc -p hdbconnect-arrow
+cargo test --doc -p hdbconnect-arrow --all-features
 
 # Python tests (run from python/, with the extension built)
 cd python && pytest --benchmark-disable

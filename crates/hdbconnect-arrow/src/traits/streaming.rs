@@ -131,11 +131,7 @@ impl BatchConfig {
     #[must_use]
     pub const fn small() -> Self {
         Self {
-            // SAFETY: 1024 is non-zero - unwrap() in const context panics at compile time if None
-            batch_size: match NonZeroUsize::new(1024) {
-                Some(v) => v,
-                None => panic!("batch_size must be non-zero"),
-            },
+            batch_size: const { NonZeroUsize::new(1024).unwrap() },
             string_capacity: 64 * 1024, // 64KB
             binary_capacity: 64 * 1024, // 64KB
             max_lob_bytes: None,
@@ -153,12 +149,7 @@ impl BatchConfig {
     #[must_use]
     pub const fn large() -> Self {
         Self {
-            // SAFETY: 131_072 is non-zero - unwrap() in const context panics at compile time if
-            // None
-            batch_size: match NonZeroUsize::new(131_072) {
-                Some(v) => v,
-                None => panic!("batch_size must be non-zero"),
-            },
+            batch_size: const { NonZeroUsize::new(131_072).unwrap() },
             string_capacity: 8 * 1024 * 1024, // 8MB
             binary_capacity: 8 * 1024 * 1024, // 8MB
             max_lob_bytes: None,

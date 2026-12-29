@@ -39,6 +39,27 @@ impl std::fmt::Debug for Redacted<'_> {
     }
 }
 
+/// The `scheme://host[:port]` of `endpoint`, which is all that is shown of it.
+///
+/// `<redacted>` without a host, or with an `@` behind it: an unescaped `/`, `?` or `#` in a
+/// password moves the rest of the credentials there and leaves their start as host and port.
+pub fn redacted_endpoint(endpoint: &str) -> String {
+    let url = Url::parse(endpoint).ok().filter(|url| {
+        [Some(url.path()), url.query(), url.fragment()]
+            .into_iter()
+            .flatten()
+            .all(|part| !part.contains('@'))
+    });
+    let Some((url, host)) = url.as_ref().and_then(|url| Some((url, url.host_str()?))) else {
+        return "<redacted>".to_owned();
+    };
+    let scheme = url.scheme();
+    url.port().map_or_else(
+        || format!("{scheme}://{host}"),
+        |port| format!("{scheme}://{host}:{port}"),
+    )
+}
+
 /// Server configuration
 #[derive(Clone)]
 #[non_exhaustive]
@@ -117,48 +138,6 @@ impl Config {
         ConfigBuilder::new()
     }
 
-    /// Whether statements that write are rejected.
-    #[must_use]
-    pub const fn read_only(&self) -> bool {
-        self.read_only
-    }
-
-    /// Maximum rows a query returns.
-    #[must_use]
-    pub const fn row_limit(&self) -> NonZeroU32 {
-        self.row_limit
-    }
-
-    /// Time after which a database request is abandoned.
-    #[must_use]
-    pub const fn query_timeout(&self) -> Duration {
-        self.query_timeout
-    }
-
-    /// Schemas that tools may access.
-    #[must_use]
-    pub const fn schema_filter(&self) -> &SchemaFilter {
-        &self.schema_filter
-    }
-
-    /// Rules for data changes.
-    #[must_use]
-    pub const fn dml(&self) -> &DmlConfig {
-        &self.dml
-    }
-
-    /// Rules for stored procedures.
-    #[must_use]
-    pub const fn procedure(&self) -> &ProcedureConfig {
-        &self.procedure
-    }
-
-    /// Metadata and result caching.
-    #[must_use]
-    pub const fn cache(&self) -> &CacheConfig {
-        &self.cache
-    }
-
     /// Whether callers are told apart.
     #[cfg_attr(
         not(all(feature = "auth", feature = "http")),
@@ -200,6 +179,7 @@ impl Default for TransportConfig {
 
 /// Transport mode
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+#[non_exhaustive]
 pub enum TransportMode {
     /// Standard input and output.
     #[default]
@@ -264,7 +244,23 @@ impl std::fmt::Display for LogFilter {
 }
 
 /// Telemetry configuration
-#[derive(Debug, Clone, Default)]
+///
+/// `Debug` output shows only the scheme, host and port of the endpoint.
+///
+/// # Examples
+///
+/// ```
+/// use hdbconnect_mcp::ConfigBuilder;
+///
+/// let config = ConfigBuilder::new()
+///     .connection_url("hdbsql://user:pass@localhost:39015".parse().unwrap())
+///     .otlp_endpoint(Some("http://name:secret@collector:4317".to_owned()))
+///     .build()
+///     .unwrap();
+/// let shown = format!("{:?}", config.telemetry);
+/// assert!(shown.contains("collector:4317") && !shown.contains("secret"));
+/// ```
+#[derive(Clone, Default)]
 #[non_exhaustive]
 pub struct TelemetryConfig {
     /// OTLP endpoint that receives traces.
@@ -275,6 +271,26 @@ pub struct TelemetryConfig {
     pub log_level: LogFilter,
     /// Whether logs are written as JSON.
     pub json_logs: bool,
+}
+
+impl std::fmt::Debug for TelemetryConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            otlp_endpoint,
+            service_name,
+            log_level,
+            json_logs,
+        } = self;
+        f.debug_struct("TelemetryConfig")
+            .field(
+                "otlp_endpoint",
+                &otlp_endpoint.as_deref().map(redacted_endpoint),
+            )
+            .field("service_name", service_name)
+            .field("log_level", log_level)
+            .field("json_logs", json_logs)
+            .finish()
+    }
 }
 
 /// Configuration builder with fluent API
@@ -1136,7 +1152,7 @@ mod tests {
             .build()
             .unwrap();
 
-        assert!(config.cache().enabled);
+        assert!(config.cache.enabled);
     }
 
     #[test]
@@ -1148,7 +1164,7 @@ mod tests {
             .build()
             .unwrap();
 
-        assert!(!config.read_only());
+        assert!(!config.read_only);
     }
 
     #[test]
@@ -1160,7 +1176,7 @@ mod tests {
             .build()
             .unwrap();
 
-        assert_eq!(config.row_limit().get(), 500);
+        assert_eq!(config.row_limit.get(), 500);
     }
 
     #[test]
@@ -1172,7 +1188,7 @@ mod tests {
             .build()
             .unwrap();
 
-        assert_eq!(config.query_timeout(), Duration::from_mins(1));
+        assert_eq!(config.query_timeout, Duration::from_mins(1));
     }
 
     #[test]
@@ -1185,7 +1201,7 @@ mod tests {
             .build()
             .unwrap();
 
-        assert_matches!(config.schema_filter(), SchemaFilter::Whitelist(_));
+        assert_matches!(config.schema_filter, SchemaFilter::Whitelist(_));
     }
 
     #[test]
@@ -1197,7 +1213,7 @@ mod tests {
             .build()
             .unwrap();
 
-        assert!(config.dml().allow_dml);
+        assert!(config.dml.allow_dml);
     }
 
     #[test]
@@ -1209,7 +1225,36 @@ mod tests {
             .build()
             .unwrap();
 
-        assert!(config.procedure().allow_procedures);
+        assert!(config.procedure.allow_procedures);
+    }
+
+    #[test]
+    fn the_endpoint_keeps_no_secret_when_shown() {
+        for (endpoint, shown) in [
+            ("http://collector:4317", "http://collector:4317"),
+            ("http://[::1]:4317", "http://[::1]:4317"),
+            ("http://user:s3cret@collector:4317", "http://collector:4317"),
+            ("https://collector/v1?token=s3cret", "https://collector"),
+            ("http://127.0.0.1:9/ingest/s3cret", "http://127.0.0.1:9"),
+            ("http://127.0.0.1:9/#s3cret", "http://127.0.0.1:9"),
+            ("http://user:12/s3cret@127.0.0.1:9", "<redacted>"),
+            ("http://user:12?s3cret@127.0.0.1:9", "<redacted>"),
+            ("http://user:12#s3cret@127.0.0.1:9", "<redacted>"),
+            ("http://user:s3cret@exa mple", "<redacted>"),
+            ("user:s3cret@nowhere", "<redacted>"),
+        ] {
+            assert_eq!(redacted_endpoint(endpoint), shown, "{endpoint}");
+        }
+
+        let builder = ConfigBuilder::new()
+            .connection_url("hdbsql://user:pw@localhost:39015".parse().unwrap())
+            .otlp_endpoint(Some("http://user:s3cret@collector:4317".to_owned()));
+        let unbuilt = format!("{builder:?}");
+        let built = format!("{:?}", builder.build().unwrap());
+        for text in [unbuilt, built] {
+            assert!(text.contains("collector:4317"), "{text}");
+            assert!(!text.contains("s3cret"), "{text}");
+        }
     }
 
     #[test]

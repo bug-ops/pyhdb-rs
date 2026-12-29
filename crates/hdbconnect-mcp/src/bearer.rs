@@ -9,6 +9,7 @@ use aws_lc_rs::digest::{SHA256, digest};
 
 /// Why a configured bearer token can never be presented by an HTTP client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum InvalidBearerToken {
     /// The token is empty or only whitespace.
     #[error("the bearer token is empty")]

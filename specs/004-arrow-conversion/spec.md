@@ -159,7 +159,7 @@ Conversion is testable offline through `RowLike` and `MockRow` (feature `test-ut
 | Gap | Requirement | Evidence | Reference |
 |-----|-------------|----------|-----------|
 | The floating `DECIMAL` digit limit in `DecimalParameter` is a workaround for the driver encoder | FR-008 (workaround) | driver code | #394 |
-| Tables with many integer columns convert 16 to 27% slower than in 0.7.0 (measured on Apple Silicon) | NFR-PERF-001 | `benches/conversion.rs` | #539 |
+| Speed against commit 38d7b75 is unverified for single-column numeric (measured 0.33 to 1.06 of its time), temporal (0.88 to 0.98), decimal (0.30 to 1.05), short string (1.05), binary and LOB (0.90 to 1.38), bulk-read (0.89 to 1.04), mixed-schema (1.30) and batch-size (0.51 to 1.44) benchmarks: the spread on a loaded Apple Silicon host exceeded 3%; x86_64 not measured. Integer tables of 10 to 100 columns and strings of 100 and 1000 bytes are on a par | NFR-PERF-001 | `benches/conversion.rs` | #567 |
 | An out-of-range raw date or time panics inside the driver; the Python package and the MCP server contain it | FR-005 | stand-in | #540 |
 
 ## 8. Success Criteria

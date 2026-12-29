@@ -3,6 +3,8 @@
 use serde::Deserialize;
 
 /// Audience can be a single string or array of strings
+///
+/// The variants are closed: matching them exhaustively is intended.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 pub enum OneOrMany {

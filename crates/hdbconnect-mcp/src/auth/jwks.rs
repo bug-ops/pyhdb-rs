@@ -164,6 +164,8 @@ impl Source {
 }
 
 /// What a request to refresh the keys did. A failed fetch is an error instead.
+///
+/// The variants are closed: matching them exhaustively is intended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JwksRefresh {
     /// The key set was downloaded and replaced.

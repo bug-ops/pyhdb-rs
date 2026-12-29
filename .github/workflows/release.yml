@@ -277,10 +277,33 @@ jobs:
         with:
           attestations: true
 
+  # A job of its own: the verification build runs third-party build scripts, and every step of a
+  # job with `id-token: write` can request a publishing token.
+  verify-crates:
+    name: Verify crates
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3 # v1.3.0
+        with:
+          cache: false # shares nothing with the publishing job
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build the packaged crates
+        run: .github/scripts/publish-crates.sh verify
+        env:
+          # As in publish-crates, which packages the same crates again from its own checkout.
+          CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE: allow
+
   publish-crates:
     name: Publish to crates.io
     if: github.event_name == 'push'
-    needs: [verify-version, build-wheels, build-mcp-binaries]
+    needs: [verify-version, verify-crates, build-wheels, build-mcp-binaries]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: release
@@ -303,7 +326,7 @@ jobs:
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: auth
       - name: Publish crates to crates.io
-        run: .github/scripts/publish-crates.sh
+        run: .github/scripts/publish-crates.sh publish
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
           # Sibling crates may have been published seconds ago, by this run or the one it repeats;

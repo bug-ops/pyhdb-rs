@@ -1,5 +1,6 @@
-# The tool pins of .config/mise and the mise version of setup-mise have no update bot. This report
-# fails when one of them is behind, so that the drift is noticed.
+# The tool pins of .config/mise, the mise version of setup-mise and the release build pins (rustup,
+# Rust, manylinux images) have no update bot. This report fails when one of them is behind, so that
+# the drift is noticed.
 name: Tool drift
 
 on:

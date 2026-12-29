@@ -131,7 +131,7 @@ fn split_sign(base: &str) -> (&'static str, &str, bool, i128) {
     if let Some(rest) = base.strip_prefix('-') {
         return ("-", rest, false, 0);
     }
-    ("", base.strip_prefix('+').unwrap_or(base), false, 0)
+    ("", base.trim_prefix('+'), false, 0)
 }
 
 /// `text` if it is short, else a short number that every layout treats the same.

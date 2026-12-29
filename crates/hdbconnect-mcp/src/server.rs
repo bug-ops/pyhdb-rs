@@ -46,7 +46,13 @@ use crate::types::{
     ProcedureResultSet, ProcedureSchema, ProcedureStatus, QueryResult, SchemaList, SchemaName,
     TableList, TableSchema,
 };
-use crate::{Config, Error};
+use crate::{Config, DmlOperation, Error};
+
+/// A DML statement that passed every check.
+struct CheckedDml {
+    operation: DmlOperation,
+    schema: Option<Identifier>,
+}
 
 /// The MCP server: tools over a pool of HANA sessions.
 #[derive(Clone)]
@@ -210,7 +216,7 @@ impl ServerHandler {
 
     /// Rows a single result set of a procedure may hold.
     fn procedure_row_limit(&self) -> usize {
-        let limits = self.config.procedure();
+        let limits = &self.config.procedure;
         self.effective_limit(Some(limits.max_rows_per_result_set.get()))
     }
 
@@ -330,6 +336,152 @@ impl ServerHandler {
         })
     }
 
+    /// Everything that can refuse a statement before anybody is asked about it.
+    fn check_dml(&self, params: &ExecuteDmlParams) -> crate::Result<CheckedDml> {
+        let dml_config = &self.config.dml;
+
+        if !dml_config.allow_dml {
+            return Err(Error::DmlDisabled);
+        }
+
+        let script = Script::parse(&params.sql)?;
+        let operation = script.dml_operation()?;
+
+        if !dml_config.allowed_operations.is_allowed(operation) {
+            return Err(Error::DmlOperationNotAllowed(operation));
+        }
+
+        if dml_config.require_where_clause && operation.requires_where_clause() {
+            script.require_where_clause(operation)?;
+        }
+
+        let schema = params
+            .schema
+            .as_ref()
+            .map(|schema| Identifier::try_from(schema.name.clone()))
+            .transpose()?;
+        if let Some(ref schema) = schema {
+            self.query_guard.validate_schema(schema.as_str())?;
+        }
+
+        Ok(CheckedDml { operation, schema })
+    }
+
+    /// Ask for the confirmation the configuration requires, unless the call may waive it.
+    async fn confirm_dml(
+        &self,
+        context: &RequestContext<RoleServer>,
+        params: &ExecuteDmlParams,
+    ) -> crate::Result<()> {
+        if !self.config.dml.require_confirmation || !self.asks(context, params.force) {
+            return Ok(());
+        }
+        let message = ELICIT_DML_CONFIRMATION.replace(DML_SQL_PLACEHOLDER, &params.sql);
+        let answer = context.peer.elicit::<DmlConfirmation>(message).await;
+        self.require_given(
+            confirmation(answer, |answer| answer.confirm),
+            DML_CONFIRMATION_SETTING,
+            Error::DmlCancelled,
+        )
+    }
+
+    /// Run a checked statement in a transaction of its own and commit it.
+    async fn run_dml(&self, sql: &str, checked: CheckedDml) -> Result<DmlResult, ErrorData> {
+        let CheckedDml { operation, schema } = checked;
+
+        let started = Instant::now();
+        let mut conn = get_connection(&self.pool).await?;
+
+        if let Some(ref schema) = schema {
+            conn.discard_on_return();
+            let set_schema = format!("SET SCHEMA \"{schema}\"");
+            conn.run(
+                DbOperation::SetSchema,
+                self.query_guard.execute(conn.exec(&set_schema)),
+            )
+            .await
+            .map_err(ErrorData::from)?;
+        }
+
+        // Commit explicitly, so that a call cut off at shutdown commits nothing
+        conn.begin_transaction().await;
+
+        let dml_result = conn
+            .run(DbOperation::Dml, self.query_guard.execute(conn.dml(sql)))
+            .await;
+
+        let affected_rows = match dml_result {
+            Ok(rows) => rows,
+            // A rollback would wait for the abandoned statement; dropping the lease
+            // closes the session, which ends the transaction.
+            Err(e @ Error::QueryTimeout(_)) => return Err(ErrorData::from(e)),
+            Err(e) => {
+                if let Err(rollback_err) = self.rollback(&mut conn).await {
+                    tracing::warn!(
+                        tool = "execute_dml",
+                        operation = %operation,
+                        error = %rollback_err,
+                        "Failed to rollback after DML error (in error recovery path)"
+                    );
+                }
+                return Err(ErrorData::from(e));
+            }
+        };
+
+        let affected_rows_u64 = affected_rows as u64;
+
+        let limit = self.config.dml.max_affected_rows.get();
+        if affected_rows_u64 > u64::from(limit) {
+            match self.rollback(&mut conn).await {
+                Ok(()) => tracing::warn!(
+                    tool = "execute_dml",
+                    operation = %operation,
+                    affected_rows = affected_rows,
+                    limit,
+                    "Row limit exceeded, operation rolled back"
+                ),
+                Err(e) => tracing::error!(
+                    tool = "execute_dml",
+                    operation = %operation,
+                    affected_rows = affected_rows,
+                    limit,
+                    error = %e,
+                    "Failed to rollback after row limit exceeded"
+                ),
+            }
+
+            return Err(ErrorData::from(Error::DmlRowLimitExceeded {
+                actual: affected_rows_u64,
+                limit,
+            }));
+        }
+
+        if let Err(e) = self.commit(conn).await {
+            tracing::error!(
+                tool = "execute_dml",
+                operation = %operation,
+                affected_rows = affected_rows,
+                error = %e,
+                "Failed to commit DML operation"
+            );
+            return Err(noted_error(e, DML_COMMIT_OUTCOME_UNKNOWN));
+        }
+        record_query("execute_dml", started, affected_rows, false);
+
+        tracing::info!(
+            tool = "execute_dml",
+            operation = %operation,
+            affected_rows = affected_rows,
+            "DML operation committed"
+        );
+
+        Ok(DmlResult {
+            operation,
+            affected_rows: affected_rows_u64,
+            status: DmlStatus::Success,
+        })
+    }
+
     /// Commit under the query timeout and end the transaction; a lease whose commit failed
     /// is not reused.
     ///
@@ -431,7 +583,7 @@ impl ServerHandler {
         procedure: String,
         response: HdbResponse,
     ) -> crate::Result<ProcedureResult> {
-        let limits = self.config.procedure();
+        let limits = &self.config.procedure;
         let max_sets = limits.max_result_sets.get();
         let max_rows = self.procedure_row_limit();
 
@@ -667,7 +819,7 @@ impl ServerHandler {
         let caller = self.caller(&context)?;
         let tenant = caller.as_ref().and_then(Caller::tenant);
         let key = Self::metadata_key(caller.as_ref(), CacheEntry::SchemaList);
-        let ttl = self.config.cache().ttl.schema;
+        let ttl = self.config.cache.ttl.schema;
         let fetch = || self.fetch_schemas(tenant);
         let schemas = cached_or_fetch(self.cache.as_ref(), &key, ttl, fetch).await?;
         Ok(Json(schemas))
@@ -691,7 +843,7 @@ impl ServerHandler {
             schema: schema.as_ref().map(ToString::to_string),
         };
         let key = Self::metadata_key(caller.as_ref(), entry);
-        let ttl = self.config.cache().ttl.schema;
+        let ttl = self.config.cache.ttl.schema;
         let tables = cached_or_fetch(self.cache.as_ref(), &key, ttl, || {
             self.fetch_tables(schema.as_ref(), tenant)
         })
@@ -723,7 +875,7 @@ impl ServerHandler {
             table: params.table.to_string(),
         };
         let key = Self::metadata_key(caller.as_ref(), entry);
-        let ttl = self.config.cache().ttl.schema;
+        let ttl = self.config.cache.ttl.schema;
         let table = cached_or_fetch(self.cache.as_ref(), &key, ttl, || async {
             let conn = get_connection(&self.pool).await?;
             self.catalog(&conn, tenant)
@@ -744,21 +896,21 @@ impl ServerHandler {
         context: RequestContext<RoleServer>,
         Parameters(params): Parameters<ExecuteSqlParams>,
     ) -> Result<Json<QueryResult>, ErrorData> {
-        if self.config.read_only() {
+        if self.config.read_only {
             Script::parse(&params.sql)?.require_read_only()?;
         }
         let max_rows = self.effective_limit(params.limit);
         let started = Instant::now();
         let mut cached = false;
 
-        let result = if self.config.read_only() && self.config.cache().enabled {
+        let result = if self.config.read_only && self.config.cache.enabled {
             let entry = CacheEntry::Query {
                 sql: params.sql.clone(),
                 limit: u32::try_from(max_rows).ok(),
             };
             let caller = self.caller(&context)?;
             let key = Self::query_key(caller.as_ref(), &context, entry);
-            let ttl = self.config.cache().ttl.query;
+            let ttl = self.config.cache.ttl.query;
             cached = true;
             cached_or_fetch(self.cache.as_ref(), &key, ttl, || {
                 cached = false;
@@ -782,146 +934,9 @@ impl ServerHandler {
         context: RequestContext<RoleServer>,
         Parameters(params): Parameters<ExecuteDmlParams>,
     ) -> Result<Json<DmlResult>, ErrorData> {
-        let dml_config = self.config.dml();
-
-        // 1. Check DML is enabled
-        if !dml_config.allow_dml {
-            return Err(ErrorData::from(Error::DmlDisabled));
-        }
-
-        // 2. Parse and validate statement
-        let script = Script::parse(&params.sql)?;
-        let operation = script.dml_operation()?;
-
-        // 3. Check operation whitelist
-        if !dml_config.allowed_operations.is_allowed(operation) {
-            return Err(ErrorData::from(Error::DmlOperationNotAllowed(operation)));
-        }
-
-        // 4. WHERE clause validation for UPDATE/DELETE
-        if dml_config.require_where_clause && operation.requires_where_clause() {
-            script.require_where_clause(operation)?;
-        }
-
-        // 5. Schema validation
-        let schema = params
-            .schema
-            .as_ref()
-            .map(|schema| Identifier::try_from(schema.name.clone()))
-            .transpose()?;
-        if let Some(ref schema) = schema {
-            self.query_guard.validate_schema(schema.as_str())?;
-        }
-
-        // 6. Request confirmation (unless force)
-        if dml_config.require_confirmation && self.asks(&context, params.force) {
-            let message = ELICIT_DML_CONFIRMATION.replace(DML_SQL_PLACEHOLDER, &params.sql);
-            let answer = context.peer.elicit::<DmlConfirmation>(message).await;
-            self.require_given(
-                confirmation(answer, |answer| answer.confirm),
-                DML_CONFIRMATION_SETTING,
-                Error::DmlCancelled,
-            )?;
-        }
-
-        // 7. Execute DML statement with transaction control
-        let started = Instant::now();
-        let mut conn = get_connection(&self.pool).await?;
-
-        if let Some(ref schema) = schema {
-            conn.discard_on_return();
-            let set_schema = format!("SET SCHEMA \"{schema}\"");
-            conn.run(
-                DbOperation::SetSchema,
-                self.query_guard.execute(conn.exec(&set_schema)),
-            )
-            .await
-            .map_err(ErrorData::from)?;
-        }
-        let sql_to_execute = &params.sql;
-
-        // 8. Commit explicitly, so that a call cut off at shutdown commits nothing
-        conn.begin_transaction().await;
-
-        let dml_result = conn
-            .run(
-                DbOperation::Dml,
-                self.query_guard.execute(conn.dml(sql_to_execute)),
-            )
-            .await;
-
-        let affected_rows = match dml_result {
-            Ok(rows) => rows,
-            // A rollback would wait for the abandoned statement; dropping the lease
-            // closes the session, which ends the transaction.
-            Err(e @ Error::QueryTimeout(_)) => return Err(ErrorData::from(e)),
-            Err(e) => {
-                if let Err(rollback_err) = self.rollback(&mut conn).await {
-                    tracing::warn!(
-                        tool = "execute_dml",
-                        operation = %operation,
-                        error = %rollback_err,
-                        "Failed to rollback after DML error (in error recovery path)"
-                    );
-                }
-                return Err(ErrorData::from(e));
-            }
-        };
-
-        let affected_rows_u64 = affected_rows as u64;
-
-        // Check row limit BEFORE commit
-        let limit = dml_config.max_affected_rows.get();
-        if affected_rows_u64 > u64::from(limit) {
-            // ROLLBACK: limit exceeded
-            match self.rollback(&mut conn).await {
-                Ok(()) => tracing::warn!(
-                    tool = "execute_dml",
-                    operation = %operation,
-                    affected_rows = affected_rows,
-                    limit,
-                    "Row limit exceeded, operation rolled back"
-                ),
-                Err(e) => tracing::error!(
-                    tool = "execute_dml",
-                    operation = %operation,
-                    affected_rows = affected_rows,
-                    limit,
-                    error = %e,
-                    "Failed to rollback after row limit exceeded"
-                ),
-            }
-
-            return Err(ErrorData::from(Error::DmlRowLimitExceeded {
-                actual: affected_rows_u64,
-                limit,
-            }));
-        }
-
-        if let Err(e) = self.commit(conn).await {
-            tracing::error!(
-                tool = "execute_dml",
-                operation = %operation,
-                affected_rows = affected_rows,
-                error = %e,
-                "Failed to commit DML operation"
-            );
-            return Err(noted_error(e, DML_COMMIT_OUTCOME_UNKNOWN));
-        }
-        record_query("execute_dml", started, affected_rows, false);
-
-        tracing::info!(
-            tool = "execute_dml",
-            operation = %operation,
-            affected_rows = affected_rows,
-            "DML operation committed"
-        );
-
-        Ok(Json(DmlResult {
-            operation,
-            affected_rows: affected_rows_u64,
-            status: DmlStatus::Success,
-        }))
+        let checked = self.check_dml(&params)?;
+        self.confirm_dml(&context, &params).await?;
+        self.run_dml(&params.sql, checked).await.map(Json)
     }
 
     #[tool(
@@ -933,7 +948,7 @@ impl ServerHandler {
         context: RequestContext<RoleServer>,
         Parameters(params): Parameters<ListProceduresParams>,
     ) -> Result<Json<ProcedureList>, ErrorData> {
-        if !self.config.procedure().allow_procedures {
+        if !self.config.procedure.allow_procedures {
             return Err(ErrorData::from(Error::ProcedureDisabled));
         }
         let caller = self.caller(&context)?;
@@ -952,7 +967,7 @@ impl ServerHandler {
             pattern: pattern.map(ToString::to_string),
         };
         let key = Self::metadata_key(caller.as_ref(), entry);
-        let ttl = self.config.cache().ttl.schema;
+        let ttl = self.config.cache.ttl.schema;
         let procedures = cached_or_fetch(self.cache.as_ref(), &key, ttl, || {
             self.fetch_procedures(schema.as_ref(), pattern, tenant)
         })
@@ -969,12 +984,10 @@ impl ServerHandler {
         context: RequestContext<RoleServer>,
         Parameters(params): Parameters<DescribeProcedureParams>,
     ) -> Result<Json<ProcedureSchema>, ErrorData> {
-        if !self.config.procedure().allow_procedures {
+        if !self.config.procedure.allow_procedures {
             return Err(ErrorData::from(Error::ProcedureDisabled));
         }
-        let qualified = params.procedure.schema().map(|schema| SchemaName {
-            name: schema.to_string(),
-        });
+        let qualified = params.procedure.schema_argument();
         let caller = self.caller(&context)?;
         let tenant = caller.as_ref().and_then(Caller::tenant);
         let schema = elicit_schema(
@@ -991,7 +1004,7 @@ impl ServerHandler {
             procedure: procedure.to_string(),
         };
         let key = Self::metadata_key(caller.as_ref(), entry);
-        let ttl = self.config.cache().ttl.schema;
+        let ttl = self.config.cache.ttl.schema;
         let result = cached_or_fetch(self.cache.as_ref(), &key, ttl, || {
             self.fetch_procedure_schema(&procedure, schema.as_ref(), tenant)
         })
@@ -1008,14 +1021,12 @@ impl ServerHandler {
         context: RequestContext<RoleServer>,
         Parameters(params): Parameters<CallProcedureParams>,
     ) -> Result<Json<ProcedureResult>, ErrorData> {
-        let proc_config = self.config.procedure();
+        let proc_config = &self.config.procedure;
         if !proc_config.allow_procedures {
             return Err(ErrorData::from(Error::ProcedureDisabled));
         }
 
-        let qualified = params.procedure.schema().map(|schema| SchemaName {
-            name: schema.to_string(),
-        });
+        let qualified = params.procedure.schema_argument();
         let caller = self.caller(&context)?;
         let tenant = caller.as_ref().and_then(Caller::tenant);
         let schema =

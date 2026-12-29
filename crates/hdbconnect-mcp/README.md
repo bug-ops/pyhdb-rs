@@ -144,6 +144,8 @@ hdbconnect-mcp --url "hdbsql://host:39017"
 
 `HANA_PASSWORD_FILE` names a file that holds the password instead; one trailing newline is removed. Setting both variables is an error.
 
+HANA shows the sessions of the server as application `hdbconnect-mcp`, with its version.
+
 ### TLS certificates
 
 Use an `hdbsqls://` URL. To trust your own certificate authority, add `tls_certificate_dir=<directory>` (PEM or DER files with the extension `.pem`, `.crt` or `.cer`) or `tls_certificate_env=<variable>` (a variable holding PEM text).
@@ -194,10 +196,12 @@ An invalid log filter in `RUST_LOG` or `log_level` stops the server at startup. 
 docker stop --time 15 <container>
 ```
 
+With the stdio transport, closing standard input asks the server to exit: calls still running get about 5 seconds and then end without a reply. That is less than the 10 seconds after a signal, because closing the input is how a client asks the server to exit, and a longer wait would only delay the exit for a reply that is no longer expected. A client that needs the result keeps standard input open until it arrives. An `execute_dml` cut off before its commit commits nothing, and neither does a `call_procedure` with `explicit_transaction`, although a procedure that commits itself or runs DDL may have left changes. A `call_procedure` without `explicit_transaction`, and a commit already sent, have an unknown outcome.
+
 With the HTTP transport:
 
 - Set `MCP_HTTP_ALLOWED_HOSTS` (or `[http] allowed_hosts`) to the `Host` header values the server accepts, for example when clients reach it through a public DNS name. It accepts loopback names otherwise.
-- Set `MCP_CORS_ORIGIN` (or `[http] cors_origin`) to the browser origin that may call the server, `*` or `scheme://host[:port]`. The default is `http://localhost:3000`.
+- Set `MCP_CORS_ORIGIN` (or `[http] cors_origin`) to the browser origin that may call the server, `*` or `scheme://host[:port]`. The default is `http://localhost:3000`. A request to `/mcp` with any other `Origin` header gets 403, unless the value is `*`; a request without that header is not affected. For a scheme without a default port, such as `tauri://localhost`, an origin without a port matches every port.
 - The server holds at most 256 MCP sessions (32 per subject with [JWT authentication](#jwt-authentication)) and 512 connections, and closes a connection that does not send its request headers within 10 seconds, which includes an idle keep-alive connection: give a reverse proxy a shorter keep-alive timeout towards the server. It does not share these limits fairly between clients: without authentication one client can take all of them, so put a reverse proxy in front of an exposed server.
 
 ### Docker

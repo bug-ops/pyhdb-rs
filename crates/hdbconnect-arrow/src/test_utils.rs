@@ -18,19 +18,8 @@ use crate::traits::row::{MockRow, MockRowBuilder};
 
 /// Builder for creating Arrow schemas for testing.
 ///
-/// # Example
-///
-/// ```rust,ignore
-/// use hdbconnect_arrow::test_utils::SchemaBuilder;
-///
-/// let schema = SchemaBuilder::new()
-///     .int32("id")
-///     .utf8("name")
-///     .nullable_decimal128("price", 18, 2)
-///     .build();
-///
-/// assert_eq!(schema.fields().len(), 3);
-/// ```
+/// Each field method appends one column, in call order, for example
+/// `SchemaBuilder::new().int32("id").utf8("name").build()`.
 #[derive(Debug, Default)]
 pub struct SchemaBuilder {
     fields: Vec<Field>,

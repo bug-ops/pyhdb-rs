@@ -11,25 +11,34 @@
 //!
 //! # Example
 //!
-//! ```rust,ignore
-//! use hdbconnect_arrow::{Result, BatchConfig, HanaBatchProcessor};
+//! Rows of a result set go through [`HanaBatchProcessor::process_row`]; this example
+//! converts `MockRow`s, which need no server.
 //!
-//! // Configure batch processing
-//! let config = BatchConfig::default();
-//! let schema = /* Arrow schema */;
-//! let mut processor = HanaBatchProcessor::new(schema, config)?;
+//! ```
+//! use std::sync::Arc;
 //!
-//! // Process rows
-//! for row in result_set {
-//!     if let Some(batch) = processor.process_row(&row)? {
-//!         // Handle batch
+//! use arrow_schema::{DataType, Field, Schema};
+//! use hdbconnect_arrow::traits::row::MockRowBuilder;
+//! use hdbconnect_arrow::{BatchConfig, HanaBatchProcessor};
+//!
+//! # fn main() -> hdbconnect_arrow::Result<()> {
+//! let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+//! let mut processor = HanaBatchProcessor::new(schema, BatchConfig::with_batch_size(2))?;
+//!
+//! let mut converted = 0;
+//! for id in 0..5 {
+//!     let row = MockRowBuilder::new().int(id).build();
+//!     if let Some(batch) = processor.process_row_generic(&row)? {
+//!         converted += batch.num_rows();
 //!     }
 //! }
-//!
-//! // Flush remaining rows
+//! // Flush the last, incomplete batch.
 //! if let Some(batch) = processor.flush()? {
-//!     // Handle final batch
+//!     converted += batch.num_rows();
 //! }
+//! assert_eq!(converted, 5);
+//! # Ok(())
+//! # }
 //! ```
 
 pub mod builders;

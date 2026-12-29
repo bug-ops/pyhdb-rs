@@ -9,6 +9,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::Error;
+use crate::types::SchemaName;
 
 /// HANA limits every name to the length of an identifier.
 const MAX_LENGTH: usize = hdbconnect_arrow::Identifier::MAX_LENGTH;
@@ -91,6 +92,13 @@ impl QualifiedName {
     pub const fn name(&self) -> &Identifier {
         &self.name
     }
+
+    /// The schema part as the `schema` argument of a tool would give it.
+    pub(crate) fn schema_argument(&self) -> Option<SchemaName> {
+        self.schema.as_ref().map(|schema| SchemaName {
+            name: schema.to_string(),
+        })
+    }
 }
 
 impl TryFrom<String> for QualifiedName {
@@ -151,11 +159,7 @@ impl CatalogName {
     ///
     /// Unquoted names fold to upper case like in SQL, but an exact match wins.
     pub(crate) fn spellings(&self) -> [String; 2] {
-        let quoted = self
-            .0
-            .strip_prefix('"')
-            .and_then(|rest| rest.strip_suffix('"'));
-        quoted.map_or_else(
+        self.0.strip_circumfix('"', '"').map_or_else(
             || [self.0.clone(), self.0.to_uppercase()],
             |exact| [exact.to_string(), exact.to_string()],
         )
@@ -256,5 +260,6 @@ mod tests {
         let spellings = |name: &str| CatalogName::try_from(name.to_string()).unwrap().spellings();
         assert_eq!(spellings("orders"), ["orders", "ORDERS"]);
         assert_eq!(spellings("\"orders\""), ["orders", "orders"]);
+        assert_eq!(spellings("\""), ["\"", "\""]);
     }
 }

@@ -162,6 +162,9 @@ async fn track<T>(
     result
 }
 
+/// What HANA shows as the application of the sessions, whatever the binary is called.
+const APPLICATION: &str = "hdbconnect-mcp";
+
 /// Opens the pooled connections.
 #[derive(Debug)]
 pub struct ConnectionManager {
@@ -176,7 +179,12 @@ impl managed::Manager for ConnectionManager {
         let url = self.target.url().map_err(|e| HdbError::ConnParams {
             source: Box::new(e),
         })?;
-        Connection::new(connect_params(&url)?).await
+        let connection = Connection::new(connect_params(&url)?).await?;
+        connection.set_application(APPLICATION).await;
+        connection
+            .set_application_version(env!("CARGO_PKG_VERSION"))
+            .await;
+        Ok(connection)
     }
 
     async fn recycle(&self, connection: &mut Connection, _: &Metrics) -> RecycleResult<HdbError> {

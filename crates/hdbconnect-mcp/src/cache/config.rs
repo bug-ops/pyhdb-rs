@@ -13,6 +13,7 @@ pub const DEFAULT_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 
 /// Cache backend type
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum CacheBackend {
     /// Cache nothing.
     Noop,

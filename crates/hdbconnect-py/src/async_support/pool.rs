@@ -20,17 +20,12 @@
 //!
 //! # TLS Configuration
 //!
-//! Connection pools support TLS via the `tls_config` parameter or the builder API:
+//! A pool is made with its builder, which takes a `TlsConfig`:
 //!
 //! ```python
-//! # Direct construction
-//! pool = ConnectionPool(
-//!     "hdbsql://user:pass@host:30015",
-//!     max_size=10,
-//!     tls_config=TlsConfig.from_directory("/path/to/certs")
-//! )
+//! from pyhdb_rs import TlsConfig
+//! from pyhdb_rs.aio import ConnectionPoolBuilder
 //!
-//! # Builder API
 //! pool = (ConnectionPoolBuilder()
 //!     .url("hdbsql://user:pass@host:30015")
 //!     .max_size(10)
@@ -56,32 +51,10 @@ use crate::connect_spec::{ConnectSpec, ConnectSpecBuilder};
 use crate::error::PyHdbError;
 use crate::session::Session;
 use crate::tls::PyTlsConfig;
-use crate::types::prepared_cache::DEFAULT_CACHE_CAPACITY;
 use crate::utils::VALIDATION_QUERY;
 
 const DEFAULT_MAX_SIZE: NonZeroUsize = NonZeroUsize::new(10).unwrap();
 const DEFAULT_CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Pool configuration parameters.
-#[derive(Debug, Clone)]
-pub struct PoolConfig {
-    /// Maximum number of connections in the pool.
-    pub max_size: usize,
-    /// Connection acquisition timeout.
-    pub connection_timeout: Duration,
-    /// Size of the prepared statement cache per connection.
-    pub max_cached_statements: usize,
-}
-
-impl Default for PoolConfig {
-    fn default() -> Self {
-        Self {
-            max_size: DEFAULT_MAX_SIZE.get(),
-            connection_timeout: DEFAULT_CONNECTION_TIMEOUT,
-            max_cached_statements: DEFAULT_CACHE_CAPACITY,
-        }
-    }
-}
 
 /// A pooled session and the state it is reset to.
 #[derive(Debug)]
@@ -1003,36 +976,6 @@ impl PooledConnection {
 mod tests {
     use super::*;
     use crate::tls::TlsMode;
-
-    #[test]
-    fn test_pool_config_default() {
-        let config = PoolConfig::default();
-        assert_eq!(config.max_size, 10);
-        assert_eq!(config.connection_timeout, Duration::from_secs(30));
-        assert_eq!(config.max_cached_statements, DEFAULT_CACHE_CAPACITY);
-    }
-
-    #[test]
-    fn test_pool_config_clone() {
-        let config = PoolConfig {
-            max_size: 20,
-            connection_timeout: Duration::from_mins(1),
-            max_cached_statements: 32,
-        };
-
-        let cloned = config;
-        assert_eq!(cloned.max_size, 20);
-        assert_eq!(cloned.connection_timeout, Duration::from_mins(1));
-        assert_eq!(cloned.max_cached_statements, 32);
-    }
-
-    #[test]
-    fn test_pool_config_debug() {
-        let config = PoolConfig::default();
-        let debug_str = format!("{config:?}");
-        assert!(debug_str.contains("PoolConfig"));
-        assert!(debug_str.contains("max_size"));
-    }
 
     #[test]
     fn test_pool_status_repr() {

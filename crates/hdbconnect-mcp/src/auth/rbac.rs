@@ -5,6 +5,8 @@ use super::config::RbacConfig;
 use super::error::{AuthError, Result};
 
 /// Permission levels (hierarchical)
+///
+/// The variants are closed: matching them exhaustively is intended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Permission {
     /// No access.

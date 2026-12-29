@@ -217,7 +217,7 @@ async with pool.acquire() as conn:
 
 Parameterized statements are prepared once and cached per connection (16 by default). Change the size with `ConnectionConfig(max_cached_statements=...)`; `0` disables the cache. Integers must fit in 64 bits, otherwise `DataError` is raised.
 
-A row holds one value for each input parameter. A shorter or longer row raises `ProgrammingError` with both counts, and nothing is sent.
+A row holds one value for each input parameter. A shorter or longer row raises `ProgrammingError` with both counts, and nothing is sent. Parameters that are not a sequence, such as a number or a generator, raise `ProgrammingError`.
 
 NumPy and pandas values:
 
@@ -256,7 +256,7 @@ HANA counts days in a hybrid calendar: labels up to `1582-10-04` are Julian, lab
 
 **Note:** these pre-1583 semantics follow the hdbconnect driver source. They are not yet verified against a live SAP HANA (#354).
 
-In `executemany`, a `DataError` or `ProgrammingError` raised while a row is added to the batch names that row (`row N: ...`).
+In `executemany`, a `DataError` or `ProgrammingError` raised while a row is added to the batch names that row (`row N: ...`). An error of the server, such as a constraint violation, also names the first refused row if the reply reports one result for every row of the batch, an error for every failed one and a success for the last row. Otherwise no row is named. In particular, none is named when the last row of the batch was refused, which includes every batch of one row.
 
 ## Bulk writes from Arrow data
 
@@ -287,7 +287,7 @@ On an async cursor, write `await cursor.executemany_arrow(sql, data)`.
 - **Dates and times:** integer columns are refused for date and time parameters.
 - **`DOUBLE` and `REAL`:** an integer or float value that the parameter cannot hold exactly raises `DataError`. Decimal and text values are rounded to the nearest float, and a number too large for the parameter raises `DataError`.
 - **`DECIMAL`:** float columns follow the rule in [Query parameters](#query-parameters). A `Float32` value keeps its single precision (`0.1`, not `0.10000000149011612`). The range and digit limits in [Query parameters](#query-parameters) apply to every column bound to `DECIMAL`.
-- **Errors:** a value refused while rows are converted or added names its row, counted from 1 over the whole input, and its column (`row 4: column "PRICE": ...`).
+- **Errors:** a value refused while rows are converted or added names its row, counted from 1 over the whole input, and its column (`row 4: column "PRICE": ...`). A server error names the row under the same condition as in `executemany`, applied to each chunk of at most 10,000 rows, also counted over the whole input, but no column.
 
 ## Reading results
 

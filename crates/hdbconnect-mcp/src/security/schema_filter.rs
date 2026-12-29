@@ -6,6 +6,7 @@ use crate::{ConfigError, Error};
 
 /// Schema access filter configuration
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub enum SchemaFilter {
     /// Allow access to all schemas (default, backward compatible)
     #[default]

@@ -160,7 +160,7 @@ impl Catalog<'_> {
         let (schema, table) =
             best_match(&rows, &schemas, &names).ok_or_else(|| Error::RelationNotFound {
                 schema: schemas[0].clone(),
-                name: name.to_string(),
+                name: names[0].clone(),
             })?;
         self.scope.validate(&schema)?;
 

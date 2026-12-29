@@ -149,8 +149,8 @@ impl Decimal128BuilderWrapper {
         rescale_to_i128(&mantissa, scale_diff)
             .and_then(|v| {
                 (v.unsigned_abs() < limit)
-                    .then_some(v)
                     .ok_or(Inexact::Overflow)
+                    .map(|()| v)
             })
             .map_err(|e| inexact_error(e, precision, scale))
     }

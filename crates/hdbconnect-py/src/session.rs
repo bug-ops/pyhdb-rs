@@ -9,6 +9,7 @@
 
 use std::collections::VecDeque;
 use std::future::Future;
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
@@ -16,7 +17,7 @@ use hdbconnect_async::{Connection, HdbResult, HdbReturnValue, PreparedStatement,
 use parking_lot::Mutex;
 use tokio::sync::watch;
 
-use crate::error::PyHdbError;
+use crate::error::{PyHdbError, map_batch_error};
 use crate::runtime::{InRuntime, block_on};
 use crate::statement::StatementOutcome;
 use crate::tls::TrustDir;
@@ -265,8 +266,8 @@ pub fn no_result_set() -> PyHdbError {
 pub struct Session {
     closed: watch::Sender<bool>,
     connection: Mutex<Option<InRuntime<Connection>>>,
-    cache: Mutex<StatementCache>,
-    cache_size: usize,
+    /// `None` when statement caching is disabled.
+    cache: Option<Mutex<StatementCache>>,
     /// Handed to the driver before each statement, so that setting it never blocks.
     autocommit: AtomicBool,
     /// Set when a statement may have changed the schema, until the pool resets the session.
@@ -279,14 +280,13 @@ pub struct Session {
 impl Session {
     pub(crate) fn new(
         connection: Connection,
-        cache_size: usize,
+        cache_size: Option<NonZeroUsize>,
         trust: Option<Arc<TrustDir>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             closed: watch::Sender::new(false),
             connection: Mutex::new(Some(InRuntime::new(connection))),
-            cache: Mutex::new(PreparedStatementCache::new(cache_size)),
-            cache_size,
+            cache: cache_size.map(|capacity| Mutex::new(PreparedStatementCache::new(capacity))),
             autocommit: AtomicBool::new(true),
             schema_dirty: AtomicBool::new(false),
             schema_generation: AtomicU64::new(0),
@@ -371,21 +371,24 @@ impl Session {
     }
 
     pub(crate) fn cache_stats(&self) -> CacheStatistics {
-        let stats = self.cache.lock().stats();
-        CacheStatistics {
-            capacity: self.cache_size,
-            ..stats
-        }
+        self.cache.as_ref().map_or_else(
+            || CacheStatistics {
+                capacity: 0,
+                ..CacheStatistics::default()
+            },
+            |cache| cache.lock().stats(),
+        )
     }
 
     pub(crate) fn clear_cache(&self) {
-        let evicted = self.cache.lock().clear();
+        let evicted = self.cache.as_ref().map(|cache| cache.lock().clear());
         drop(evicted);
     }
 
     /// Cached statements were resolved against the old schema.
     fn invalidate_cache(&self) {
-        let mut cache = self.cache.lock();
+        let Some(cache) = &self.cache else { return };
+        let mut cache = cache.lock();
         self.schema_generation.fetch_add(1, Ordering::SeqCst);
         cache.invalidate();
     }
@@ -409,9 +412,10 @@ impl Session {
         sql: &str,
     ) -> Result<CheckedOut, PyHdbError> {
         let generation = self.schema_generation.load(Ordering::SeqCst);
-        let cached = (self.cache_size > 0)
-            .then(|| self.cache.lock().checkout(sql))
-            .flatten();
+        let cached = self
+            .cache
+            .as_ref()
+            .and_then(|cache| cache.lock().checkout(sql));
         let statement = match cached {
             Some(statement) => statement,
             None => InRuntime::new(connection.prepare(sql).await?),
@@ -424,15 +428,13 @@ impl Session {
     }
 
     pub(crate) fn check_in(&self, checked_out: CheckedOut) {
-        if self.cache_size == 0 {
-            return;
-        }
+        let Some(cache) = &self.cache else { return };
         let CheckedOut {
             sql,
             statement,
             generation,
         } = checked_out;
-        let mut cache = self.cache.lock();
+        let mut cache = cache.lock();
         if generation != self.schema_generation.load(Ordering::SeqCst) || cache.contains(&sql) {
             return;
         }
@@ -494,8 +496,10 @@ impl Session {
         let connection = self.statement_connection().await?;
         let mut checked_out = self.check_out(&connection, sql).await?;
         let types = in_parameters(&checked_out.statement);
+        let rows = batch.into_rows();
+        let row_count = rows.len();
         // A failed row drops the statement together with the rows already added to it.
-        for (index, row) in batch.into_rows().into_iter().enumerate() {
+        for (index, row) in rows.into_iter().enumerate() {
             let bound = row
                 .bound_to(&types)
                 .map_err(|error| error.in_row(index + 1))?;
@@ -504,7 +508,11 @@ impl Session {
                 .add_batch(&bound)
                 .map_err(|error| PyHdbError::from(error).in_row(index + 1))?;
         }
-        let response = checked_out.statement.execute_batch().await?;
+        let response = checked_out
+            .statement
+            .execute_batch()
+            .await
+            .map_err(|error| map_batch_error(&error, 0, row_count))?;
         Ok(self.settle(response.into(), checked_out))
     }
 
@@ -554,6 +562,7 @@ impl Session {
                 }
             };
             let Some(batch) = chunk else { break };
+            let (earlier_rows, row_count) = (sent, batch.rows().len());
             for row in batch.rows() {
                 sent += 1;
                 if let Err(error) = checked_out.statement.add_batch(row) {
@@ -568,7 +577,11 @@ impl Session {
             }
             // The driver holds its own serialized copy of the rows.
             drop(batch);
-            let response = checked_out.statement.execute_batch().await?;
+            let response = checked_out
+                .statement
+                .execute_batch()
+                .await
+                .map_err(|error| map_batch_error(&error, earlier_rows, row_count))?;
             if let StatementOutcome::RowCount(count) = response.into() {
                 total = total.saturating_add(count);
             }

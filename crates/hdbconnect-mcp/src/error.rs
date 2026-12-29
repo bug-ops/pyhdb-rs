@@ -252,11 +252,14 @@ pub enum Error {
     },
 
     /// No table or view of that name is visible.
-    #[error("No table or view {schema}.{name} found")]
+    #[error(
+        "No table or view \"{name}\" found in schema \"{schema}\"{hint}",
+        hint = schema_hint(.name)
+    )]
     RelationNotFound {
         /// Schema that was searched.
         schema: String,
-        /// Requested relation name.
+        /// Requested relation name, without the quotes the caller may have written.
         name: String,
     },
 
@@ -338,6 +341,15 @@ pub enum Error {
         /// Configured maximum.
         limit: u32,
     },
+}
+
+/// What a caller who wrote the schema into the name has to do instead.
+fn schema_hint(name: &str) -> &'static str {
+    if name.contains('.') {
+        ". Give the schema in the `schema` argument, not as part of the name"
+    } else {
+        ""
+    }
 }
 
 impl Error {
@@ -459,6 +471,26 @@ mod tests {
         let text = DriverError::from(nested).to_string();
         assert!(text.contains("Authentication failed"), "{text}");
         assert!(text.contains("bad password"), "{text}");
+    }
+
+    #[test]
+    fn a_missing_relation_keeps_schema_and_name_apart() {
+        let missing = |name: &str| {
+            Error::RelationNotFound {
+                schema: "APP".to_owned(),
+                name: name.to_owned(),
+            }
+            .to_string()
+        };
+        assert_eq!(
+            missing("T"),
+            "No table or view \"T\" found in schema \"APP\""
+        );
+        assert_eq!(
+            missing("APP.T"),
+            "No table or view \"APP.T\" found in schema \"APP\". \
+             Give the schema in the `schema` argument, not as part of the name"
+        );
     }
 
     #[test]

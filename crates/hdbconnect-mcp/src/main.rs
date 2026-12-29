@@ -251,7 +251,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
     let pool_handle = pool.clone();
 
     // Initialize server handler
-    let cache = create_cache(config.cache());
+    let cache = create_cache(&config.cache);
     tracing::info!(
         "Cache enabled: {}, backend: {:?}",
         config.cache.enabled,
