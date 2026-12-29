@@ -162,6 +162,26 @@ requirements:
       - prop: Hdb.Spec.parseDatetimeRange
         theorem: Hdb.Proofs.parseDatetimeRange
     witnesses: [Hdb.Spec.parseDatetimeRange_witness, Hdb.Spec.parseDatetimeOnlyRendered_witness]
+  FR-003:
+    source: specs/011-arrow-timestamp-unit/spec.md
+    kind: algorithm
+    target: L1
+    modules: [crates/hdbconnect-arrow/src/kernels/temporal.rs]
+    oracle_ops: [timestamp_micros]
+    statements:
+      - prop: Hdb.Spec.timestampMicrosExact
+        theorem: Hdb.Proofs.timestampMicrosExact
+      - prop: Hdb.Spec.timestampMicrosOnlyLabels
+        theorem: Hdb.Proofs.timestampMicrosOnlyLabels
+      - prop: Hdb.Spec.timestampMicrosRange
+        theorem: Hdb.Proofs.timestampMicrosRange
+      - prop: Hdb.Spec.timestampMicrosMalformed
+        theorem: Hdb.Proofs.timestampMicrosMalformed
+      - prop: Hdb.Spec.timestampMicrosInvalidDate
+        theorem: Hdb.Proofs.timestampMicrosInvalidDate
+      - prop: Hdb.Spec.timestampMicrosInvalidTime
+        theorem: Hdb.Proofs.timestampMicrosInvalidTime
+    witnesses: [Hdb.Spec.timestampMicrosExact_witness, Hdb.Spec.timestampMicrosLabel_witness, Hdb.Spec.timestampMicrosRange_witness, Hdb.Spec.timestampMicrosErrors_witness, Hdb.Spec.timestampMicrosInvalidDate_witness]
 exceptions:
   native_decide: []
   implemented_by: []

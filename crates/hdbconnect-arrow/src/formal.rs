@@ -12,5 +12,5 @@ pub use crate::kernels::decimal_parameter::{
 };
 pub use crate::kernels::temporal::{
     CivilDate, TemporalError, TimeOfDay, days_from_civil, parse_date, parse_datetime,
-    parse_datetime_label, parse_time,
+    parse_datetime_label, parse_datetime_micros, parse_time,
 };

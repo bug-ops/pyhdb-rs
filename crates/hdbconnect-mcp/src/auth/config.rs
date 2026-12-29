@@ -10,6 +10,7 @@ use url::Url;
 
 use super::error::AuthError;
 use crate::Cause;
+use crate::bearer::BearerToken;
 
 /// Authentication mode
 #[derive(Debug, Clone, Default)]
@@ -18,7 +19,7 @@ pub enum AuthMode {
     #[default]
     None,
     /// Simple bearer token (existing behavior)
-    BearerToken(String),
+    BearerToken(BearerToken),
     /// JWT validation with OIDC
     Jwt(Box<JwtConfig>),
 }
@@ -121,6 +122,7 @@ impl SignaturePolicy {
 
 /// JWT/OIDC configuration
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct JwtConfig {
     /// Issuer identifier compared with the `iss` claim
     pub issuer: Issuer,
@@ -134,8 +136,6 @@ pub struct JwtConfig {
     pub hs_secret: Option<String>,
     /// JWKS cache TTL; fetches are at least 60 s apart, so a shorter TTL acts as 60 s
     pub jwks_cache_ttl: Duration,
-    /// JWKS refresh interval for background refresh
-    pub jwks_refresh_interval: Duration,
     /// Signature algorithms the validator accepts
     pub signature_policy: SignaturePolicy,
 }
@@ -150,7 +150,6 @@ impl fmt::Debug for JwtConfig {
             .field("jwks_uri", &self.jwks_uri)
             .field("clock_skew", &self.clock_skew)
             .field("jwks_cache_ttl", &self.jwks_cache_ttl)
-            .field("jwks_refresh_interval", &self.jwks_refresh_interval)
             .field("signature_policy", &self.signature_policy)
             .finish_non_exhaustive()
     }
@@ -166,7 +165,6 @@ impl Default for JwtConfig {
             clock_skew: Duration::from_mins(1),
             hs_secret: None,
             jwks_cache_ttl: Duration::from_hours(1),
-            jwks_refresh_interval: Duration::from_mins(5),
             signature_policy: SignaturePolicy::AnySupported,
         }
     }
@@ -227,6 +225,7 @@ pub enum SchemaMappingStrategy {
 
 /// Multi-tenancy configuration
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct TenantConfig {
     /// Enable multi-tenancy
     pub enabled: bool,
@@ -250,12 +249,11 @@ impl Default for TenantConfig {
 }
 
 /// Role-based access control configuration
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct RbacConfig {
     /// Enable RBAC
     pub enabled: bool,
-    /// JWT claim name containing roles
-    pub roles_claim: String,
     /// Role required for read operations
     pub read_role: Option<String>,
     /// Role required for write operations (DML)
@@ -266,21 +264,9 @@ pub struct RbacConfig {
     pub admin_role: Option<String>,
 }
 
-impl Default for RbacConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            roles_claim: "roles".to_string(),
-            read_role: None,
-            write_role: None,
-            execute_role: None,
-            admin_role: None,
-        }
-    }
-}
-
 /// Complete authentication configuration
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct AuthConfig {
     /// Authentication mode
     pub mode: AuthMode,
@@ -291,26 +277,10 @@ pub struct AuthConfig {
 }
 
 impl AuthConfig {
-    /// Authentication switched off.
+    /// Authentication switched off; the same value as [`AuthConfig::default`].
     #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            mode: AuthMode::None,
-            tenant: TenantConfig {
-                enabled: false,
-                tenant_claim: String::new(),
-                schema_mapping: SchemaMappingStrategy::Direct,
-                default_schema: None,
-            },
-            rbac: RbacConfig {
-                enabled: false,
-                roles_claim: String::new(),
-                read_role: None,
-                write_role: None,
-                execute_role: None,
-                admin_role: None,
-            },
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
 
     /// Whether requests must authenticate.
@@ -377,7 +347,7 @@ mod tests {
         assert!(!config.is_enabled());
 
         let config = AuthConfig {
-            mode: AuthMode::BearerToken("token".to_string()),
+            mode: AuthMode::BearerToken(BearerToken::new("token").unwrap()),
             ..Default::default()
         };
         assert!(config.is_enabled());
@@ -407,7 +377,7 @@ mod tests {
     fn test_rbac_config_default() {
         let config = RbacConfig::default();
         assert!(!config.enabled);
-        assert_eq!(config.roles_claim, "roles");
+        assert!(config.admin_role.is_none());
     }
 
     #[test]
@@ -450,7 +420,6 @@ mod tests {
         assert!(config.hs_secret.is_none());
         assert_eq!(config.clock_skew, Duration::from_mins(1));
         assert_eq!(config.jwks_cache_ttl, Duration::from_hours(1));
-        assert_eq!(config.jwks_refresh_interval, Duration::from_mins(5));
     }
 
     #[test]
@@ -496,8 +465,12 @@ mod tests {
     }
 
     #[test]
-    fn test_auth_config_new_const() {
+    fn new_is_the_default() {
         let config = AuthConfig::new();
+        assert_eq!(
+            format!("{config:?}"),
+            format!("{:?}", AuthConfig::default())
+        );
         assert!(!config.is_enabled());
         assert!(!config.is_jwt_mode());
         assert!(config.jwt_config().is_none());
@@ -520,7 +493,7 @@ mod tests {
     #[test]
     fn test_auth_config_jwt_config_returns_none_for_bearer() {
         let config = AuthConfig {
-            mode: AuthMode::BearerToken("token".to_string()),
+            mode: AuthMode::BearerToken(BearerToken::new("token").unwrap()),
             ..Default::default()
         };
         assert!(config.jwt_config().is_none());
@@ -547,7 +520,6 @@ mod tests {
     fn test_rbac_config_with_all_roles() {
         let config = RbacConfig {
             enabled: true,
-            roles_claim: "permissions".to_string(),
             read_role: Some("reader".to_string()),
             write_role: Some("writer".to_string()),
             execute_role: Some("executor".to_string()),

@@ -1,0 +1,10 @@
+event: formal_candidates_marked
+id: evt-2026-12-29T00-14-51Z-formal_candidates_marked
+created: "2026-12-29T00:14:51Z"
+package: Hdb
+commit: b15b43cc811c464b91361961c92aa6b5f26bc3a3
+dirty: true
+produced_by: sdd-orchestrator
+requirements: [FR-003]
+spec: specs/011-arrow-timestamp-unit/spec.md
+statements_sha256: de3c8bf42cd2107f82170d05ea8649bfce6e539288dd6bd4e8b6d44f3c39dad2

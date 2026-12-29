@@ -1,9 +1,10 @@
-//! Validated HANA `DECIMAL` parameters and `DECIMAL` conversion options.
+//! Validated HANA `DECIMAL` parameters and conversion options.
 //!
 //! [`DecimalPrecision`] and [`DecimalScale`] can only hold values HANA accepts.
-//! [`FloatingDecimalType`] and [`DecimalRounding`] select how `DECIMAL` values become Arrow.
+//! [`ArrowTypeOptions`] selects the Arrow types of a schema, [`DecimalRounding`] how a
+//! `DECIMAL` value is fitted into its column.
 
-use arrow_schema::DataType;
+use arrow_schema::{DataType, TimeUnit};
 
 use crate::builders::decimal::{FLOATING_DECIMAL_PRECISION, FLOATING_DECIMAL_SCALE};
 
@@ -136,6 +137,7 @@ impl DecimalScale {
 /// # Ok::<(), hdbconnect_arrow::ArrowConversionError>(())
 /// ```
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum FloatingDecimalType {
     /// `Decimal256(76,38)`.
     #[default]
@@ -167,10 +169,88 @@ impl FloatingDecimalType {
     }
 }
 
+/// Arrow time unit of `SECONDDATE` and `LONGDATE` columns.
+///
+/// This enum is closed on purpose: a match on it stays exhaustive.
+///
+/// # Examples
+///
+/// ```
+/// use arrow_schema::{DataType, TimeUnit};
+/// use hdbconnect_arrow::{ArrowTypeOptions, TimestampUnit, hana_type_to_arrow};
+/// use hdbconnect_async::TypeId;
+///
+/// let options = ArrowTypeOptions::default().with_timestamp_unit(TimestampUnit::Microsecond);
+/// assert_eq!(
+///     hana_type_to_arrow(TypeId::LONGDATE, None, None, options)?,
+///     DataType::Timestamp(TimeUnit::Microsecond, None)
+/// );
+/// # Ok::<(), hdbconnect_arrow::ArrowConversionError>(())
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum TimestampUnit {
+    /// `Timestamp(Nanosecond)`: exact, from 1677-09-21 to 2262-04-11. Other values are errors.
+    #[default]
+    Nanosecond,
+    /// `Timestamp(Microsecond)`: every day from year 1 to 9999. The seventh fraction digit of a
+    /// `LONGDATE` is dropped, toward the earlier instant, and a date before 1582-10-15 is read
+    /// on the Julian calendar, as for `DAYDATE`.
+    Microsecond,
+}
+
+impl TimestampUnit {
+    /// The Arrow type of a timestamp column.
+    pub(crate) const fn data_type(self) -> DataType {
+        let unit = match self {
+            Self::Nanosecond => TimeUnit::Nanosecond,
+            Self::Microsecond => TimeUnit::Microsecond,
+        };
+        DataType::Timestamp(unit, None)
+    }
+}
+
+/// The choices a schema built from HANA metadata leaves to the caller.
+///
+/// The default is [`FloatingDecimalType::Decimal256`] and [`TimestampUnit::Nanosecond`].
+///
+/// # Examples
+///
+/// ```
+/// use hdbconnect_arrow::{ArrowTypeOptions, FloatingDecimalType, TimestampUnit};
+///
+/// let options = ArrowTypeOptions::default()
+///     .with_floating(FloatingDecimalType::decimal128(4)?)
+///     .with_timestamp_unit(TimestampUnit::Microsecond);
+/// assert_ne!(options, ArrowTypeOptions::default());
+/// # Ok::<(), hdbconnect_arrow::ArrowConversionError>(())
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct ArrowTypeOptions {
+    pub(crate) floating: FloatingDecimalType,
+    pub(crate) timestamp_unit: TimestampUnit,
+}
+
+impl ArrowTypeOptions {
+    /// Selects the Arrow type of floating-point `DECIMAL` columns.
+    #[must_use]
+    pub const fn with_floating(mut self, floating: FloatingDecimalType) -> Self {
+        self.floating = floating;
+        self
+    }
+
+    /// Selects the Arrow time unit of `SECONDDATE` and `LONGDATE` columns.
+    #[must_use]
+    pub const fn with_timestamp_unit(mut self, unit: TimestampUnit) -> Self {
+        self.timestamp_unit = unit;
+        self
+    }
+}
+
 /// What to do with a `DECIMAL` value that has more fraction digits than its column scale.
 ///
 /// A value that overflows the column precision is an error in both modes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum DecimalRounding {
     /// Fail the conversion: no value is ever changed.
     #[default]

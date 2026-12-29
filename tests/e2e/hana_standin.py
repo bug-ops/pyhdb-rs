@@ -2,7 +2,8 @@
 
 Run ``python hana_standin.py [--port 0] [--log requests.jsonl] [--tls-cert C --tls-key K]``.
 The first line on stdout is ``listening <port>``. SIGUSR1 drops every open session.
-Any user name and password are accepted.
+Any user name and password are accepted. Compression is switched off, and parameter rows
+that do not match the placeholders are refused.
 
 Statements are answered by the case-insensitive markers they contain:
 
@@ -13,8 +14,15 @@ Statements are answered by the case-insensitive markers they contain:
 ``BIGLOB``          like ``LOBS``, with values that need further reads of the locator
 ``HUGELOB``         like ``BIGLOB``, with values above 1 MiB
 ``FLOATDEC``        ``AMOUNT`` floating DECIMAL in the 16 byte wire format
-``FARDATE``         TIMESTAMP and SECONDDATE in the year 9999
+``FARDATE``         TIMESTAMP and SECONDDATE 9999-12-31 00:00:00
+``TIME2400``        ``V`` TIME 24:00:00
+``BADDATE``         ``V`` DATE with a raw value outside the driver's range; ``BADDATE_<n>``
+                    sends ``n`` readable rows before it, so from ``n`` = 32 on it arrives
+                    in a FETCH reply
+``BADTIME``         the same for ``V`` TIME
+``WIDE_RxCxN``      ``R`` rows of ``C`` NVARCHAR columns ``C1``, ... with ``N`` characters each
 ``SELECT_TYPES``    one row covering the common column types
+``STAMPS_<n>``      ``n`` rows of LONGDATE, SECONDDATE and DAYDATE
 ``BIGCOL``          three rows with a 5000 character string
 ``FAIL_QUERY``      server error instead of an answer
 ``FAILPROC``        same, readable as a procedure name
@@ -44,7 +52,8 @@ Statements naming ``SYS.`` views are answered from a small catalog, with their p
 described as NVARCHAR. Procedure ``MOVE`` has IN parameters and the OUT parameter ``TOTAL``,
 which a named-argument ``CALL`` returns as the sum of the IN values. Procedure ``FLAG``
 has one BOOLEAN IN parameter ``ENABLED``; procedure ``SLEEP_3000`` has none. Procedure
-``TWOSETS`` returns two result sets. Procedure ``REALPARAM`` has the IN parameters
+``TWOSETS`` returns two result sets; ``WIDESETS`` returns two of ``WIDE_2000X40X5000``.
+Procedure ``REALPARAM`` has the IN parameters
 ``VALUE`` (REAL) and ``RATIO`` (DOUBLE).
 Procedure ``DECPARAM`` has the DECIMAL IN parameter ``AMOUNT``; ``FIXEDPARAM`` has
 ``F8``, ``F12`` and ``F16``.
@@ -76,6 +85,8 @@ FIRST_LOB_CHUNK = 1000
 BIG_LOBS = ("clob-" * 2000, "nclöb" * 2000, bytes(range(256)) * 40)
 FLOATING_SCALE = 32767
 HUGE_LOBS = ("c" * ((1 << 20) + 10), "é" * 600_000, bytes((1 << 20) + 10))
+OPTION_CONNECTION_ID = 1
+OPTION_COMPRESSION = 49
 
 
 class TypeId(IntEnum):
@@ -418,6 +429,15 @@ def _decode_instant(raw: int, units_per_day: int, units_per_microsecond: int | N
     return datetime.datetime.combine(day, time).isoformat()
 
 
+_NAMED_ARGUMENT = re.compile(r'"([^"]+)"\s*=>\s*\?')
+_OUT_ARGUMENT = "TOTAL"
+
+
+def _input_count(sql: str) -> int:
+    """Count the placeholders that every parameter row has to bind."""
+    return sql.count("?") - _NAMED_ARGUMENT.findall(sql).count(_OUT_ARGUMENT)
+
+
 def _decode_parameters(data: bytes) -> Parameters:
     """Decode bound parameters; binary values as hex, timestamps in ISO 8601."""
     values: Parameters = []
@@ -467,13 +487,12 @@ def _decode_parameters(data: bytes) -> Parameters:
             raw, offset = _read_length_prefixed(data, offset)
             values.append(raw.decode("utf-8", "replace"))
         else:
-            values.append(f"<undecoded type {type_code}>")
-            break
+            raise ServerError(1, f"stand-in: cannot decode parameter type {type_code}")
     return values
 
 
 def _ticks(year: int, month: int, day: int) -> int:
-    return datetime.date(year, month, day).toordinal() - 1
+    return datetime.date(year, month, day).toordinal() + _DAYDATE_ORDINAL_SHIFT - 1
 
 
 def _select_types() -> tuple[list[Column], list[list[Value]]]:
@@ -539,6 +558,7 @@ PROCEDURES = {
     ("SYSTEM", "STALLCOMMIT"),
     ("SYSTEM", "TWOSETS"),
     ("SYSTEM", "SLEEP_3000"),
+    ("SYSTEM", "WIDESETS"),
     ("APP", "P1"),
 }
 SYNONYMS = {("SYSTEM", "MY_MOVE"): ("SYSTEM", "MOVE"), ("PUBLIC", "PUB_MOVE"): ("SYSTEM", "MOVE")}
@@ -664,11 +684,11 @@ def _parameter_metadata(sql: str) -> bytes:
         TypeId.NCLOB,
         TypeId.BLOB,
     )
-    named = re.findall(r'"([^"]+)"\s*=>\s*\?', sql)
+    named = _NAMED_ARGUMENT.findall(sql)
     entries = names = b""
     for index in range(sql.count("?")):
         name = named[index].encode() if index < len(named) else None
-        direction = 4 if name == b"TOTAL" else 1
+        direction = 4 if name == _OUT_ARGUMENT.encode() else 1
         if "DATEPARAM" in upper:
             type_id = dates[index % len(dates)]
         elif "MIXPARAM" in upper:
@@ -726,6 +746,31 @@ def _query(sql: str, parameters: Parameters) -> tuple[list[Column], list[list[Va
         days = _ticks(9999, 12, 31)
         columns = [Column("TS", TypeId.LONGDATE, 27, 7), Column("SD", TypeId.SECONDDATE, 19)]
         return columns, [[days * 86_400 * 10**7 + 1, days * 86_400 + 1]]
+    if match := re.search(r"STAMPS_(\d+)", upper):
+        days, noon = _ticks(2024, 3, 13), 45_296
+        columns = [
+            Column("TS", TypeId.LONGDATE, 27, 7),
+            Column("SD", TypeId.SECONDDATE, 19),
+            Column("D", TypeId.DAYDATE, 10),
+        ]
+        stamps: list[Value] = [
+            (days * 86_400 + noon) * 10**7 + 1_234_567 + 1,
+            days * 86_400 + noon + 1,
+            days + 1,
+        ]
+        return columns, [stamps] * int(match.group(1))
+    if "TIME2400" in upper:
+        return [Column("V", TypeId.SECONDTIME, 8)], [[86_401]]
+    if match := re.search(r"BAD(DATE|TIME)(?:_(\d+))?", upper):
+        if match.group(1) == "DATE":
+            type_id, good, bad = TypeId.DAYDATE, 738_886, 3_652_063
+        else:
+            type_id, good, bad = TypeId.SECONDTIME, 3_601, 200_000
+        return [Column("V", type_id)], [[good]] * int(match.group(2) or 0) + [[bad]]
+    if match := re.search(r"WIDE_(\d+)X(\d+)X(\d+)", upper):
+        count, width, length = map(int, match.groups())
+        columns = [Column(f"C{i}", TypeId.NVARCHAR, 5000) for i in range(1, width + 1)]
+        return columns, [["x" * length] * width] * count
     if match := re.search(r"ROWS_(\d+)", upper):
         return [Column("N", TypeId.INT, 10)], [[i] for i in range(int(match.group(1)))]
     if "BIGCOL" in upper:
@@ -802,11 +847,13 @@ class Session:
 
     def _connect(self) -> tuple[FunctionCode, list[bytes]]:
         fields = _auth_fields([b"SCRAMSHA256", b""])
-        # Without any option the driver panics as soon as it logs the connection at DEBUG.
-        connection_id = struct.pack("<BBi", 1, TypeId.INT, self.session_id)
+        # Without the connection id the driver panics when it logs the connection at DEBUG.
+        # Compression is off because the stand-in cannot read compressed requests.
+        options = [(OPTION_CONNECTION_ID, self.session_id), (OPTION_COMPRESSION, 0)]
+        body = b"".join(struct.pack("<BBi", key, TypeId.INT, value) for key, value in options)
         return FunctionCode.NIL, [
             _part(PartKind.AUTHENTICATION, fields),
-            _part(PartKind.CONNECT_OPTIONS, connection_id),
+            _part(PartKind.CONNECT_OPTIONS, body, len(options)),
         ]
 
     def _fetch(self, request: Request) -> tuple[FunctionCode, list[bytes]]:
@@ -854,6 +901,10 @@ class Session:
                 for v in parameters
             ],
         )
+        expected = rows * _input_count(sql)
+        if len(parameters) != expected:
+            message = f"stand-in: {rows} parameter rows need {expected} values"
+            raise ServerError(1, f"{message}, got {len(parameters)}")
         return await self._execute(sql, parameter_rows=rows, parameters=parameters)
 
     @staticmethod
@@ -904,8 +955,9 @@ class Session:
             case "SET" | "CREATE" | "DROP" | "ALTER" | "TRUNCATE":
                 return FunctionCode.DDL, [_part(PartKind.ROWS_AFFECTED, struct.pack("<i", 0))]
             case "CALL":
-                if "TWOSETS" in upper:
-                    parts = [*self._select(sql, [])[1], *self._select(sql, [])[1]]
+                if "TWOSETS" in upper or "WIDESETS" in upper:
+                    query = "WIDE_2000X40X5000" if "WIDESETS" in upper else sql
+                    parts = [*self._select(query, [])[1], *self._select(query, [])[1]]
                     return FunctionCode.PROCEDURE_CALL, parts
                 if '"TOTAL" => ?' not in upper:
                     return FunctionCode.PROCEDURE_CALL, []

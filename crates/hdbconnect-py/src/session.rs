@@ -204,10 +204,8 @@ impl SlotHandle {
     }
 
     /// Run `f` on the open result while holding the slot.
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "the lock guards the result set while it is read"
-    )]
+    ///
+    /// A result on which the driver panicked was left halfway and is discarded.
     pub(crate) fn read<T>(
         &self,
         f: impl AsyncFnOnce(&mut OpenResult) -> T,
@@ -218,7 +216,11 @@ impl SlotHandle {
             .as_mut()
             .filter(|open| open.current.is_some())
             .ok_or_else(no_result_set)?;
-        Ok(block_on(f(open)))
+        let outcome = block_on(f(open));
+        if outcome.is_err() {
+            guard.take();
+        }
+        outcome
     }
 
     /// Check the statement back in once its results are consumed.
@@ -471,13 +473,7 @@ impl Session {
             });
         };
         let mut checked_out = self.check_out(&connection, sql).await?;
-        let bound = parameters.bound_to(
-            checked_out
-                .statement
-                .parameter_descriptors()
-                .iter_in()
-                .map(ParameterType::from),
-        );
+        let bound = parameters.bound_to(&in_parameters(&checked_out.statement));
         let bound = match bound {
             Ok(bound) => bound,
             Err(error) => {
@@ -497,16 +493,11 @@ impl Session {
     ) -> Result<Executed, PyHdbError> {
         let connection = self.statement_connection().await?;
         let mut checked_out = self.check_out(&connection, sql).await?;
-        let types: Vec<_> = checked_out
-            .statement
-            .parameter_descriptors()
-            .iter_in()
-            .map(ParameterType::from)
-            .collect();
+        let types = in_parameters(&checked_out.statement);
         // A failed row drops the statement together with the rows already added to it.
         for (index, row) in batch.into_rows().into_iter().enumerate() {
             let bound = row
-                .bound_to(types.iter().copied())
+                .bound_to(&types)
                 .map_err(|error| error.in_row(index + 1))?;
             checked_out
                 .statement
@@ -585,6 +576,15 @@ impl Session {
         self.check_in(checked_out);
         Ok(total)
     }
+}
+
+/// The parameters a row has to give values for.
+fn in_parameters(statement: &PreparedStatement) -> Vec<ParameterType> {
+    statement
+        .parameter_descriptors()
+        .iter_in()
+        .map(ParameterType::from)
+        .collect()
 }
 
 /// Read from the stream off the runtime: it is CPU-bound and may call into the producer.

@@ -82,6 +82,29 @@ impl DayTicks {
     }
 }
 
+/// Year, month and day of the proleptic Gregorian calendar.
+///
+/// Hinnant's `civil_from_days`, <https://howardhinnant.github.io/date_algorithms.html>: it
+/// counts in eras of 400 years from 0000-03-01, so that the leap day ends each year.
+pub const fn civil_date(date: HanaDate) -> (u32, u32, u32) {
+    // A `HanaDate` is not before 0001-01-01, so the shifted count is not negative.
+    let shifted = (date.days() + 719_468).cast_unsigned();
+    let era = shifted / 146_097;
+    let day_of_era = shifted % 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let march_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * march_month + 2) / 5 + 1;
+    let month = if march_month < 10 {
+        march_month + 3
+    } else {
+        march_month - 9
+    };
+    let year = year_of_era + era * 400 + (month <= 2) as u32;
+    (year, month, day)
+}
+
 /// HANA's `DAYDATE` raw value of a day, in `3..=3_652_061`.
 pub const fn daydate_raw(date: HanaDate) -> i32 {
     date.days() + DAYDATE_RAW_OF_EPOCH
@@ -163,6 +186,27 @@ mod tests {
         ];
         let before_month: i32 = lengths[..usize::try_from(month - 1).unwrap()].iter().sum();
         self::day(before_year(year) + before_month + day - 1 - 719_162)
+    }
+
+    #[test]
+    fn civil_dates_follow_each_other_over_the_whole_range() {
+        let mut expected = (1, 1, 1);
+        for days in HanaDate::MIN.days()..=HanaDate::MAX.days() {
+            assert_eq!(civil_date(day(days)), expected, "{days}");
+            let (year, month, of_month) = expected;
+            let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+            let length = match month {
+                2 => 28 + u32::from(leap),
+                4 | 6 | 9 | 11 => 30,
+                _ => 31,
+            };
+            expected = match (month, of_month) {
+                (12, 31) => (year + 1, 1, 1),
+                _ if of_month == length => (year, month + 1, 1),
+                _ => (year, month, of_month + 1),
+            };
+        }
+        assert_eq!(expected, (10_000, 1, 1));
     }
 
     #[test]

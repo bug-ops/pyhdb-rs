@@ -30,14 +30,17 @@ use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use hdbconnect_arrow::{HanaBatchProcessor, SchemaMapper};
 use hdbconnect_async::ResultSet;
+use parking_lot::Mutex;
 use pyo3::prelude::*;
+use pyo3::types::PyCapsule;
 
 #[cfg(feature = "async")]
 use crate::async_support::{Revocation, SessionRef};
 use crate::config::ReaderConfig;
 use crate::error::PyHdbError;
+use crate::reader::export::{BoxedReader, export_capsule};
 #[cfg(feature = "async")]
-use crate::runtime::InRuntime;
+use crate::runtime::{InRuntime, contain};
 #[cfg(feature = "async")]
 use crate::session::{CheckedOut, Executed};
 use crate::session::{RowSource, SlotHandle, no_result_set};
@@ -46,15 +49,20 @@ use crate::session::{RowSource, SlotHandle, no_result_set};
 /// Implements `__arrow_c_stream__` for zero-copy transfer.
 #[pyclass(name = "RecordBatchReader", module = "pyhdb_rs._core")]
 pub struct PyRecordBatchReader {
-    inner: Option<pyo3_arrow::PyRecordBatchReader>,
+    /// `None` once exported; a `Mutex` because a Python class has to be `Sync`.
+    inner: Mutex<Option<BoxedReader>>,
 }
 
 impl std::fmt::Debug for PyRecordBatchReader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PyRecordBatchReader")
-            .field("has_reader", &self.inner.is_some())
+            .field("has_reader", &self.inner.lock().is_some())
             .finish()
     }
+}
+
+fn consumed() -> PyHdbError {
+    PyHdbError::programming("reader already consumed")
 }
 
 /// Converts the rows of one result set to batches on demand.
@@ -66,7 +74,7 @@ struct BatchStream {
 
 impl BatchStream {
     fn new(result_set: &ResultSet, config: ReaderConfig) -> Result<(Self, SchemaRef), PyHdbError> {
-        let schema = SchemaMapper::schema_ref_from_result_set(result_set, config.floating_decimal)?;
+        let schema = SchemaMapper::schema_ref_from_result_set(result_set, config.types)?;
         let stream = Self {
             processor: HanaBatchProcessor::new(Arc::clone(&schema), config.batch)?,
             done: false,
@@ -154,10 +162,15 @@ impl arrow_array::RecordBatchReader for SyncStreamingReader {
 }
 
 impl PyRecordBatchReader {
-    fn from_reader(reader: Box<dyn arrow_array::RecordBatchReader + Send>) -> Self {
+    fn from_reader(reader: BoxedReader) -> Self {
         Self {
-            inner: Some(pyo3_arrow::PyRecordBatchReader::new(reader)),
+            inner: Mutex::new(Some(reader)),
         }
+    }
+
+    /// The reader, which can be handed out once.
+    fn take(&self) -> Result<BoxedReader, PyHdbError> {
+        self.inner.lock().take().ok_or_else(consumed)
     }
 
     /// Reader without columns or rows, for statements that return no result set.
@@ -242,9 +255,9 @@ impl AsyncStreamingReader {
             let mut result_set = result_set;
             let mut complete = false;
             while !*revoked.borrow_and_update() {
-                let item = stream
-                    .next_batch(&mut *result_set, || *revoked.borrow())
-                    .await;
+                let item = contain(stream.next_batch(&mut *result_set, || *revoked.borrow()))
+                    .await
+                    .unwrap_or_else(|e| Some(Err(to_arrow_error(e))));
                 if *revoked.borrow() {
                     break;
                 }
@@ -334,27 +347,25 @@ impl PyRecordBatchReader {
         reason = "consumes the reader behind the Python object"
     )]
     fn to_pyarrow<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let inner = self
-            .inner
-            .take()
-            .ok_or_else(|| PyHdbError::programming("reader already consumed"))?;
-
-        inner.into_pyarrow(py)
+        // PyArrow imports a stream from an object, so the reader moves into a fresh one.
+        let carrier = Bound::new(py, Self::from_reader(self.take()?))?;
+        py.import("pyarrow")?
+            .getattr("RecordBatchReader")?
+            .call_method1("from_stream", (carrier,))
     }
 
     fn schema<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let inner = self
+        let schema = self
             .inner
+            .lock()
             .as_ref()
-            .ok_or_else(|| PyHdbError::programming("reader already consumed"))?;
-
-        let schema = inner.schema_ref()?;
-        let pyo3_schema = pyo3_arrow::PySchema::new(schema);
-        pyo3_schema.into_pyarrow(py)
+            .map(|reader| reader.schema())
+            .ok_or_else(consumed)?;
+        pyo3_arrow::PySchema::new(schema).into_pyarrow(py)
     }
 
     fn __repr__(&self) -> String {
-        if self.inner.is_some() {
+        if self.inner.lock().is_some() {
             "RecordBatchReader(active)".to_string()
         } else {
             "RecordBatchReader(consumed)".to_string()
@@ -367,7 +378,8 @@ impl PyRecordBatchReader {
     /// data transfer to Arrow-compatible libraries (e.g., Polars, `PyArrow`).
     ///
     /// The stream can only be exported once. After export, the reader is marked
-    /// as consumed and cannot be reused.
+    /// as consumed and cannot be reused. Several threads may read the exported stream:
+    /// their calls are served one at a time.
     ///
     /// # Arguments
     ///
@@ -391,22 +403,12 @@ impl PyRecordBatchReader {
     /// ```
     #[pyo3(signature = (requested_schema=None))]
     fn __arrow_c_stream__<'py>(
-        &'py mut self,
+        &mut self,
         py: Python<'py>,
         requested_schema: Option<&Bound<'py, PyAny>>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let inner = self
-            .inner
-            .take()
-            .ok_or_else(|| PyHdbError::programming("reader already consumed"))?;
-
-        // Convert inner reader to Python object so we can call its __arrow_c_stream__ method
-        let py_reader = Bound::new(py, inner)?;
-
-        // Call __arrow_c_stream__ on the inner pyo3_arrow::PyRecordBatchReader
-        // The pyo3_arrow reader handles the C interface internally
+    ) -> PyResult<Bound<'py, PyCapsule>> {
         let _ = requested_schema;
-        py_reader.call_method0("__arrow_c_stream__")
+        export_capsule(py, self.take()?)
     }
 }
 

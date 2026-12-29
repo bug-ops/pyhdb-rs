@@ -341,6 +341,11 @@ jobs:
       - name: Run tests
         if: matrix.python-version != '3.12'
         run: mise run test:python
+      # The e2e legs run it in e2e-release; FR-010-009 asks for it on every leg.
+      - name: Run the thread test
+        if: ${{ !matrix.e2e }}
+        working-directory: python
+        run: mise exec -- uv run --no-sync pytest ../tests/e2e/test_py_threads.py
       - name: Upload Python coverage
         if: matrix.python-version == '3.12'
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
@@ -406,15 +411,14 @@ jobs:
         # installs on the runner. Every row builds the full wheel set unless it carries an
         # explicit expected-tags with a comment naming the missing interpreter.
         include:
-          # Linux glibc
+          # Linux glibc, each built natively inside manylinux_2_28
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            manylinux: auto
+            manylinux: "2_28"
             interpreters: image
-          # Cross-compiled Linux aarch64
-          - os: ubuntu-latest
+          - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-            manylinux: auto
+            manylinux: "2_28"
             interpreters: image
           # Linux musl (Alpine, static builds)
           - os: ubuntu-latest
@@ -435,8 +439,9 @@ jobs:
             target: aarch64-apple-darwin
             manylinux: "off"
             interpreters: host
-          # NOTE: aarch64-pc-windows-msvc disabled until upstream deps
-          # (advapi32-sys, username) support Windows ARM64
+          # No Windows ARM64: hdbconnect_impl 0.33.0 -> username 0.2.0 -> winapi 0.2.8, which does
+          # not compile for aarch64-pc-windows-msvc (`cargo check -p username --target
+          # aarch64-pc-windows-msvc`, 285 errors, 2026-12-29).
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -450,12 +455,6 @@ jobs:
           sccache: "true"
         env:
           SCCACHE_GHA_ENABLED: "true"
-          # The manylinux2014-cross aarch64 gcc does not predefine __ARM_ARCH, which the
-          # assembly built by aws-lc-sys may require.
-          CFLAGS_aarch64_unknown_linux_gnu: "-march=armv8-a -D__ARM_ARCH=8"
-          # The old ld.bfd of that image warns about GNU properties of newer objects, and
-          # build.warnings="deny" would fail the build on it.
-          RUSTFLAGS: ${{ matrix.target == 'aarch64-unknown-linux-gnu' && '-D warnings -A linker-messages' || '-D warnings' }}
       - name: Upload wheels
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -646,17 +645,32 @@ jobs:
           persist-credentials: false
       - name: Build image
         run: docker build -f crates/hdbconnect-mcp/Dockerfile -t hdbconnect-mcp:ci .
-      - name: Check that the container serves HTTP
+      # With a token configured: the image's own health check must still pass, and the image
+      # must serve /metrics, but only to a caller with the token.
+      - name: Check the health check and the metrics endpoint with a token
+        shell: bash
+        env:
+          TOKEN: ci-docker-check
         run: |
-          docker run -d --name mcp -e HANA_URL=hdbsql://user:pw@127.0.0.1:1 hdbconnect-mcp:ci
-          for _ in $(seq 30); do
-            if docker exec mcp curl -fsS http://localhost:8080/health; then
-              exit 0
-            fi
+          set -euo pipefail
+          docker run -d --name mcp --health-interval=1s -e HANA_URL=hdbsql://user:pw@127.0.0.1:1 \
+            -e MCP_HTTP_BEARER_TOKEN="$TOKEN" hdbconnect-mcp:ci
+          status=starting
+          for _ in $(seq 60); do
+            status=$(docker inspect -f '{{.State.Health.Status}}' mcp)
+            [[ $status == starting ]] || break
             sleep 1
           done
-          docker logs mcp
-          exit 1
+          metrics() {
+            docker exec mcp curl -sS -o /dev/null -w '%{http_code}' "$@" http://localhost:8080/metrics
+          }
+          if [[ $status != healthy ]] ||
+            [[ $(metrics) != 401 ]] ||
+            [[ $(metrics -H "Authorization: Bearer $TOKEN") != 200 ]]; then
+            echo "::error::health is $status, or /metrics does not require and accept the token"
+            docker logs mcp
+            exit 1
+          fi
 
   coverage-rust:
     name: Coverage Rust
@@ -808,6 +822,9 @@ jobs:
       - lint-rust-clippy
       - lint-python
       - test-rust
+      - build-test-wheel-ubuntu
+      - build-test-wheels
+      - build-wheels-cross
       - matrix
       - test-python-ubuntu
       - test-python

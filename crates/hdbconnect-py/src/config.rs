@@ -19,7 +19,9 @@
 
 use std::time::Duration;
 
-use hdbconnect_arrow::{BatchConfig, DecimalRounding, FloatingDecimalType};
+use hdbconnect_arrow::{
+    ArrowTypeOptions, BatchConfig, DecimalRounding, FloatingDecimalType, TimestampUnit,
+};
 use hdbconnect_async::ConnectionConfiguration;
 use pyo3::prelude::*;
 
@@ -61,11 +63,44 @@ impl From<PyDecimalRounding> for DecimalRounding {
     }
 }
 
+/// Arrow time unit of the columns that `SECONDDATE` and `LONGDATE` become.
+///
+/// Example:
+/// ```python
+/// config = ArrowConfig(timestamp_unit=TimestampUnit.Microsecond)
+/// ```
+#[pyclass(
+    name = "TimestampUnit",
+    module = "pyhdb_rs._core",
+    eq,
+    eq_int,
+    from_py_object
+)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PyTimestampUnit {
+    /// Exact, from 1677-09-21 to 2262-04-11; a value outside that range fails the batch
+    /// (default).
+    #[default]
+    Nanosecond,
+    /// Years 1 to 9999; the seventh fraction digit of a `LONGDATE` is dropped, toward the
+    /// earlier instant.
+    Microsecond,
+}
+
+impl From<PyTimestampUnit> for TimestampUnit {
+    fn from(value: PyTimestampUnit) -> Self {
+        match value {
+            PyTimestampUnit::Nanosecond => Self::Nanosecond,
+            PyTimestampUnit::Microsecond => Self::Microsecond,
+        }
+    }
+}
+
 /// Settings of one Arrow result stream.
 #[derive(Debug, Clone)]
 pub(crate) struct ReaderConfig {
-    /// Arrow type of floating `DECIMAL` columns, applied to the schema.
-    pub(crate) floating_decimal: FloatingDecimalType,
+    /// Arrow types of the columns that leave a choice, applied to the schema.
+    pub(crate) types: ArrowTypeOptions,
     /// Settings of the row to batch conversion.
     pub(crate) batch: BatchConfig,
 }
@@ -123,6 +158,7 @@ pub struct PyArrowConfig {
     max_lob_bytes: Option<usize>,
     floating_scale: Option<FloatingScale>,
     decimal_rounding: PyDecimalRounding,
+    timestamp_unit: PyTimestampUnit,
 }
 
 impl PyArrowConfig {
@@ -135,10 +171,13 @@ impl PyArrowConfig {
     /// Conversion settings for `config`, or the defaults without one.
     pub(crate) fn reader_config(config: Option<&Self>) -> ReaderConfig {
         let config = config.cloned().unwrap_or_default();
+        let floating = config
+            .floating_scale
+            .map_or_else(FloatingDecimalType::default, |scale| scale.floating);
         ReaderConfig {
-            floating_decimal: config
-                .floating_scale
-                .map_or_else(FloatingDecimalType::default, |scale| scale.floating),
+            types: ArrowTypeOptions::default()
+                .with_floating(floating)
+                .with_timestamp_unit(config.timestamp_unit.into()),
             batch: BatchConfig::with_batch_size(config.batch_size)
                 .max_lob_bytes(config.max_lob_bytes)
                 .decimal_rounding(config.decimal_rounding.into()),
@@ -153,6 +192,7 @@ impl Default for PyArrowConfig {
             max_lob_bytes: None,
             floating_scale: None,
             decimal_rounding: PyDecimalRounding::Exact,
+            timestamp_unit: PyTimestampUnit::Nanosecond,
         }
     }
 }
@@ -174,6 +214,8 @@ impl PyArrowConfig {
     ///   with a scale from 0 to 38 (default: `Decimal256(76, 38)`).
     /// * `decimal_rounding` - Treatment of values finer than their column scale (default:
     ///   `DecimalRounding.Exact`, which fails the batch).
+    /// * `timestamp_unit` - Unit of `SECONDDATE` and `LONGDATE` columns (default:
+    ///   `TimestampUnit.Nanosecond`).
     ///
     /// # Raises
     ///
@@ -185,12 +227,14 @@ impl PyArrowConfig {
         *,
         floating_decimal_scale=None,
         decimal_rounding=PyDecimalRounding::Exact,
+        timestamp_unit=PyTimestampUnit::Nanosecond,
     ))]
     fn new(
         batch_size: usize,
         max_lob_bytes: Option<usize>,
         floating_decimal_scale: Option<FloatingScale>,
         decimal_rounding: PyDecimalRounding,
+        timestamp_unit: PyTimestampUnit,
     ) -> PyResult<Self> {
         if batch_size == 0 {
             return Err(PyHdbError::programming("batch_size must be > 0").into());
@@ -203,6 +247,7 @@ impl PyArrowConfig {
             max_lob_bytes,
             floating_scale: floating_decimal_scale,
             decimal_rounding,
+            timestamp_unit,
         })
     }
 
@@ -230,14 +275,21 @@ impl PyArrowConfig {
         self.decimal_rounding
     }
 
+    /// Unit of `SECONDDATE` and `LONGDATE` columns.
+    #[getter]
+    const fn timestamp_unit(&self) -> PyTimestampUnit {
+        self.timestamp_unit
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "ArrowConfig(batch_size={}, max_lob_bytes={}, floating_decimal_scale={}, \
-             decimal_rounding=DecimalRounding.{:?})",
+             decimal_rounding=DecimalRounding.{:?}, timestamp_unit=TimestampUnit.{:?})",
             self.batch_size,
             format_option(self.max_lob_bytes),
             format_option(self.floating_decimal_scale()),
-            self.decimal_rounding
+            self.decimal_rounding,
+            self.timestamp_unit
         )
     }
 }
@@ -477,22 +529,35 @@ mod tests {
     // ═══════════════════════════════════════════════════════════════════════════════
 
     fn arrow_config(batch_size: usize, max_lob_bytes: Option<usize>) -> PyResult<PyArrowConfig> {
-        PyArrowConfig::new(batch_size, max_lob_bytes, None, PyDecimalRounding::Exact)
+        PyArrowConfig::new(
+            batch_size,
+            max_lob_bytes,
+            None,
+            PyDecimalRounding::Exact,
+            PyTimestampUnit::Nanosecond,
+        )
     }
 
     #[test]
-    fn arrow_config_passes_the_decimal_options_on() {
+    fn arrow_config_passes_the_column_options_on() {
         let default = PyArrowConfig::reader_config(None);
-        assert_eq!(default.floating_decimal, FloatingDecimalType::Decimal256);
+        assert_eq!(default.types, ArrowTypeOptions::default());
         assert_eq!(default.batch.decimal_rounding, DecimalRounding::Exact);
 
-        let config =
-            PyArrowConfig::new(10, None, FloatingScale::new(7), PyDecimalRounding::HalfEven)
-                .unwrap();
+        let config = PyArrowConfig::new(
+            10,
+            None,
+            FloatingScale::new(7),
+            PyDecimalRounding::HalfEven,
+            PyTimestampUnit::Microsecond,
+        )
+        .unwrap();
         let reader = PyArrowConfig::reader_config(Some(&config));
         assert_eq!(
-            reader.floating_decimal,
-            FloatingDecimalType::decimal128(7).unwrap()
+            reader.types,
+            ArrowTypeOptions::default()
+                .with_floating(FloatingDecimalType::decimal128(7).unwrap())
+                .with_timestamp_unit(TimestampUnit::Microsecond)
         );
         assert_eq!(reader.batch.decimal_rounding, DecimalRounding::HalfEven);
         assert_eq!(config.floating_decimal_scale(), Some(7));

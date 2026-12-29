@@ -20,7 +20,8 @@ use super::string::{
     LargeStringBuilderWrapper, StringBuilderWrapper,
 };
 use super::temporal::{
-    Date32BuilderWrapper, Time64NanosecondBuilderWrapper, TimestampNanosecondBuilderWrapper,
+    Date32BuilderWrapper, Time64NanosecondBuilderWrapper, TimestampMicrosecondBuilderWrapper,
+    TimestampNanosecondBuilderWrapper,
 };
 use crate::traits::streaming::BatchConfig;
 use crate::types::hana::DecimalRounding;
@@ -138,6 +139,9 @@ impl BuilderFactory {
             DataType::Timestamp(TimeUnit::Nanosecond, None) => {
                 BuilderEnum::TimestampNanosecond(TimestampNanosecondBuilderWrapper::new(rows))
             }
+            DataType::Timestamp(TimeUnit::Microsecond, None) => {
+                BuilderEnum::TimestampMicrosecond(TimestampMicrosecondBuilderWrapper::new(rows))
+            }
             DataType::Decimal128(precision, scale) => BuilderEnum::Decimal128(Box::new(
                 Decimal128BuilderWrapper::new(rows, DecimalConfig::new(*precision, *scale)?)
                     .with_rounding(self.decimal_rounding),
@@ -188,13 +192,12 @@ impl BuilderFactory {
             .collect()
     }
 
-    /// Data capacity of a string column, estimated from `max_length` metadata.
+    /// Data capacity of a string column in the first batch.
     ///
-    /// Clamped to `[4 KB, 256 MB]`; without the metadata the configured
-    /// default applies.
+    /// `max_length` for every row of the batch, at least 4 KB, but never more than the
+    /// configured string capacity. Later batches are sized from the data.
     fn calculate_string_data_capacity(&self, field: &Field) -> usize {
         const MIN_CAPACITY: usize = 4 * 1024;
-        const MAX_CAPACITY: usize = 256 * 1024 * 1024;
 
         // One byte per character: only a hint, the buffer grows on demand.
         field
@@ -204,7 +207,8 @@ impl BuilderFactory {
             .filter(|&len| len > 0)
             .map_or(self.string_capacity, |len| {
                 len.saturating_mul(self.capacity)
-                    .clamp(MIN_CAPACITY, MAX_CAPACITY)
+                    .max(MIN_CAPACITY)
+                    .min(self.string_capacity)
             })
     }
 
@@ -505,7 +509,8 @@ mod tests {
         let factory = BuilderFactory::new(100);
         for data_type in [
             DataType::Duration(TimeUnit::Second),
-            DataType::Timestamp(TimeUnit::Microsecond, None),
+            DataType::Timestamp(TimeUnit::Millisecond, None),
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
             DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
             DataType::Time64(TimeUnit::Microsecond),
             DataType::Decimal256(76, 10),
@@ -633,7 +638,7 @@ mod tests {
 
     #[test]
     fn test_calculate_string_data_capacity_varchar() {
-        let factory = BuilderFactory::new(1000);
+        let factory = BuilderFactory::new(1000).with_string_capacity(1024 * 1024);
         let mut metadata = HashMap::new();
         metadata.insert("max_length".to_string(), "100".to_string());
         let field = Field::new("test", DataType::Utf8, false).with_metadata(metadata);
@@ -643,14 +648,14 @@ mod tests {
     }
 
     #[test]
-    fn test_calculate_string_data_capacity_overflow() {
+    fn test_calculate_string_data_capacity_stops_at_the_configured_capacity() {
         let factory = BuilderFactory::new(65536);
         let mut metadata = HashMap::new();
         metadata.insert("max_length".to_string(), "100000".to_string());
         let field = Field::new("test", DataType::Utf8, false).with_metadata(metadata);
 
         let capacity = factory.calculate_string_data_capacity(&field);
-        assert_eq!(capacity, 256 * 1024 * 1024); // Clamped to MAX
+        assert_eq!(capacity, factory.string_capacity);
     }
 
     #[test]
@@ -664,7 +669,7 @@ mod tests {
 
     #[test]
     fn test_calculate_string_data_capacity_min_clamp() {
-        let factory = BuilderFactory::new(10);
+        let factory = BuilderFactory::new(10).with_string_capacity(1024 * 1024);
         let mut metadata = HashMap::new();
         metadata.insert("max_length".to_string(), "1".to_string());
         let field = Field::new("test", DataType::Utf8, false).with_metadata(metadata);

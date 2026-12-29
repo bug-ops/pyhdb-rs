@@ -394,7 +394,7 @@ def test_out_of_range_numbers_are_refused_for_a_real_parameter(standin: Server) 
     assert [e["parameters"] for e in standin.executions()] == [[16777216.0]]
 
 
-@pytest.mark.parametrize("bad", ["'abc'", "None, 1", "b'x'"])
+@pytest.mark.parametrize("bad", ["'abc'", "b'x'"])
 def test_driver_refusals_name_the_executemany_row(standin: Server, bad: str) -> None:
     run(
         standin.url,
@@ -406,6 +406,25 @@ def test_driver_refusals_name_the_executemany_row(standin: Server, bad: str) -> 
             assert str(e).startswith("row 2: "), e
         else:
             raise AssertionError("accepted")
+        """,
+    )
+    assert not standin.executions()
+
+
+def test_a_row_of_another_length_is_refused_with_its_number(standin: Server) -> None:
+    run(
+        standin.url,
+        """
+        cur = pyhdb_rs.connect(URL).cursor()
+        sql = "INSERT INTO REALPARAM VALUES (?)"
+        for bad in ([None, 1], []):
+            try:
+                cur.executemany(sql, [[1.5], bad])
+            except pyhdb_rs.ProgrammingError as e:
+                expected = f"row 2: statement has 1 parameters but the row has {len(bad)} values"
+                assert str(e) == expected, e
+            else:
+                raise AssertionError("accepted")
         """,
     )
     assert not standin.executions()

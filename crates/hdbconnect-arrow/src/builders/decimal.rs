@@ -10,7 +10,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use arrow_array::ArrayRef;
-use arrow_array::builder::{Decimal128Builder, Decimal256Builder};
+use arrow_array::builder::{ArrayBuilder, Decimal128Builder, Decimal256Builder};
 use arrow_buffer::i256;
 use arrow_schema::DataType;
 use num_bigint::BigInt;
@@ -42,10 +42,10 @@ fn decimal_parts<'a>(
     rounding: DecimalRounding,
 ) -> Result<(Cow<'a, BigInt>, i64)> {
     let hdbconnect_async::HdbValue::DECIMAL(decimal) = value else {
-        return Err(crate::ArrowConversionError::value_conversion(
-            "decimal",
-            format!("expected DECIMAL, got {}", value_kind(value)),
-        ));
+        return Err(crate::ArrowConversionError::conversion(format!(
+            "expected DECIMAL, got {}",
+            value_kind(value)
+        )));
     };
     let (mantissa, exponent) = decimal.as_bigint_and_scale();
     Ok(scale_parts(mantissa, exponent, target_scale, rounding))
@@ -96,7 +96,6 @@ pub struct Decimal128BuilderWrapper {
     builder: Decimal128Builder,
     config: DecimalConfig,
     rounding: DecimalRounding,
-    len: usize,
 }
 
 impl Decimal128BuilderWrapper {
@@ -126,7 +125,6 @@ impl Decimal128BuilderWrapper {
             builder,
             config,
             rounding: DecimalRounding::Exact,
-            len: 0,
         }
     }
 
@@ -164,22 +162,19 @@ impl HanaCompatibleBuilder for Decimal128BuilderWrapper {
     fn append_hana_value(&mut self, value: &hdbconnect_async::HdbValue) -> Result<()> {
         let i128_val = self.convert_decimal(value)?;
         self.builder.append_value(i128_val);
-        self.len += 1;
         Ok(())
     }
 
     fn append_null(&mut self) {
         self.builder.append_null();
-        self.len += 1;
     }
 
     fn finish(&mut self) -> ArrayRef {
-        self.len = 0;
         Arc::new(self.builder.finish())
     }
 
     fn len(&self) -> usize {
-        self.len
+        ArrayBuilder::len(&self.builder)
     }
 
     fn capacity(&self) -> Option<usize> {
@@ -196,7 +191,6 @@ impl HanaCompatibleBuilder for Decimal128BuilderWrapper {
 pub struct Decimal256BuilderWrapper {
     builder: Decimal256Builder,
     rounding: DecimalRounding,
-    len: usize,
 }
 
 impl Decimal256BuilderWrapper {
@@ -208,7 +202,6 @@ impl Decimal256BuilderWrapper {
                 DataType::Decimal256(FLOATING_DECIMAL_PRECISION, FLOATING_DECIMAL_SCALE),
             ),
             rounding: DecimalRounding::Exact,
-            len: 0,
         }
     }
 
@@ -239,22 +232,19 @@ impl HanaCompatibleBuilder for Decimal256BuilderWrapper {
     fn append_hana_value(&mut self, value: &hdbconnect_async::HdbValue) -> Result<()> {
         let converted = self.convert_decimal(value)?;
         self.builder.append_value(converted);
-        self.len += 1;
         Ok(())
     }
 
     fn append_null(&mut self) {
         self.builder.append_null();
-        self.len += 1;
     }
 
     fn finish(&mut self) -> ArrayRef {
-        self.len = 0;
         Arc::new(self.builder.finish())
     }
 
     fn len(&self) -> usize {
-        self.len
+        ArrayBuilder::len(&self.builder)
     }
 
     fn capacity(&self) -> Option<usize> {
@@ -471,18 +461,6 @@ mod tests {
         assert_eq!(builder.len(), 1);
         builder.append_null();
         assert_eq!(builder.len(), 2);
-    }
-
-    #[test]
-    fn test_decimal_builder_reset() {
-        let mut builder = decimal_builder(10, 18, 2);
-        builder.append_null();
-        builder.append_null();
-        assert_eq!(builder.len(), 2);
-
-        builder.reset();
-        assert_eq!(builder.len(), 0);
-        assert!(builder.is_empty());
     }
 
     // ═══════════════════════════════════════════════════════════════════════════

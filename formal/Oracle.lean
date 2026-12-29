@@ -10,7 +10,7 @@ JSON Lines server over `Hdb.Model`. A request is `{"op": ..., "input": ...}`; th
 `{"ok": ...}` or `{"error": ...}` (a protocol or precondition failure, which fails the test).
 Integers cross the wire as JSON strings `-?[0-9]+` because `i128` and big mantissas exceed JSON
 numbers; precisions and scales are JSON numbers. Ops: `rescale`, `round_half_even`, `convert`,
-`parse_temporal`, `parse_decimal`, `shortened`, `fit_floating`, `fit_fixed`, `driver_encode`.
+`parse_temporal`, `parse_decimal`, `shortened`, `fit_floating`, `fit_fixed`, `driver_encode`, `timestamp_micros`.
 -/
 
 open Lean Hdb.Model
@@ -96,6 +96,11 @@ def temporalOp (input : Json) : Except String Json := do
   | "datetime" => pure (temporalJson (parseDatetime text))
   | other => throw s!"unknown temporal kind: {other}"
 
+/-- `timestamp_micros`: the microsecond timestamp of a datetime label, which may be any string. -/
+def timestampMicrosOp (input : Json) : Except String Json := do
+  let text := (← input.getObjValAs? String "text").toList
+  pure (temporalJson (parseTimestampMicros text))
+
 /-- Reads the field `key` of `obj` as a number that fits `bits` signed bits. -/
 def smallField (bits : Nat) (obj : Json) (key : String) : Except String (Bounded bits) := do
   let n ← obj.getObjValAs? Int key
@@ -166,6 +171,7 @@ def handle : String → Json → Except String Json
   | "fit_floating", input => fitFloatingOp input
   | "fit_fixed", input => fitFixedOp input
   | "driver_encode", input => driverEncodeOp input
+  | "timestamp_micros", input => timestampMicrosOp input
   | op, _ => throw s!"unknown op: {op}"
 
 /-- Answers one request line `{"op": ..., "input": ...}` with `{"ok": ...}` or `{"error": ...}`. -/

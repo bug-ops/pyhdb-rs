@@ -13,7 +13,7 @@ use super::claims::AuthenticatedUser;
 use super::config::{AuthConfig, AuthMode};
 use super::jwt::JwtValidator;
 use super::tenant::TenantResolver;
-use crate::bearer::token_matches;
+use crate::bearer::{parse_bearer, token_matches};
 
 /// Authentication state for middleware
 #[derive(Clone)]
@@ -92,7 +92,7 @@ pub async fn jwt_auth_middleware(
         AuthMode::None => Ok(next.run(request).await),
 
         AuthMode::BearerToken(expected) => {
-            validate_bearer_token(&request, expected)?;
+            validate_bearer_token(&request, expected.as_str())?;
             Ok(next.run(request).await)
         }
 
@@ -111,10 +111,7 @@ fn validate_bearer_token(request: &Request, expected: &str) -> Result<(), Status
         .and_then(|v: &axum::http::HeaderValue| v.to_str().ok());
 
     match auth_header {
-        Some(h)
-            if h.strip_prefix("Bearer ")
-                .is_some_and(|presented| token_matches(expected, presented)) =>
-        {
+        Some(h) if parse_bearer(h).is_some_and(|presented| token_matches(expected, presented)) => {
             Ok(())
         }
         Some(_) => {
@@ -140,7 +137,7 @@ async fn validate_jwt_token(
             StatusCode::UNAUTHORIZED
         })?;
 
-    let Some(token) = auth_header.strip_prefix("Bearer ") else {
+    let Some(token) = parse_bearer(auth_header) else {
         tracing::warn!("Invalid Authorization header format");
         return Err(StatusCode::UNAUTHORIZED);
     };
@@ -150,10 +147,14 @@ async fn validate_jwt_token(
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
-    let claims = validator.validate(token).await.map_err(|_e| {
+    let claims = validator.validate(token).await.map_err(|error| {
         // Do not log error details to avoid leaking token information
         tracing::warn!("JWT validation failed");
-        StatusCode::UNAUTHORIZED
+        if error.keys_unavailable() {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::UNAUTHORIZED
+        }
     })?;
 
     let tenant_schema = state
@@ -171,6 +172,7 @@ mod tests {
     use axum::http::Request as HttpRequest;
 
     use super::*;
+    use crate::bearer::BearerToken;
 
     fn create_test_request(auth_header: Option<&str>) -> Request {
         let mut builder = HttpRequest::builder().uri("/test").method("GET");
@@ -229,7 +231,7 @@ mod tests {
 
     fn bearer_config() -> AuthConfig {
         AuthConfig {
-            mode: AuthMode::BearerToken("test-token".to_owned()),
+            mode: AuthMode::BearerToken(BearerToken::new("test-token").unwrap()),
             ..AuthConfig::default()
         }
     }

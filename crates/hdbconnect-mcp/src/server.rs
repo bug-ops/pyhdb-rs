@@ -1,47 +1,50 @@
 //! MCP server implementation: the tools offered to clients.
 
 use std::fmt;
+use std::future::Future;
+use std::mem::DropGuard;
 use std::num::NonZeroU32;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Instant;
 
-use hdbconnect_async::{
-    HdbError, HdbResponse, HdbReturnValue, HdbValue, PreparedStatement, ResultSet,
-};
+use hdbconnect_async::{HdbResponse, HdbReturnValue, HdbValue, PreparedStatement, ResultSet};
 use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, Implementation, ServerCapabilities, ServerConfig,
 };
-use rmcp::service::{RequestContext, RoleServer};
+use rmcp::service::{ElicitationError, RequestContext, RoleServer};
 use rmcp::{ErrorData, ServerHandler as RmcpServerHandler, tool, tool_handler, tool_router};
+use tracing::Instrument;
 
+use crate::access::{AccessMode, Caller, SchemaScope, TenantSchema, Tool};
 #[cfg(feature = "auth")]
 use crate::auth::extract_user_id;
-use crate::cache::{CacheKey, CacheProvider, NoopCache};
+use crate::cache::{CacheEntry, CacheKey, CacheProvider, CacheScope, NoopCache};
 use crate::call::{bind, plan_call};
 use crate::catalog::Catalog;
-#[cfg(not(feature = "auth"))]
-use crate::constants::CACHE_SYSTEM_USER;
 use crate::constants::{
-    CALL_OUTCOME_UNKNOWN, COMMIT_OUTCOME_UNKNOWN, DML_COMMIT_OUTCOME_UNKNOWN, DML_SQL_PLACEHOLDER,
-    ELICIT_DML_CONFIRMATION, ELICIT_PROCEDURE_CONFIRMATION, ELICIT_SCHEMA_DESCRIBE_TABLE,
-    ELICIT_SCHEMA_LIST_PROCEDURES, ELICIT_SCHEMA_LIST_TABLES, HEALTH_CHECK_QUERY,
-    OUTPUT_PARAMETERS_OMITTED, PROCEDURE_NAME_PLACEHOLDER, PROCEDURE_PARAMS_PLACEHOLDER,
-    PROCEDURE_STATUS_SUCCESS, SHUTTING_DOWN, STATUS_OK, TRANSACTION_CALL_OUTCOME_UNKNOWN,
+    CALL_OUTCOME_UNKNOWN, COMMIT_OUTCOME_UNKNOWN, DML_COMMIT_OUTCOME_UNKNOWN,
+    DML_CONFIRMATION_SETTING, DML_SQL_PLACEHOLDER, ELICIT_DML_CONFIRMATION,
+    ELICIT_PROCEDURE_CONFIRMATION, ELICIT_SCHEMA_DESCRIBE_TABLE, ELICIT_SCHEMA_LIST_PROCEDURES,
+    ELICIT_SCHEMA_LIST_TABLES, HEALTH_CHECK_QUERY, OUTPUT_PARAMETERS_OMITTED,
+    PROCEDURE_CONFIRMATION_SETTING, PROCEDURE_NAME_PLACEHOLDER, PROCEDURE_PARAMS_PLACEHOLDER,
+    SHUTTING_DOWN, TRANSACTION_CALL_OUTCOME_UNKNOWN,
 };
 use crate::drain::Drain;
-use crate::helpers::{ResponseBudget, cached_or_fetch, get_connection, take_rows};
+use crate::helpers::{FIRST_FETCH_ROWS, ResponseBudget, cached_or_fetch, get_connection};
 use crate::identifier::{CatalogName, Identifier};
-use crate::pool::{Pool, SessionLease};
+use crate::pool::{DbOperation, Pool, SessionLease};
 use crate::security::{QueryGuard, SchemaFilter};
 use crate::sql::Script;
 use crate::types::{
     CallProcedureParams, DescribeProcedureParams, DescribeTableParams, DmlConfirmation, DmlResult,
     DmlStatus, ExecuteDmlParams, ExecuteSqlParams, ListProceduresParams, ListTablesParams,
-    OutputParameter, PingResult, ProcedureConfirmation, ProcedureList, ProcedureResult,
-    ProcedureResultSet, ProcedureSchema, QueryResult, SchemaList, SchemaName, TableList,
-    TableSchema,
+    OutputParameter, PingResult, PingStatus, ProcedureConfirmation, ProcedureList, ProcedureResult,
+    ProcedureResultSet, ProcedureSchema, ProcedureStatus, QueryResult, SchemaList, SchemaName,
+    TableList, TableSchema,
 };
 use crate::{Config, Error};
 
@@ -52,6 +55,7 @@ pub struct ServerHandler {
     config: Arc<Config>,
     query_guard: QueryGuard,
     cache: Arc<dyn CacheProvider>,
+    access: AccessMode,
     pub(crate) drain: Drain,
 }
 
@@ -89,10 +93,11 @@ impl ServerHandler {
         let query_guard = QueryGuard::new(
             config.query_timeout,
             config.schema_filter.clone(),
-            config.row_limit,
+            Some(config.row_limit),
         );
         Self {
             pool: Arc::new(pool),
+            access: config.access_mode(),
             config: Arc::new(config),
             query_guard,
             cache,
@@ -100,10 +105,97 @@ impl ServerHandler {
         }
     }
 
-    const fn catalog<'a>(&'a self, conn: &'a SessionLease) -> Catalog<'a> {
+    const fn scope<'a>(&'a self, tenant: Option<&'a TenantSchema>) -> SchemaScope<'a> {
+        SchemaScope {
+            server: &self.query_guard,
+            tenant,
+        }
+    }
+
+    const fn catalog<'a>(
+        &'a self,
+        conn: &'a SessionLease,
+        tenant: Option<&'a TenantSchema>,
+    ) -> Catalog<'a> {
         Catalog {
             conn,
-            guard: &self.query_guard,
+            scope: self.scope(tenant),
+        }
+    }
+
+    /// The caller of a request; `None` while callers are not told apart.
+    fn caller(&self, context: &RequestContext<RoleServer>) -> crate::Result<Option<Caller>> {
+        match self.access {
+            AccessMode::Open => Ok(None),
+            AccessMode::PerCaller => {
+                admitted(context)
+                    .cloned()
+                    .map(Some)
+                    .ok_or(Error::AccessDenied(
+                        "the request carries no authenticated caller",
+                    ))
+            }
+        }
+    }
+
+    /// Refuse a tool that the caller of the request may not use.
+    fn authorize(
+        &self,
+        request: &CallToolRequestParams,
+        context: &RequestContext<RoleServer>,
+    ) -> crate::Result<()> {
+        let Some(caller) = self.caller(context)? else {
+            return Ok(());
+        };
+        let tool = Tool::named(&request.name).ok_or(Error::AccessDenied("unknown tool"))?;
+        caller.authorize(tool, request.arguments.as_ref())
+    }
+
+    /// Key of an entry that reads the same for everyone who is served alike.
+    fn metadata_key(caller: Option<&Caller>, entry: CacheEntry) -> CacheKey {
+        CacheKey::new(
+            caller.map_or(CacheScope::Shared, Caller::cache_scope),
+            entry,
+        )
+    }
+
+    /// Key of a query result, which can differ from user to user.
+    fn query_key(
+        caller: Option<&Caller>,
+        context: &RequestContext<RoleServer>,
+        entry: CacheEntry,
+    ) -> CacheKey {
+        #[cfg(feature = "auth")]
+        let user = || CacheScope::User(extract_user_id(context).to_owned());
+        #[cfg(not(feature = "auth"))]
+        let user = {
+            let _ = context;
+            || CacheScope::Shared
+        };
+        CacheKey::new(caller.map_or_else(user, Caller::cache_scope), entry)
+    }
+
+    /// Whether to ask for a confirmation. An authenticated caller cannot waive it.
+    fn asks(&self, context: &RequestContext<RoleServer>, force: bool) -> bool {
+        match self.access {
+            AccessMode::Open => !force && !context.peer.supported_elicitation_modes().is_empty(),
+            AccessMode::PerCaller => true,
+        }
+    }
+
+    /// Go on only with a confirmation; `refused` is the error of a user who says no.
+    fn require_given(
+        &self,
+        confirmation: Confirmation,
+        setting: &'static str,
+        refused: Error,
+    ) -> crate::Result<()> {
+        match confirmation {
+            Confirmation::Given => Ok(()),
+            Confirmation::Unavailable if self.access == AccessMode::PerCaller => {
+                Err(Error::ConfirmationUnavailable(setting))
+            }
+            Confirmation::Refused | Confirmation::Unavailable => Err(refused),
         }
     }
 
@@ -119,38 +211,46 @@ impl ServerHandler {
     /// Rows a single result set of a procedure may hold.
     fn procedure_row_limit(&self) -> usize {
         let limits = self.config.procedure();
-        self.effective_limit(limits.max_rows_per_result_set.map(NonZeroU32::get))
+        self.effective_limit(Some(limits.max_rows_per_result_set.get()))
     }
 
     /// Check a requested schema before any database work is done for it.
-    fn requested_schema(&self, schema: Option<&SchemaName>) -> crate::Result<Option<CatalogName>> {
+    fn requested_schema(
+        &self,
+        schema: Option<&SchemaName>,
+        tenant: Option<&TenantSchema>,
+    ) -> crate::Result<Option<CatalogName>> {
         schema
             .map(|schema| {
                 let name = CatalogName::try_from(schema.name.clone())?;
-                self.query_guard.validate_schema(&name.spellings()[0])?;
+                self.scope(tenant).validate_requested(&name)?;
                 Ok(name)
             })
             .transpose()
     }
 
-    async fn fetch_schemas(&self) -> crate::Result<SchemaList> {
+    async fn fetch_schemas(&self, tenant: Option<&TenantSchema>) -> crate::Result<SchemaList> {
         let conn = get_connection(&self.pool).await?;
         let max = self.effective_limit(None);
         // A filter drops rows after they are read, so only without one can the limit apply.
-        let wanted = match self.config.schema_filter {
-            SchemaFilter::AllowAll => max.saturating_add(1),
-            SchemaFilter::Whitelist(_) | SchemaFilter::Blacklist(_) => usize::MAX,
+        let wanted = match (&self.config.schema_filter, tenant) {
+            (SchemaFilter::AllowAll, None) => max.saturating_add(1),
+            _ => usize::MAX,
         };
-        let mut schemas = self.catalog(&conn).schemas(wanted).await?;
-        schemas.retain(|schema| self.query_guard.validate_schema(schema).is_ok());
+        let mut schemas = self.catalog(&conn, tenant).schemas(wanted).await?;
+        schemas.retain(|schema| self.scope(tenant).validate(schema).is_ok());
         let truncated = schemas.len() > max;
         schemas.truncate(max);
         Ok(SchemaList { schemas, truncated })
     }
 
-    async fn fetch_tables(&self, schema: Option<&CatalogName>) -> crate::Result<TableList> {
+    async fn fetch_tables(
+        &self,
+        schema: Option<&CatalogName>,
+        tenant: Option<&TenantSchema>,
+    ) -> crate::Result<TableList> {
         let conn = get_connection(&self.pool).await?;
-        let catalog = self.catalog(&conn);
+        let catalog = self.catalog(&conn, tenant);
         let schema = catalog.schema(schema).await?;
         let max = self.effective_limit(None);
         let mut tables = catalog.relations(&schema, max.saturating_add(1)).await?;
@@ -163,9 +263,10 @@ impl ServerHandler {
         &self,
         schema: Option<&CatalogName>,
         pattern: Option<&CatalogName>,
+        tenant: Option<&TenantSchema>,
     ) -> crate::Result<ProcedureList> {
         let conn = get_connection(&self.pool).await?;
-        let catalog = self.catalog(&conn);
+        let catalog = self.catalog(&conn, tenant);
         let schema = catalog.schema(schema).await?;
         let max = self.effective_limit(None);
         let mut procedures = catalog
@@ -183,41 +284,92 @@ impl ServerHandler {
         &self,
         procedure: &CatalogName,
         schema: Option<&CatalogName>,
+        tenant: Option<&TenantSchema>,
     ) -> crate::Result<ProcedureSchema> {
         let conn = get_connection(&self.pool).await?;
-        let catalog = self.catalog(&conn);
+        let catalog = self.catalog(&conn, tenant);
         let (schema, name) = catalog.procedure(schema, procedure).await?;
         let parameters = catalog.procedure_parameters(&schema, &name).await?;
         Ok(ProcedureSchema {
             name,
             schema,
             parameters,
-            result_set_count: None,
         })
     }
 
     async fn fetch_query(&self, sql: &str, max_rows: usize) -> crate::Result<QueryResult> {
-        let conn = get_connection(&self.pool).await?;
-        conn.limit_fetch(max_rows.saturating_add(1)).await;
-        let request = async {
-            let result_set = conn.query(sql).await?;
-            let columns = column_names(&result_set);
-            let rows = take_rows(result_set, max_rows.saturating_add(1)).await?;
-            Ok::<_, HdbError>((columns, rows))
-        };
-        let (columns, rows) = conn.run(self.query_guard.execute(request)).await?;
-        let budget = ResponseBudget::new(self.query_guard.timeout());
-        conn.run(budget.query_result(columns, rows, max_rows)).await
+        let mut conn = get_connection(&self.pool).await?;
+        // Anything but a proven query can leave state on the session, such as its schema.
+        if Script::parse(sql)
+            .and_then(|script| script.require_read_only())
+            .is_err()
+        {
+            conn.discard_on_return();
+        }
+        conn.limit_fetch(max_rows.saturating_add(1).min(FIRST_FETCH_ROWS))
+            .await;
+        let result_set = conn
+            .run(
+                DbOperation::Query,
+                self.query_guard.execute(conn.query(sql)),
+            )
+            .await?;
+        let columns = column_names(&result_set);
+        let mut budget = ResponseBudget::new(self.query_guard.timeout());
+        let (rows, truncated) = conn
+            .run(
+                DbOperation::Fetch,
+                budget.read_rows(&conn, result_set, max_rows),
+            )
+            .await?;
+        Ok(QueryResult {
+            columns,
+            row_count: rows.len(),
+            rows,
+            truncated,
+        })
     }
 
-    /// Commit under the query timeout; after a timeout the lease is not reused.
-    async fn commit(&self, conn: &SessionLease) -> crate::Result<()> {
-        conn.run(self.query_guard.execute(conn.commit())).await
+    /// Commit under the query timeout and end the transaction; a lease whose commit failed
+    /// is not reused.
+    ///
+    /// It runs in a task of its own, which a cancelled call does not stop halfway.
+    async fn commit(&self, mut conn: SessionLease) -> crate::Result<()> {
+        let guard = self.query_guard.clone();
+        let committing = self.drain.spawn(
+            async move {
+                let interrupted = DropGuard::new((), |()| {
+                    tracing::warn!("Commit interrupted, its outcome is unknown");
+                });
+                let committed = conn
+                    .run(DbOperation::Commit, guard.execute(conn.commit()))
+                    .await;
+                DropGuard::dismiss(interrupted);
+                // Logged here, as a cancelled call no longer hears of it.
+                if committed.is_ok() {
+                    conn.end_transaction().await;
+                } else {
+                    tracing::warn!("Commit failed, its outcome is unknown");
+                }
+                committed
+            }
+            .in_current_span(),
+        );
+        // A panic of the driver belongs to the call. Without one the task ends early only
+        // if the runtime is shutting down.
+        committing.await.unwrap_or_else(|e| {
+            e.try_into_panic()
+                .map_or_else(|_| Err(Error::Cancelled), |p| std::panic::resume_unwind(p))
+        })
     }
 
     /// Roll back under the query timeout; unless it succeeds the lease is not reused.
     async fn rollback(&self, conn: &mut SessionLease) -> crate::Result<()> {
-        conn.run(self.query_guard.execute(conn.rollback())).await?;
+        conn.run(
+            DbOperation::Rollback,
+            self.query_guard.execute(conn.rollback()),
+        )
+        .await?;
         conn.end_transaction().await;
         Ok(())
     }
@@ -227,9 +379,10 @@ impl ServerHandler {
         &self,
         conn: &SessionLease,
         schema: Option<&CatalogName>,
+        tenant: Option<&TenantSchema>,
         params: &CallProcedureParams,
     ) -> crate::Result<(PreparedStatement, Vec<HdbValue<'static>>)> {
-        let catalog = self.catalog(conn);
+        let catalog = self.catalog(conn, tenant);
         let requested = CatalogName::from(params.procedure.name().clone());
         let (schema, procedure) = catalog.procedure(schema, &requested).await?;
         let parameters = catalog.procedure_parameters(&schema, &procedure).await?;
@@ -241,7 +394,10 @@ impl ServerHandler {
         )?;
 
         let statement = conn
-            .run(self.query_guard.execute(conn.prepare(&plan.sql)))
+            .run(
+                DbOperation::Prepare,
+                self.query_guard.execute(conn.prepare(&plan.sql)),
+            )
             .await?;
         let descriptors = statement.parameter_descriptors();
         let values = descriptors
@@ -249,8 +405,6 @@ impl ServerHandler {
             .zip(&plan.inputs)
             .map(|(descriptor, (name, value))| bind(name, value, descriptor))
             .collect::<crate::Result<Vec<_>>>()?;
-        conn.limit_fetch(self.procedure_row_limit().saturating_add(1))
-            .await;
         Ok((statement, values))
     }
 
@@ -263,7 +417,10 @@ impl ServerHandler {
         values: Vec<HdbValue<'static>>,
     ) -> crate::Result<ProcedureResult> {
         let response = conn
-            .run(self.query_guard.execute(statement.execute_row(values)))
+            .run(
+                DbOperation::Call,
+                self.query_guard.execute(statement.execute_row(values)),
+            )
             .await?;
         self.collect_response(conn, procedure, response).await
     }
@@ -275,7 +432,7 @@ impl ServerHandler {
         response: HdbResponse,
     ) -> crate::Result<ProcedureResult> {
         let limits = self.config.procedure();
-        let max_sets = limits.max_result_sets.map_or(u32::MAX, NonZeroU32::get);
+        let max_sets = limits.max_result_sets.get();
         let max_rows = self.procedure_row_limit();
 
         let mut result_sets = Vec::new();
@@ -294,9 +451,12 @@ impl ServerHandler {
                         });
                     }
                     let columns = column_names(&result_set);
-                    let fetch = take_rows(result_set, max_rows.saturating_add(1));
-                    let rows = conn.run(self.query_guard.execute(fetch)).await?;
-                    let (rows, truncated) = conn.run(budget.convert_rows(rows, max_rows)).await?;
+                    let (rows, truncated) = conn
+                        .run(
+                            DbOperation::Fetch,
+                            budget.read_rows(conn, result_set, max_rows),
+                        )
+                        .await?;
                     result_sets.push(ProcedureResultSet {
                         index: result_sets.len(),
                         columns,
@@ -310,7 +470,10 @@ impl ServerHandler {
                     for (index, (descriptor, value)) in descriptors.iter().zip(values).enumerate() {
                         // ASSUMPTION: the procedure has run, so a value that does not fit
                         // is left out and reported instead of failing the call.
-                        let Some(value) = conn.run(budget.convert_value(value)).await? else {
+                        let Some(value) = conn
+                            .run(DbOperation::Fetch, budget.convert_value(value))
+                            .await?
+                        else {
                             message = Some(OUTPUT_PARAMETERS_OMITTED.to_string());
                             continue;
                         };
@@ -332,7 +495,7 @@ impl ServerHandler {
 
         Ok(ProcedureResult {
             procedure,
-            status: PROCEDURE_STATUS_SUCCESS.to_string(),
+            status: ProcedureStatus::Success,
             result_sets,
             output_parameters,
             affected_rows,
@@ -385,22 +548,84 @@ fn column_names(result_set: &ResultSet) -> Vec<String> {
         .collect()
 }
 
+/// The caller that the transport admitted the request of.
+#[cfg(feature = "http")]
+fn admitted(context: &RequestContext<RoleServer>) -> Option<&Caller> {
+    context
+        .extensions
+        .get::<axum::http::request::Parts>()?
+        .extensions
+        .get()
+}
+
+/// Without the HTTP transport nothing admits a caller.
+#[cfg(not(feature = "http"))]
+const fn admitted(_: &RequestContext<RoleServer>) -> Option<&Caller> {
+    None
+}
+
+/// What a confirmation prompt came back with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Confirmation {
+    Given,
+    Refused,
+    /// The client did not or cannot put the question to a user.
+    Unavailable,
+}
+
+fn confirmation<T>(
+    answer: Result<Option<T>, ElicitationError>,
+    confirms: impl FnOnce(&T) -> bool,
+) -> Confirmation {
+    match answer {
+        Ok(Some(answer)) if confirms(&answer) => Confirmation::Given,
+        Ok(Some(_)) | Err(ElicitationError::UserDeclined | ElicitationError::UserCancelled) => {
+            Confirmation::Refused
+        }
+        _ => Confirmation::Unavailable,
+    }
+}
+
 /// Ask the user for a schema if none was given and the client can ask.
+///
+/// `None` stands for the caller's own schema, which a tenant is not asked about. A user who
+/// declines the question cancels the call.
 async fn elicit_schema(
     context: &RequestContext<RoleServer>,
     schema: Option<SchemaName>,
+    tenant: Option<&TenantSchema>,
     question: &str,
-) -> Option<SchemaName> {
-    if schema.is_some() || context.peer.supported_elicitation_modes().is_empty() {
-        return schema;
+) -> crate::Result<Option<SchemaName>> {
+    if schema.is_some() || tenant.is_some() || context.peer.supported_elicitation_modes().is_empty()
+    {
+        return Ok(schema);
     }
-    context
+    let answer = context
         .peer
         .elicit::<SchemaName>(question.to_string())
-        .await
-        .ok()
-        .flatten()
-        .filter(|selection| !selection.name.is_empty())
+        .await;
+    schema_answer(answer)
+}
+
+fn schema_answer(
+    answer: Result<Option<SchemaName>, ElicitationError>,
+) -> crate::Result<Option<SchemaName>> {
+    let failure = match answer {
+        Ok(answer) => return Ok(answer.filter(|selection| !selection.name.is_empty())),
+        Err(ElicitationError::UserDeclined | ElicitationError::UserCancelled) => {
+            return Err(Error::Cancelled);
+        }
+        // The error itself can quote what the client sent, so only its kind is logged.
+        Err(ElicitationError::Service(_)) => "the client did not answer",
+        Err(ElicitationError::ParseError { .. }) => "the answer was not a schema name",
+        Err(ElicitationError::NoContent) => "the answer was empty",
+        Err(_) => "the client cannot be asked",
+    };
+    tracing::warn!(
+        reason = failure,
+        "Schema prompt failed, using the current schema"
+    );
+    Ok(None)
 }
 
 #[cfg(feature = "metrics")]
@@ -420,10 +645,13 @@ impl ServerHandler {
     async fn ping(&self) -> Result<Json<PingResult>, ErrorData> {
         let start = Instant::now();
         let conn = get_connection(&self.pool).await?;
-        conn.run(self.query_guard.execute(conn.query(HEALTH_CHECK_QUERY)))
-            .await?;
+        conn.run(
+            DbOperation::Query,
+            self.query_guard.execute(conn.query(HEALTH_CHECK_QUERY)),
+        )
+        .await?;
         Ok(Json(PingResult {
-            status: STATUS_OK.to_string(),
+            status: PingStatus::Ok,
             latency_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
         }))
     }
@@ -432,10 +660,15 @@ impl ServerHandler {
         description = "List the schemas that can be explored",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
-    async fn list_schemas(&self) -> Result<Json<SchemaList>, ErrorData> {
-        let key = CacheKey::schema_list();
+    async fn list_schemas(
+        &self,
+        context: RequestContext<RoleServer>,
+    ) -> Result<Json<SchemaList>, ErrorData> {
+        let caller = self.caller(&context)?;
+        let tenant = caller.as_ref().and_then(Caller::tenant);
+        let key = Self::metadata_key(caller.as_ref(), CacheEntry::SchemaList);
         let ttl = self.config.cache().ttl.schema;
-        let fetch = || self.fetch_schemas();
+        let fetch = || self.fetch_schemas(tenant);
         let schemas = cached_or_fetch(self.cache.as_ref(), &key, ttl, fetch).await?;
         Ok(Json(schemas))
     }
@@ -449,12 +682,18 @@ impl ServerHandler {
         context: RequestContext<RoleServer>,
         Parameters(params): Parameters<ListTablesParams>,
     ) -> Result<Json<TableList>, ErrorData> {
-        let schema = elicit_schema(&context, params.schema, ELICIT_SCHEMA_LIST_TABLES).await;
-        let schema = self.requested_schema(schema.as_ref())?;
-        let key = CacheKey::table_list(schema.as_ref().map(CatalogName::as_str));
+        let caller = self.caller(&context)?;
+        let tenant = caller.as_ref().and_then(Caller::tenant);
+        let schema =
+            elicit_schema(&context, params.schema, tenant, ELICIT_SCHEMA_LIST_TABLES).await?;
+        let schema = self.requested_schema(schema.as_ref(), tenant)?;
+        let entry = CacheEntry::TableList {
+            schema: schema.as_ref().map(ToString::to_string),
+        };
+        let key = Self::metadata_key(caller.as_ref(), entry);
         let ttl = self.config.cache().ttl.schema;
         let tables = cached_or_fetch(self.cache.as_ref(), &key, ttl, || {
-            self.fetch_tables(schema.as_ref())
+            self.fetch_tables(schema.as_ref(), tenant)
         })
         .await?;
         Ok(Json(tables))
@@ -469,16 +708,25 @@ impl ServerHandler {
         context: RequestContext<RoleServer>,
         Parameters(params): Parameters<DescribeTableParams>,
     ) -> Result<Json<TableSchema>, ErrorData> {
-        let schema = elicit_schema(&context, params.schema, ELICIT_SCHEMA_DESCRIBE_TABLE).await;
-        let schema = self.requested_schema(schema.as_ref())?;
-        let key = CacheKey::table_schema(
-            schema.as_ref().map(CatalogName::as_str),
-            params.table.as_str(),
-        );
+        let caller = self.caller(&context)?;
+        let tenant = caller.as_ref().and_then(Caller::tenant);
+        let schema = elicit_schema(
+            &context,
+            params.schema,
+            tenant,
+            ELICIT_SCHEMA_DESCRIBE_TABLE,
+        )
+        .await?;
+        let schema = self.requested_schema(schema.as_ref(), tenant)?;
+        let entry = CacheEntry::TableSchema {
+            schema: schema.as_ref().map(ToString::to_string),
+            table: params.table.to_string(),
+        };
+        let key = Self::metadata_key(caller.as_ref(), entry);
         let ttl = self.config.cache().ttl.schema;
         let table = cached_or_fetch(self.cache.as_ref(), &key, ttl, || async {
             let conn = get_connection(&self.pool).await?;
-            self.catalog(&conn)
+            self.catalog(&conn, tenant)
                 .relation(schema.as_ref(), &params.table)
                 .await
         })
@@ -504,15 +752,12 @@ impl ServerHandler {
         let mut cached = false;
 
         let result = if self.config.read_only() && self.config.cache().enabled {
-            #[cfg(feature = "auth")]
-            let user_id = extract_user_id(&context);
-            #[cfg(not(feature = "auth"))]
-            let user_id = {
-                let _ = &context;
-                CACHE_SYSTEM_USER
+            let entry = CacheEntry::Query {
+                sql: params.sql.clone(),
+                limit: u32::try_from(max_rows).ok(),
             };
-            let limit = u32::try_from(max_rows).ok();
-            let key = CacheKey::query_result(&params.sql, limit, user_id);
+            let caller = self.caller(&context)?;
+            let key = Self::query_key(caller.as_ref(), &context, entry);
             let ttl = self.config.cache().ttl.query;
             cached = true;
             cached_or_fetch(self.cache.as_ref(), &key, ttl, || {
@@ -569,26 +814,14 @@ impl ServerHandler {
         }
 
         // 6. Request confirmation (unless force)
-        if dml_config.require_confirmation
-            && !params.force
-            && !context.peer.supported_elicitation_modes().is_empty()
-        {
-            let confirmation_msg =
-                ELICIT_DML_CONFIRMATION.replace(DML_SQL_PLACEHOLDER, &params.sql);
-
-            let confirmation_result = context
-                .peer
-                .elicit::<DmlConfirmation>(confirmation_msg)
-                .await;
-
-            match confirmation_result {
-                Ok(Some(DmlConfirmation { confirm: true })) => {
-                    // User confirmed, proceed
-                }
-                _ => {
-                    return Err(ErrorData::from(Error::DmlCancelled));
-                }
-            }
+        if dml_config.require_confirmation && self.asks(&context, params.force) {
+            let message = ELICIT_DML_CONFIRMATION.replace(DML_SQL_PLACEHOLDER, &params.sql);
+            let answer = context.peer.elicit::<DmlConfirmation>(message).await;
+            self.require_given(
+                confirmation(answer, |answer| answer.confirm),
+                DML_CONFIRMATION_SETTING,
+                Error::DmlCancelled,
+            )?;
         }
 
         // 7. Execute DML statement with transaction control
@@ -598,9 +831,12 @@ impl ServerHandler {
         if let Some(ref schema) = schema {
             conn.discard_on_return();
             let set_schema = format!("SET SCHEMA \"{schema}\"");
-            conn.run(self.query_guard.execute(conn.exec(&set_schema)))
-                .await
-                .map_err(ErrorData::from)?;
+            conn.run(
+                DbOperation::SetSchema,
+                self.query_guard.execute(conn.exec(&set_schema)),
+            )
+            .await
+            .map_err(ErrorData::from)?;
         }
         let sql_to_execute = &params.sql;
 
@@ -608,7 +844,10 @@ impl ServerHandler {
         conn.begin_transaction().await;
 
         let dml_result = conn
-            .run(self.query_guard.execute(conn.dml(sql_to_execute)))
+            .run(
+                DbOperation::Dml,
+                self.query_guard.execute(conn.dml(sql_to_execute)),
+            )
             .await;
 
         let affected_rows = match dml_result {
@@ -632,23 +871,22 @@ impl ServerHandler {
         let affected_rows_u64 = affected_rows as u64;
 
         // Check row limit BEFORE commit
-        if let Some(limit) = dml_config.max_affected_rows
-            && affected_rows_u64 > u64::from(limit.get())
-        {
+        let limit = dml_config.max_affected_rows.get();
+        if affected_rows_u64 > u64::from(limit) {
             // ROLLBACK: limit exceeded
             match self.rollback(&mut conn).await {
                 Ok(()) => tracing::warn!(
                     tool = "execute_dml",
                     operation = %operation,
                     affected_rows = affected_rows,
-                    limit = limit.get(),
+                    limit,
                     "Row limit exceeded, operation rolled back"
                 ),
                 Err(e) => tracing::error!(
                     tool = "execute_dml",
                     operation = %operation,
                     affected_rows = affected_rows,
-                    limit = limit.get(),
+                    limit,
                     error = %e,
                     "Failed to rollback after row limit exceeded"
                 ),
@@ -656,11 +894,11 @@ impl ServerHandler {
 
             return Err(ErrorData::from(Error::DmlRowLimitExceeded {
                 actual: affected_rows_u64,
-                limit: limit.get(),
+                limit,
             }));
         }
 
-        if let Err(e) = self.commit(&conn).await {
+        if let Err(e) = self.commit(conn).await {
             tracing::error!(
                 tool = "execute_dml",
                 operation = %operation,
@@ -670,7 +908,6 @@ impl ServerHandler {
             );
             return Err(noted_error(e, DML_COMMIT_OUTCOME_UNKNOWN));
         }
-        conn.end_transaction().await;
         record_query("execute_dml", started, affected_rows, false);
 
         tracing::info!(
@@ -684,7 +921,6 @@ impl ServerHandler {
             operation,
             affected_rows: affected_rows_u64,
             status: DmlStatus::Success,
-            message: None,
         }))
     }
 
@@ -700,16 +936,25 @@ impl ServerHandler {
         if !self.config.procedure().allow_procedures {
             return Err(ErrorData::from(Error::ProcedureDisabled));
         }
-        let schema = elicit_schema(&context, params.schema, ELICIT_SCHEMA_LIST_PROCEDURES).await;
-        let schema = self.requested_schema(schema.as_ref())?;
+        let caller = self.caller(&context)?;
+        let tenant = caller.as_ref().and_then(Caller::tenant);
+        let schema = elicit_schema(
+            &context,
+            params.schema,
+            tenant,
+            ELICIT_SCHEMA_LIST_PROCEDURES,
+        )
+        .await?;
+        let schema = self.requested_schema(schema.as_ref(), tenant)?;
         let pattern = params.name_pattern.as_ref();
-        let key = CacheKey::procedure_list(
-            schema.as_ref().map(CatalogName::as_str),
-            pattern.map(CatalogName::as_str),
-        );
+        let entry = CacheEntry::ProcedureList {
+            schema: schema.as_ref().map(ToString::to_string),
+            pattern: pattern.map(ToString::to_string),
+        };
+        let key = Self::metadata_key(caller.as_ref(), entry);
         let ttl = self.config.cache().ttl.schema;
         let procedures = cached_or_fetch(self.cache.as_ref(), &key, ttl, || {
-            self.fetch_procedures(schema.as_ref(), pattern)
+            self.fetch_procedures(schema.as_ref(), pattern, tenant)
         })
         .await?;
         Ok(Json(procedures))
@@ -730,21 +975,25 @@ impl ServerHandler {
         let qualified = params.procedure.schema().map(|schema| SchemaName {
             name: schema.to_string(),
         });
+        let caller = self.caller(&context)?;
+        let tenant = caller.as_ref().and_then(Caller::tenant);
         let schema = elicit_schema(
             &context,
             qualified.or(params.schema),
+            tenant,
             ELICIT_SCHEMA_LIST_PROCEDURES,
         )
-        .await;
-        let schema = self.requested_schema(schema.as_ref())?;
+        .await?;
+        let schema = self.requested_schema(schema.as_ref(), tenant)?;
         let procedure = CatalogName::from(params.procedure.name().clone());
-        let key = CacheKey::procedure_schema(
-            schema.as_ref().map(CatalogName::as_str),
-            procedure.as_str(),
-        );
+        let entry = CacheEntry::ProcedureSchema {
+            schema: schema.as_ref().map(ToString::to_string),
+            procedure: procedure.to_string(),
+        };
+        let key = Self::metadata_key(caller.as_ref(), entry);
         let ttl = self.config.cache().ttl.schema;
         let result = cached_or_fetch(self.cache.as_ref(), &key, ttl, || {
-            self.fetch_procedure_schema(&procedure, schema.as_ref())
+            self.fetch_procedure_schema(&procedure, schema.as_ref(), tenant)
         })
         .await?;
         Ok(Json(result))
@@ -767,12 +1016,12 @@ impl ServerHandler {
         let qualified = params.procedure.schema().map(|schema| SchemaName {
             name: schema.to_string(),
         });
-        let schema = self.requested_schema(qualified.as_ref().or(params.schema.as_ref()))?;
+        let caller = self.caller(&context)?;
+        let tenant = caller.as_ref().and_then(Caller::tenant);
+        let schema =
+            self.requested_schema(qualified.as_ref().or(params.schema.as_ref()), tenant)?;
 
-        if proc_config.require_confirmation
-            && !params.force
-            && !context.peer.supported_elicitation_modes().is_empty()
-        {
+        if proc_config.require_confirmation && self.asks(&context, params.force) {
             let params_json = params.parameters.as_ref().map_or_else(
                 || "{}".to_string(),
                 |p| serde_json::to_string(p).unwrap_or_else(|_| "{}".to_string()),
@@ -780,10 +1029,12 @@ impl ServerHandler {
             let message = ELICIT_PROCEDURE_CONFIRMATION
                 .replace(PROCEDURE_NAME_PLACEHOLDER, &params.procedure.to_string())
                 .replace(PROCEDURE_PARAMS_PLACEHOLDER, &params_json);
-            match context.peer.elicit::<ProcedureConfirmation>(message).await {
-                Ok(Some(confirmation)) if confirmation.is_confirmed() => {}
-                _ => return Err(ErrorData::from(Error::ProcedureCancelled)),
-            }
+            let answer = context.peer.elicit::<ProcedureConfirmation>(message).await;
+            self.require_given(
+                confirmation(answer, ProcedureConfirmation::is_confirmed),
+                PROCEDURE_CONFIRMATION_SETTING,
+                Error::ProcedureCancelled,
+            )?;
         }
 
         let started = Instant::now();
@@ -793,23 +1044,31 @@ impl ServerHandler {
         }
         // On failure the lease is dropped inside its transaction, which closes the session.
         let (statement, values) = self
-            .prepare_call(&conn, schema.as_ref(), &params)
+            .prepare_call(&conn, schema.as_ref(), tenant, &params)
             .await
             .map_err(|e| call_error(e, CallStage::BeforeSend))?;
+        // A procedure can leave state on the session, which the next call would inherit.
+        conn.discard_on_return();
         let sent = if params.explicit_transaction {
             CallStage::SentInTransaction
         } else {
             CallStage::SentWithAutoCommit
         };
+        // Outside a transaction the database commits a call whether or not anyone waits.
+        let abandoned = DropGuard::new(params.explicit_transaction, |in_transaction| {
+            if !in_transaction {
+                tracing::warn!("Procedure call abandoned, its outcome is unknown");
+            }
+        });
         let result = self
             .send_call(&conn, params.procedure.to_string(), statement, values)
-            .await
-            .map_err(|e| call_error(e, sent))?;
+            .await;
+        DropGuard::dismiss(abandoned);
+        let result = result.map_err(|e| call_error(e, sent))?;
         if params.explicit_transaction {
-            self.commit(&conn)
+            self.commit(conn)
                 .await
                 .map_err(|e| call_error(e, CallStage::Commit))?;
-            conn.end_transaction().await;
         }
 
         let rows = result.result_sets.iter().map(|set| set.row_count).sum();
@@ -852,19 +1111,43 @@ impl RmcpServerHandler for ServerHandler {
     ) -> Result<CallToolResponse, ErrorData> {
         let router = Self::tool_router();
         // Unknown names would let a client create any number of metric series.
-        #[cfg(feature = "metrics")]
         let tool = router
             .get(&request.name)
             .map_or_else(|| "unknown".to_string(), |tool| tool.name.to_string());
         #[cfg(feature = "metrics")]
         crate::observability::record_request(&tool);
+        // A trace of its own: the span around the handler lasts as long as the session.
+        let span = tracing::info_span!(
+            parent: None,
+            "tool_call",
+            otel.name = %tool,
+            tool.name = %tool,
+            outcome = tracing::field::Empty,
+        );
 
+        let authorized = self.authorize(&request, &context);
+        // Dropping the call frees what it holds; the reply to a cancelled call is discarded.
+        let cancelled = context.ct.clone();
         let call = router.call(ToolCallContext::new(self, request, context));
+        let call = async {
+            authorized?;
+            cancelled
+                .run_until_cancelled(answer_panic(call))
+                .await
+                .unwrap_or_else(|| Err(Error::Cancelled.into()))
+        };
         let result = self
             .drain
             .run(call)
+            .instrument(span.clone())
             .await
             .unwrap_or_else(|| Err(ErrorData::internal_error(SHUTTING_DOWN, None)));
+        let outcome = match &result {
+            Ok(_) => "ok",
+            Err(_) if cancelled.is_cancelled() => "cancelled",
+            Err(_) => "error",
+        };
+        span.record("outcome", outcome);
 
         #[cfg(feature = "metrics")]
         if let Err(error) = &result {
@@ -879,11 +1162,187 @@ impl RmcpServerHandler for ServerHandler {
     }
 }
 
+const CALL_PANICKED: &str = "internal failure while handling the server reply";
+
+/// Answer a panic of the call with an internal error, so that the client gets a reply.
+///
+/// The driver asserts on values it cannot represent, such as a date outside the HANA range.
+/// Unwinding drops the session lease in the middle of a request, which closes the session.
+async fn answer_panic<T>(call: impl Future<Output = Result<T, ErrorData>>) -> Result<T, ErrorData> {
+    let mut call = std::pin::pin!(call);
+    std::future::poll_fn(|cx| {
+        std::panic::catch_unwind(AssertUnwindSafe(|| call.as_mut().poll(cx))).unwrap_or_else(|_| {
+            tracing::error!("tool call panicked");
+            Poll::Ready(Err(ErrorData::internal_error(CALL_PANICKED, None)))
+        })
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
+    use std::io;
+    use std::sync::Mutex;
     use std::time::Duration;
 
+    use hdbconnect_async::HdbError;
+    use rmcp::ServiceExt;
+    use serde_json::json;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tracing_subscriber::fmt::format::FmtSpan;
+
     use super::*;
+    use crate::{ConfigBuilder, create_pool};
+
+    #[derive(Debug, Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// What `handler` answers a client that calls `ping`.
+    async fn reply_to_ping(handler: ServerHandler) -> String {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move { handler.serve(server).await.unwrap().waiting().await });
+        let (replies, mut requests) = tokio::io::split(client);
+        for message in [
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "protocolVersion": "2025-06-18", "capabilities": {},
+                "clientInfo": {"name": "test", "version": "0"}}}),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "ping", "arguments": {}}}),
+        ] {
+            requests
+                .write_all(format!("{message}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        let mut replies = BufReader::new(replies).lines();
+        loop {
+            let reply = replies.next_line().await.unwrap().unwrap();
+            if reply.contains("\"id\":2") {
+                return reply;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tool_call_is_traced_with_its_outcome_and_pool_wait() {
+        let log = Captured::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_span_events(FmtSpan::CLOSE)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _default = tracing::subscriber::set_default(subscriber);
+
+        // Nothing listens on port 1, so the call fails while waiting for a connection.
+        let url = "hdbsql://user:password@127.0.0.1:1";
+        let config = ConfigBuilder::new()
+            .connection_url(url.parse().unwrap())
+            .build()
+            .unwrap();
+        let pool = create_pool(url, config.pool_size).unwrap();
+        let handler = ServerHandler::new(pool, config);
+
+        reply_to_ping(handler).await;
+
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let call = "tool_call{otel.name=ping tool.name=ping";
+        assert!(
+            log.lines()
+                .any(|line| line.contains(call) && line.contains(":pool_wait: ")),
+            "{log}"
+        );
+        assert!(
+            log.lines()
+                .any(|line| line.contains(call) && line.contains("outcome=\"error\"")),
+            "{log}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_panicking_call_is_answered_with_an_internal_error() {
+        let reply = answer_panic::<()>(async { panic!("driver assertion") }).await;
+        let error = reply.unwrap_err();
+        assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+    }
+
+    #[tokio::test]
+    async fn a_contained_panic_is_answered_without_its_text() {
+        let call = async { panic!("value 42 is out of range") };
+        let reply: Result<(), _> = answer_panic(call).await;
+        assert_eq!(
+            reply.unwrap_err().message,
+            "internal failure while handling the server reply"
+        );
+    }
+
+    #[test]
+    fn permissions_cover_every_tool() {
+        for tool in ServerHandler::tool_router().list_all() {
+            assert!(Tool::named(&tool.name).is_some(), "{}", tool.name);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_without_an_admitted_caller_is_refused() {
+        let url = "hdbsql://user:password@127.0.0.1:1";
+        let config = ConfigBuilder::new()
+            .connection_url(url.parse().unwrap())
+            .build()
+            .unwrap();
+        let pool = create_pool(url, config.pool_size).unwrap();
+        let mut handler = ServerHandler::new(pool, config);
+        handler.access = AccessMode::PerCaller;
+
+        let reply = reply_to_ping(handler).await;
+        assert!(reply.contains("no authenticated caller"), "{reply}");
+    }
+
+    #[test]
+    fn only_a_yes_confirms_and_only_a_no_refuses() {
+        let answered = |answer| confirmation(answer, |confirmed: &bool| *confirmed);
+        assert_eq!(answered(Ok(Some(true))), Confirmation::Given);
+        for refusal in [
+            Ok(Some(false)),
+            Err(ElicitationError::UserDeclined),
+            Err(ElicitationError::UserCancelled),
+        ] {
+            assert_eq!(answered(refusal), Confirmation::Refused);
+        }
+        for silence in [Ok(None), Err(ElicitationError::CapabilityNotSupported)] {
+            assert_eq!(answered(silence), Confirmation::Unavailable);
+        }
+    }
+
+    #[test]
+    fn only_a_declined_or_dismissed_schema_prompt_cancels_the_call() {
+        for refusal in [
+            ElicitationError::UserDeclined,
+            ElicitationError::UserCancelled,
+        ] {
+            assert!(matches!(schema_answer(Err(refusal)), Err(Error::Cancelled)));
+        }
+        assert!(matches!(
+            schema_answer(Err(ElicitationError::NoContent)),
+            Ok(None)
+        ));
+        let empty = SchemaName {
+            name: String::new(),
+        };
+        assert!(matches!(schema_answer(Ok(Some(empty))), Ok(None)));
+    }
 
     #[test]
     fn the_stage_of_a_failed_call_decides_the_outcome_note() {
@@ -893,7 +1352,7 @@ mod tests {
                 actual: 2,
                 limit: 1,
             },
-            || HdbError::from(std::io::Error::from(std::io::ErrorKind::ConnectionReset)).into(),
+            || HdbError::from(io::Error::from(io::ErrorKind::ConnectionReset)).into(),
         ];
         for error in errors {
             let plain = ErrorData::from(error());

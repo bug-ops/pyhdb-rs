@@ -342,6 +342,17 @@ class ConnectionBuilder:
         """
         ...
 
+    def autocommit(self, enabled: bool) -> Self:
+        """Set auto-commit mode (default: True).
+
+        Args:
+            enabled: Whether every statement is committed on its own.
+
+        Returns:
+            Self for method chaining.
+        """
+        ...
+
     def cursor_holdability(self, holdability: CursorHoldability) -> Self:
         """Set cursor holdability for transaction behavior.
 
@@ -661,6 +672,21 @@ class DecimalRounding:
     def __int__(self) -> int: ...
 
 @final
+class TimestampUnit:
+    """Arrow time unit of the columns that SECONDDATE and LONGDATE become."""
+
+    Nanosecond: ClassVar[TimestampUnit]
+    """Exact, from 1677-09-21 to 2262-04-11; other values fail the batch (default)."""
+
+    Microsecond: ClassVar[TimestampUnit]
+    """Years 1 to 9999; the seventh fraction digit is dropped, toward the earlier instant."""
+
+    __hash__: ClassVar[None]  # type: ignore[assignment]  # unhashable at runtime
+    def __eq__(self, value: object, /) -> bool: ...
+    def __ne__(self, value: object, /) -> bool: ...
+    def __int__(self) -> int: ...
+
+@final
 class ArrowConfig:
     """Configuration for Arrow-based query execution.
 
@@ -685,6 +711,7 @@ class ArrowConfig:
         *,
         floating_decimal_scale: int | None = None,
         decimal_rounding: DecimalRounding = ...,
+        timestamp_unit: TimestampUnit = ...,
     ) -> Self:
         """Create Arrow configuration.
 
@@ -698,6 +725,8 @@ class ArrowConfig:
                 (default: Decimal256(76, 38)).
             decimal_rounding: Treatment of values finer than their column scale
                 (default: DecimalRounding.Exact, which fails the batch).
+            timestamp_unit: Unit of SECONDDATE and LONGDATE columns
+                (default: TimestampUnit.Nanosecond).
 
         Raises:
             ProgrammingError: If batch_size or max_lob_bytes is 0, or the scale is
@@ -712,6 +741,10 @@ class ArrowConfig:
     @property
     def floating_decimal_scale(self) -> int | None:
         """Scale of floating DECIMAL columns as Decimal128, None for Decimal256."""
+        ...
+    @property
+    def timestamp_unit(self) -> TimestampUnit:
+        """Unit of SECONDDATE and LONGDATE columns."""
         ...
     @property
     def decimal_rounding(self) -> DecimalRounding:
@@ -1106,6 +1139,8 @@ class Connection:
         self,
         sql: str,
         config: ArrowConfig | None = None,
+        *,
+        parameters: Sequence[Any] | None = None,
     ) -> RecordBatchReader:
         """Execute query and return Arrow RecordBatchReader.
 
@@ -1115,6 +1150,7 @@ class Connection:
         Args:
             sql: SQL query string
             config: Optional Arrow configuration (batch_size, etc.)
+            parameters: Values for the ? placeholders, bound as by Cursor.execute()
 
         Returns:
             RecordBatchReader for streaming Arrow results
@@ -1600,6 +1636,8 @@ class Cursor:
         self,
         sql: str,
         config: ArrowConfig | None = None,
+        *,
+        parameters: Sequence[Any] | None = None,
     ) -> RecordBatchReader:
         """Execute query and return Arrow RecordBatchReader.
 
@@ -1609,6 +1647,7 @@ class Cursor:
         Args:
             sql: SQL query string
             config: Optional Arrow configuration (batch_size, etc.)
+            parameters: Values for the ? placeholders, bound as by Cursor.execute()
 
         Returns:
             RecordBatchReader for streaming Arrow results; it has no columns and no
@@ -2109,10 +2148,13 @@ class ConnectionPoolBuilder:
         """Set maximum pool size.
 
         Args:
-            size: Maximum number of connections in the pool.
+            size: Maximum number of connections in the pool, at least 1.
 
         Returns:
             Self for method chaining.
+
+        Raises:
+            ProgrammingError: If size is 0.
         """
         ...
 

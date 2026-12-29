@@ -7,9 +7,12 @@ use std::time::{Duration, Instant};
 use parking_lot::RwLock;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
+use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::task::JoinHandle;
 use url::Url;
 
 use super::error::{AuthError, Result};
+use super::http::AuthHttpClient;
 use super::mldsa::{MlDsaPublicKey, MlDsaVariant};
 use crate::Cause;
 
@@ -64,29 +67,130 @@ enum VerifyingKey {
     MlDsa(MlDsaPublicKey),
 }
 
-/// Thread-safe JWKS cache
-pub struct JwksCache {
+/// The keys of one JWKS document, replaced as a whole.
+#[derive(Clone)]
+struct KeySet {
     /// Issuers may reuse a `kid` across algorithms; per algorithm the last key wins.
-    keys: RwLock<HashMap<String, Vec<VerifyingKey>>>,
-    unnamed_keys: RwLock<Vec<VerifyingKey>>,
+    named: HashMap<String, Vec<VerifyingKey>>,
+    unnamed: Vec<VerifyingKey>,
+    refreshed: Instant,
+}
+
+impl KeySet {
+    /// The usable keys of `jwks`; an unusable key is skipped.
+    fn decode(jwks: JwkSet) -> Self {
+        let mut named: HashMap<String, Vec<VerifyingKey>> = HashMap::new();
+        let mut unnamed = Vec::new();
+
+        for jwk in jwks.keys {
+            if let Some(key) = decode_jwk(&jwk) {
+                if let Some(kid) = jwk.kid {
+                    named.entry(kid).or_default().push(key);
+                } else {
+                    unnamed.push(key);
+                }
+            }
+        }
+
+        Self {
+            named,
+            unnamed,
+            refreshed: Instant::now(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.named.values().map(Vec::len).sum::<usize>() + self.unnamed.len()
+    }
+
+    fn find<T>(
+        &self,
+        kid: Option<&str>,
+        select: &impl Fn(&VerifyingKey) -> Option<T>,
+    ) -> Result<T> {
+        if let Some(kid) = kid {
+            return self
+                .named
+                .get(kid)
+                .and_then(|keys| keys.iter().rev().find_map(select))
+                .ok_or_else(|| AuthError::KeyNotFound(kid.to_string()));
+        }
+
+        // Unnamed keys take precedence over named ones.
+        self.unnamed
+            .iter()
+            .find_map(select)
+            .or_else(|| {
+                self.named
+                    .values()
+                    .find_map(|keys| keys.iter().rev().find_map(select))
+            })
+            .ok_or(AuthError::NoMatchingKey)
+    }
+}
+
+/// The part of the cache that a fetch, which runs in its own task, shares with it.
+struct Source {
     jwks_uri: Url,
-    client: reqwest::Client,
+    client: AuthHttpClient,
+    keys: RwLock<Option<Arc<KeySet>>>,
+    /// Start of the latest fetch, successful or not. Holding the lock is the right to fetch.
+    gate: Arc<Mutex<Option<Instant>>>,
+}
+
+impl Source {
+    async fn fetch(&self) -> Result<()> {
+        tracing::debug!(jwks_uri = %self.jwks_uri, "Refreshing JWKS");
+        let body = self
+            .client
+            .get(self.jwks_uri.clone())
+            .await
+            .map_err(|e| AuthError::JwksFetch(Cause::new(e)))?;
+        let jwks =
+            serde_json::from_slice(&body).map_err(|e| AuthError::JwksParse(Cause::new(e)))?;
+        self.load(jwks);
+        Ok(())
+    }
+
+    fn load(&self, jwks: JwkSet) {
+        let keys = KeySet::decode(jwks);
+        tracing::info!(keys_count = keys.len(), "JWKS refreshed successfully");
+        *self.keys.write() = Some(Arc::new(keys));
+    }
+
+    fn snapshot(&self) -> Option<Arc<KeySet>> {
+        self.keys.read().clone()
+    }
+}
+
+/// What a request to refresh the keys did. A failed fetch is an error instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JwksRefresh {
+    /// The key set was downloaded and replaced.
+    Fetched,
+    /// Nothing was downloaded, because a fetch started less than a minute ago.
+    Suppressed,
+}
+
+/// Thread-safe JWKS cache.
+///
+/// Keys younger than the TTL are used as they are. Keys older than the TTL, but younger than
+/// twice the TTL, are still used while one refresh runs in the background. Older keys are never
+/// used: validation waits for a refresh and fails with [`AuthError::KeysUnavailable`], or with
+/// the error of the fetch, when none succeeds. At most one fetch starts per minute, whatever asks
+/// for it, so a TTL below a minute acts as a minute.
+pub struct JwksCache {
+    source: Arc<Source>,
     ttl: Duration,
-    last_refresh: RwLock<Option<Instant>>,
-    /// Start of the latest fetch, successful or not; rate-limits refreshes for unknown `kid`s.
-    last_fetch_attempt: RwLock<Option<Instant>>,
-    /// Lets one caller at a time decide whether an unknown `kid` justifies a fetch.
-    refresh_gate: tokio::sync::Mutex<()>,
     min_refresh_interval: Duration,
 }
 
-/// At most one fetch per this interval is caused by tokens with an unknown `kid`.
 const MIN_REFRESH_INTERVAL: Duration = Duration::from_mins(1);
 
 impl std::fmt::Debug for JwksCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("JwksCache")
-            .field("jwks_uri", &self.jwks_uri)
+            .field("jwks_uri", &self.source.jwks_uri)
             .field("ttl", &self.ttl)
             .field("keys_count", &self.keys_count())
             .finish_non_exhaustive()
@@ -95,23 +199,22 @@ impl std::fmt::Debug for JwksCache {
 
 impl JwksCache {
     /// An empty cache of the keys at `jwks_uri`, refreshed after `ttl`.
+    ///
+    /// The URL must use `https`; plain `http` is accepted for loopback hosts only. Redirects are
+    /// not followed and the response may hold at most 1 MiB.
     #[expect(
         clippy::expect_used,
         reason = "building only fails if the TLS backend cannot start, as in reqwest::Client::new"
     )]
     pub fn new(jwks_uri: Url, ttl: Duration) -> Self {
         Self {
-            keys: RwLock::new(HashMap::new()),
-            unnamed_keys: RwLock::new(Vec::new()),
-            jwks_uri,
-            client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(10))
-                .build()
-                .expect("valid client"),
+            source: Arc::new(Source {
+                jwks_uri,
+                client: AuthHttpClient::new().expect("valid client"),
+                keys: RwLock::new(None),
+                gate: Arc::new(Mutex::new(None)),
+            }),
             ttl,
-            last_refresh: RwLock::new(None),
-            last_fetch_attempt: RwLock::new(None),
-            refresh_gate: tokio::sync::Mutex::new(()),
             min_refresh_interval: MIN_REFRESH_INTERVAL,
         }
     }
@@ -148,137 +251,107 @@ impl JwksCache {
         .await
     }
 
-    /// Looks `kid` up in the cache.
+    /// Looks `kid` up in the usable keys.
     ///
-    /// After the TTL the keys are fetched again, and a failed fetch leaves the stale keys in use
-    /// (an empty cache returns the error instead). Every fetch caused here, TTL or unknown `kid`,
-    /// passes the same gate: at most one per minute across all callers, failures included, so an
-    /// unreachable identity provider is not hit by every request.
-    ///
-    /// A `kid` the cache does not hold (or holds only for another algorithm) triggers one refresh,
-    /// at most once per minute across all callers, and a second lookup. A token without `kid`
-    /// never does: it cannot name a rotated key, so the TTL refresh is the only one for it.
+    /// A `kid` the keys do not hold (or hold only for another algorithm) asks for one refresh and
+    /// a second lookup. A token without `kid` never does: it cannot name a rotated key.
     async fn find_key<T>(
         &self,
         kid: Option<&str>,
         select: impl Fn(&VerifyingKey) -> Option<T> + Send,
     ) -> Result<T> {
-        if self.needs_refresh() {
-            match self.refresh_if_due().await {
-                Ok(()) => {}
-                Err(error) if self.keys_count() == 0 => return Err(error),
-                Err(error) => {
-                    tracing::warn!(%error, "JWKS refresh failed, serving the cached keys");
-                }
-            }
-        }
-
-        match self.lookup(kid, &select) {
+        match self.current_keys().await?.find(kid, &select) {
             Err(AuthError::KeyNotFound(_)) => {
-                self.refresh_if_due().await?;
-                self.lookup(kid, &select)
+                self.refresh().await?;
+                self.usable_keys()
+                    .ok_or(AuthError::KeysUnavailable)?
+                    .find(kid, &select)
             }
             found => found,
         }
     }
 
-    fn lookup<T>(
-        &self,
-        kid: Option<&str>,
-        select: &impl Fn(&VerifyingKey) -> Option<T>,
-    ) -> Result<T> {
-        if let Some(kid) = kid {
-            return self
-                .keys
-                .read()
-                .get(kid)
-                .and_then(|keys| keys.iter().rev().find_map(select))
-                .ok_or_else(|| AuthError::KeyNotFound(kid.to_string()));
-        }
-
-        // Unnamed keys take precedence over named ones.
-        let unnamed = self.unnamed_keys.read().iter().find_map(select);
-        unnamed
-            .or_else(|| {
-                self.keys
-                    .read()
-                    .values()
-                    .find_map(|keys| keys.iter().rev().find_map(select))
-            })
-            .ok_or(AuthError::NoMatchingKey)
-    }
-
-    /// Fetches unless a fetch started within the minimum interval; concurrent callers share one.
-    /// Only the caller that fetches sees a fetch error.
-    async fn refresh_if_due(&self) -> Result<()> {
-        let _gate = self.refresh_gate.lock().await;
-        let recent = self
-            .last_fetch_attempt
-            .read()
-            .is_some_and(|t| t.elapsed() < self.min_refresh_interval);
-        if recent {
-            return Ok(());
-        }
-        self.refresh().await
-    }
-
-    /// Refresh JWKS from remote
-    pub async fn refresh(&self) -> Result<()> {
-        tracing::debug!(jwks_uri = %self.jwks_uri, "Refreshing JWKS");
-        *self.last_fetch_attempt.write() = Some(Instant::now());
-
-        let response = self
-            .client
-            .get(self.jwks_uri.clone())
-            .send()
-            .await
-            .map_err(|e| AuthError::JwksFetch(Cause::new(e)))?;
-
-        let jwks: JwkSet = response
-            .json()
-            .await
-            .map_err(|e| AuthError::JwksParse(Cause::new(e)))?;
-
-        self.load(jwks);
-        Ok(())
-    }
-
-    /// Replaces the cached keys with the usable keys of `jwks`; an unusable key is skipped.
-    pub(super) fn load(&self, jwks: JwkSet) {
-        let mut keys: HashMap<String, Vec<VerifyingKey>> = HashMap::new();
-        let mut unnamed = Vec::new();
-
-        for jwk in jwks.keys {
-            if let Some(key) = decode_jwk(&jwk) {
-                if let Some(kid) = jwk.kid {
-                    keys.entry(kid).or_default().push(key);
-                } else {
-                    unnamed.push(key);
-                }
+    /// The key set a validation may use, refreshed as its age demands.
+    async fn current_keys(&self) -> Result<Arc<KeySet>> {
+        if let Some(keys) = self.usable_keys() {
+            if keys.refreshed.elapsed() > self.fresh_for() {
+                self.refresh_in_background();
             }
+            return Ok(keys);
         }
-
-        *self.keys.write() = keys;
-        *self.unnamed_keys.write() = unnamed;
-        let now = Instant::now();
-        *self.last_refresh.write() = Some(now);
-        *self.last_fetch_attempt.write() = Some(now);
-
-        tracing::info!(
-            keys_count = self.keys_count(),
-            "JWKS refreshed successfully"
-        );
+        let attempt = self.refresh().await;
+        // Another caller's fetch may have succeeded while this one waited for the gate.
+        self.usable_keys()
+            .ok_or_else(|| attempt.err().unwrap_or(AuthError::KeysUnavailable))
     }
 
-    fn needs_refresh(&self) -> bool {
-        self.last_refresh
-            .read()
-            .is_none_or(|t| t.elapsed() > self.ttl)
+    fn fresh_for(&self) -> Duration {
+        self.ttl.max(self.min_refresh_interval)
+    }
+
+    fn usable_keys(&self) -> Option<Arc<KeySet>> {
+        let max_age = self.fresh_for().saturating_mul(2);
+        self.source
+            .snapshot()
+            .filter(|keys| keys.refreshed.elapsed() <= max_age)
+    }
+
+    /// Downloads the key set, unless a fetch started within the last minute.
+    ///
+    /// Concurrent callers wait for the running fetch and are then told that theirs was
+    /// suppressed. The fetch completes even if the caller is dropped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AuthError::JwksFetch`] or [`AuthError::JwksParse`] to the caller whose fetch
+    /// failed.
+    pub async fn refresh(&self) -> Result<JwksRefresh> {
+        let Some(fetch) = self.start_fetch(Arc::clone(&self.source.gate).lock_owned().await) else {
+            return Ok(JwksRefresh::Suppressed);
+        };
+        fetch
+            .await
+            .map_err(|e| AuthError::JwksFetch(Cause::new(e)))??;
+        Ok(JwksRefresh::Fetched)
+    }
+
+    /// Starts a fetch that nobody waits for, unless one is running or ran recently.
+    fn refresh_in_background(&self) {
+        if let Ok(gate) = Arc::clone(&self.source.gate).try_lock_owned() {
+            drop(self.start_fetch(gate));
+        }
+    }
+
+    /// Starts a fetch unless one started within the last minute. It runs in its own task, so that
+    /// a dropped request cannot abort it and leave the minute spent without new keys.
+    fn start_fetch(
+        &self,
+        mut gate: OwnedMutexGuard<Option<Instant>>,
+    ) -> Option<JoinHandle<Result<()>>> {
+        if gate.is_some_and(|started| started.elapsed() < self.min_refresh_interval) {
+            return None;
+        }
+        *gate = Some(Instant::now());
+        let source = Arc::clone(&self.source);
+        Some(tokio::spawn(async move {
+            let _gate = gate;
+            source
+                .fetch()
+                .await
+                .inspect_err(|error| tracing::warn!(%error, "JWKS refresh failed"))
+        }))
+    }
+
+    /// Puts the usable keys of `jwks` into the cache, as a fetch made now would.
+    #[cfg(test)]
+    pub(super) fn load(&self, jwks: JwkSet) {
+        *self.source.gate.try_lock().unwrap() = Some(Instant::now());
+        self.source.load(jwks);
     }
 
     /// Number of cached keys.
     pub(super) fn keys_count(&self) -> usize {
-        self.keys.read().values().map(Vec::len).sum::<usize>() + self.unnamed_keys.read().len()
+        self.source.snapshot().map_or_default(|keys| keys.len())
     }
 }
 
@@ -420,10 +493,7 @@ impl JwksRefreshTask {
     }
 
     /// Run the refresh loop until the returned handle is aborted.
-    pub fn spawn(
-        self,
-        shutdown: tokio_util::sync::CancellationToken,
-    ) -> tokio::task::JoinHandle<()> {
+    pub fn spawn(self, shutdown: tokio_util::sync::CancellationToken) -> JoinHandle<()> {
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(self.interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -431,8 +501,8 @@ impl JwksRefreshTask {
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {
-                        if let Err(e) = self.cache.refresh().await {
-                            tracing::warn!(error = %e, "Background JWKS refresh failed");
+                        if let Err(error) = self.cache.refresh().await {
+                            tracing::debug!(%error, "Keeping the cached keys");
                         }
                     }
                     () = shutdown.cancelled() => {
@@ -616,7 +686,22 @@ mod tests {
 
     /// Pretends the latest fetch started `age` ago.
     fn age_last_fetch(cache: &JwksCache, age: Duration) {
-        *cache.last_fetch_attempt.write() = Instant::now().checked_sub(age);
+        *cache.source.gate.try_lock().unwrap() = Instant::now().checked_sub(age);
+    }
+
+    /// Pretends the cached keys were downloaded `age` ago.
+    fn age_keys(cache: &JwksCache, age: Duration) {
+        let mut keys = cache.source.keys.write();
+        Arc::make_mut(keys.as_mut().unwrap()).refreshed = Instant::now().checked_sub(age).unwrap();
+    }
+
+    async fn known_key(cache: &JwksCache) -> Result<jsonwebtoken::DecodingKey> {
+        cache.decoding_key(Some("known"), Algorithm::ES256).await
+    }
+
+    /// Waits until the fetch that is running, if any, has finished.
+    async fn settle(cache: &JwksCache) {
+        drop(cache.source.gate.lock().await);
     }
 
     #[test]
@@ -658,12 +743,12 @@ mod tests {
     }
 
     #[test]
-    fn test_jwks_cache_needs_refresh_initially() {
+    fn a_new_cache_holds_no_usable_keys() {
         let cache = JwksCache::new(
             Url::parse("https://example.com/.well-known/jwks.json").unwrap(),
             Duration::from_hours(1),
         );
-        assert!(cache.needs_refresh());
+        assert!(cache.usable_keys().is_none());
     }
 
     #[test]
@@ -848,37 +933,98 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn expired_ttl_with_failing_server_is_fetched_once_and_serves_stale_keys() {
+    async fn keys_past_the_ttl_are_served_at_once_while_one_refresh_runs() {
         let signer = EcSigner::p256("known");
         let server = JwksServer::start(&[signer.jwk()]);
         let cache = Arc::new(server.cache());
-        cache
-            .decoding_key(Some("known"), Algorithm::ES256)
-            .await
-            .unwrap();
+        known_key(&cache).await.unwrap();
         *server.body.lock() = "not json".to_owned();
-        *cache.last_refresh.write() = Instant::now().checked_sub(Duration::from_hours(2));
+        age_keys(&cache, Duration::from_mins(90));
         age_last_fetch(&cache, Duration::from_mins(2));
 
         let mut tasks = tokio::task::JoinSet::new();
         for _ in 0..8 {
             let cache = Arc::clone(&cache);
-            tasks.spawn(async move { cache.decoding_key(Some("known"), Algorithm::ES256).await });
+            tasks.spawn(async move { known_key(&cache).await });
         }
         while let Some(result) = tasks.join_next().await {
             assert!(result.unwrap().is_ok());
         }
+        settle(&cache).await;
         assert_eq!(server.requests(), 2, "one failed fetch for all callers");
 
-        cache
-            .decoding_key(Some("known"), Algorithm::ES256)
-            .await
-            .unwrap();
+        known_key(&cache).await.unwrap();
+        settle(&cache).await;
         assert_eq!(
             server.requests(),
             2,
             "the failure counts toward the interval"
         );
+    }
+
+    #[tokio::test]
+    async fn the_background_refresh_replaces_the_keys() {
+        let (old, new) = (EcSigner::p256("known"), EcSigner::p256("next"));
+        let server = JwksServer::start(&[old.jwk()]);
+        let cache = server.cache();
+        known_key(&cache).await.unwrap();
+        server.publish(&[old.jwk(), new.jwk()]);
+        age_keys(&cache, Duration::from_mins(90));
+        age_last_fetch(&cache, Duration::from_mins(2));
+
+        known_key(&cache).await.unwrap();
+        settle(&cache).await;
+
+        assert_eq!(server.requests(), 2);
+        assert_eq!(cache.keys_count(), 2);
+        assert!(cache.usable_keys().unwrap().refreshed.elapsed() < Duration::from_mins(1));
+    }
+
+    #[tokio::test]
+    async fn keys_past_twice_the_ttl_are_not_used_and_suppression_is_not_success() {
+        let signer = EcSigner::p256("known");
+        let server = JwksServer::start(&[signer.jwk()]);
+        let cache = server.cache();
+        known_key(&cache).await.unwrap();
+        *server.body.lock() = "not json".to_owned();
+        age_keys(&cache, Duration::from_hours(3));
+        age_last_fetch(&cache, Duration::from_mins(2));
+
+        assert_matches!(known_key(&cache).await, Err(AuthError::JwksParse(_)));
+        assert_matches!(known_key(&cache).await, Err(AuthError::KeysUnavailable));
+        assert_eq!(cache.refresh().await.unwrap(), JwksRefresh::Suppressed);
+        assert_eq!(server.requests(), 2);
+    }
+
+    #[tokio::test]
+    async fn keys_past_twice_the_ttl_are_replaced_before_use() {
+        let signer = EcSigner::p256("known");
+        let server = JwksServer::start(&[signer.jwk()]);
+        let cache = server.cache();
+        known_key(&cache).await.unwrap();
+        age_keys(&cache, Duration::from_hours(3));
+        age_last_fetch(&cache, Duration::from_mins(2));
+
+        known_key(&cache).await.unwrap();
+        assert_eq!(server.requests(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_caller_does_not_abort_the_fetch() {
+        let signer = EcSigner::p256("known");
+        let server = JwksServer::start(&[signer.jwk()]);
+        let cache = server.cache();
+
+        {
+            let mut lookup = std::pin::pin!(known_key(&cache));
+            let polled = std::future::poll_fn(|context| {
+                std::task::Poll::Ready(lookup.as_mut().poll(context).is_pending())
+            });
+            assert!(polled.await);
+        }
+        settle(&cache).await;
+
+        assert_eq!(cache.keys_count(), 1);
     }
 
     #[tokio::test]
@@ -896,7 +1042,7 @@ mod tests {
         while let Some(result) = tasks.join_next().await {
             match result.unwrap() {
                 Err(AuthError::JwksParse(_)) => parse_errors += 1,
-                Err(AuthError::KeyNotFound(_)) => {}
+                Err(AuthError::KeysUnavailable) => {}
                 other => panic!("unexpected {other:?}"),
             }
         }

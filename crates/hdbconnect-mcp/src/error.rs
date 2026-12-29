@@ -81,6 +81,7 @@ impl StdError for Cause {
 
 /// Why the server configuration cannot be used.
 #[derive(Error, Debug)]
+#[non_exhaustive]
 pub enum ConfigError {
     /// An option holds a value outside its set.
     #[error("unknown {option} '{value}', expected {expected}")]
@@ -142,6 +143,7 @@ impl ConfigError {
 
 /// Why the MCP transport failed.
 #[derive(Error, Debug)]
+#[non_exhaustive]
 pub enum TransportError {
     /// The binary was built without the `http` feature.
     #[error("HTTP transport requires the 'http' feature")]
@@ -157,10 +159,6 @@ pub enum TransportError {
         source: io::Error,
     },
 
-    /// The HTTP server stopped with an error.
-    #[error("HTTP server error: {0}")]
-    Http(#[source] io::Error),
-
     /// The stdio session could not be initialized.
     #[error("Failed to start stdio transport: {0}")]
     StdioStart(#[source] Cause),
@@ -172,6 +170,7 @@ pub enum TransportError {
 
 /// Why no pooled connection could be handed out.
 #[derive(Error, Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PoolError {
     /// All connections stayed busy for the whole wait.
     #[error("Connection pool exhausted")]
@@ -189,6 +188,7 @@ pub enum PoolError {
 
 /// Errors of the MCP server.
 #[derive(Error, Debug)]
+#[non_exhaustive]
 pub enum Error {
     /// A database connection could not be established.
     #[error("Connection error: {0}")]
@@ -229,6 +229,14 @@ pub enum Error {
     /// The database did not answer in time.
     #[error("Query timeout after {0:?}")]
     QueryTimeout(Duration),
+
+    /// A confirmation is required and the client cannot be asked for it.
+    #[error("The client cannot be asked to confirm this call ({0} decides whether to ask)")]
+    ConfirmationUnavailable(&'static str),
+
+    /// The token of the caller does not permit the call.
+    #[error("Access denied: {0}")]
+    AccessDenied(&'static str),
 
     /// The schema filter denies the schema.
     #[error("Schema access denied: {0}")]
@@ -317,6 +325,10 @@ pub enum Error {
     /// The user declined the call.
     #[error("Procedure execution cancelled by user")]
     ProcedureCancelled,
+
+    /// The user declined or dismissed a question the server asked before running a tool.
+    #[error("Cancelled by user")]
+    Cancelled,
 
     /// The procedure returned more result sets than allowed.
     #[error("Procedure returned too many result sets ({actual}), limit is {limit}")]

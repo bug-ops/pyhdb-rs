@@ -15,6 +15,7 @@ use crate::error::PyHdbError;
 use crate::reader::PyRecordBatchReader;
 use crate::runtime::blocking;
 use crate::session::{self, OpenResult, Session};
+use crate::types::params::ParameterRow;
 use crate::types::prepared_cache::CacheStatistics;
 use crate::utils::{VALIDATION_QUERY, parse_timeout_secs, validate_positive_u32};
 
@@ -91,7 +92,7 @@ impl PyConnection {
     pub(crate) fn open(py: Python<'_>, spec: &ConnectSpecBuilder) -> PyResult<Self> {
         let spec = spec.build()?;
         Ok(Self {
-            session: blocking(py, spec.connect())?,
+            session: blocking(py, spec.connect())??,
         })
     }
 
@@ -144,14 +145,14 @@ impl PyConnection {
     /// Commit the current transaction.
     fn commit(&self, py: Python<'_>) -> PyResult<()> {
         let connection = self.session.connection()?;
-        blocking(py, connection.commit()).map_err(PyHdbError::from)?;
+        blocking(py, connection.commit())?.map_err(PyHdbError::from)?;
         Ok(())
     }
 
     /// Rollback the current transaction.
     fn rollback(&self, py: Python<'_>) -> PyResult<()> {
         let connection = self.session.connection()?;
-        blocking(py, connection.rollback()).map_err(PyHdbError::from)?;
+        blocking(py, connection.rollback())?.map_err(PyHdbError::from)?;
         Ok(())
     }
 
@@ -187,7 +188,7 @@ impl PyConnection {
             || blocking(py, async {
                 connection.query(VALIDATION_QUERY).await.map(drop)
             })
-            .is_ok()
+            .is_ok_and(|validated| validated.is_ok())
     }
 
     /// Get/set autocommit mode.
@@ -197,14 +198,14 @@ impl PyConnection {
     }
 
     #[setter]
-    fn set_autocommit(&self, value: bool) -> PyResult<()> {
+    pub(crate) fn set_autocommit(&self, value: bool) -> PyResult<()> {
         Ok(self.session.set_autocommit(value)?)
     }
 
     #[getter]
     fn fetch_size(&self, py: Python<'_>) -> PyResult<u32> {
         let connection = self.session.connection()?;
-        Ok(blocking(py, connection.fetch_size()))
+        Ok(blocking(py, connection.fetch_size())?)
     }
 
     /// Set fetch size at runtime.
@@ -219,7 +220,7 @@ impl PyConnection {
     fn set_fetch_size(&self, py: Python<'_>, value: u32) -> PyResult<()> {
         validate_positive_u32(value, "fetch_size")?;
         let connection = self.session.connection()?;
-        blocking(py, connection.set_fetch_size(value));
+        blocking(py, connection.set_fetch_size(value))?;
         Ok(())
     }
 
@@ -227,7 +228,7 @@ impl PyConnection {
     #[getter]
     fn read_timeout(&self, py: Python<'_>) -> PyResult<Option<f64>> {
         let connection = self.session.connection()?;
-        let timeout = blocking(py, connection.read_timeout()).map_err(PyHdbError::from)?;
+        let timeout = blocking(py, connection.read_timeout())?.map_err(PyHdbError::from)?;
         Ok(timeout.map(|d| d.as_secs_f64()))
     }
 
@@ -243,7 +244,7 @@ impl PyConnection {
     fn set_read_timeout(&self, py: Python<'_>, value: Option<f64>) -> PyResult<()> {
         let timeout = parse_timeout_secs(value, "read_timeout")?;
         let connection = self.session.connection()?;
-        blocking(py, connection.set_read_timeout(timeout)).map_err(PyHdbError::from)?;
+        blocking(py, connection.set_read_timeout(timeout))?.map_err(PyHdbError::from)?;
         Ok(())
     }
 
@@ -251,7 +252,7 @@ impl PyConnection {
     #[getter]
     fn lob_read_length(&self, py: Python<'_>) -> PyResult<u32> {
         let connection = self.session.connection()?;
-        Ok(blocking(py, connection.lob_read_length()))
+        Ok(blocking(py, connection.lob_read_length())?)
     }
 
     /// Set LOB read length at runtime.
@@ -266,7 +267,7 @@ impl PyConnection {
     fn set_lob_read_length(&self, py: Python<'_>, value: u32) -> PyResult<()> {
         validate_positive_u32(value, "lob_read_length")?;
         let connection = self.session.connection()?;
-        blocking(py, connection.set_lob_read_length(value));
+        blocking(py, connection.set_lob_read_length(value))?;
         Ok(())
     }
 
@@ -274,7 +275,7 @@ impl PyConnection {
     #[getter]
     fn lob_write_length(&self, py: Python<'_>) -> PyResult<u32> {
         let connection = self.session.connection()?;
-        Ok(blocking(py, connection.lob_write_length()))
+        Ok(blocking(py, connection.lob_write_length())?)
     }
 
     /// Set LOB write length at runtime.
@@ -289,7 +290,7 @@ impl PyConnection {
     fn set_lob_write_length(&self, py: Python<'_>, value: u32) -> PyResult<()> {
         validate_positive_u32(value, "lob_write_length")?;
         let connection = self.session.connection()?;
-        blocking(py, connection.set_lob_write_length(value));
+        blocking(py, connection.set_lob_write_length(value))?;
         Ok(())
     }
 
@@ -309,7 +310,7 @@ impl PyConnection {
     ///     ```
     fn set_application(&self, py: Python<'_>, name: &str) -> PyResult<()> {
         let connection = self.session.connection()?;
-        blocking(py, connection.set_application(name));
+        blocking(py, connection.set_application(name))?;
         Ok(())
     }
 
@@ -330,7 +331,7 @@ impl PyConnection {
     ///     ```
     fn set_application_user(&self, py: Python<'_>, user: &str) -> PyResult<()> {
         let connection = self.session.connection()?;
-        blocking(py, connection.set_application_user(user));
+        blocking(py, connection.set_application_user(user))?;
         Ok(())
     }
 
@@ -348,7 +349,7 @@ impl PyConnection {
     ///     ```
     fn set_application_version(&self, py: Python<'_>, version: &str) -> PyResult<()> {
         let connection = self.session.connection()?;
-        blocking(py, connection.set_application_version(version));
+        blocking(py, connection.set_application_version(version))?;
         Ok(())
     }
 
@@ -366,7 +367,7 @@ impl PyConnection {
     ///     ```
     fn set_application_source(&self, py: Python<'_>, source: &str) -> PyResult<()> {
         let connection = self.session.connection()?;
-        blocking(py, connection.set_application_source(source));
+        blocking(py, connection.set_application_source(source))?;
         Ok(())
     }
 
@@ -388,7 +389,9 @@ impl PyConnection {
     ///     ```
     fn client_info(&self, py: Python<'_>) -> PyResult<HashMap<String, String>> {
         let connection = self.session.connection()?;
-        Ok(blocking(py, connection.client_info()).into_iter().collect())
+        Ok(blocking(py, connection.client_info())?
+            .into_iter()
+            .collect())
     }
 
     /// Get the connection ID assigned by SAP HANA server.
@@ -407,7 +410,7 @@ impl PyConnection {
     ///     ```
     fn connection_id(&self, py: Python<'_>) -> PyResult<u32> {
         let connection = self.session.connection()?;
-        Ok(blocking(py, connection.id()))
+        Ok(blocking(py, connection.id())?)
     }
 
     /// Get current server memory usage for this connection.
@@ -426,7 +429,7 @@ impl PyConnection {
     ///     ```
     fn server_memory_usage(&self, py: Python<'_>) -> PyResult<u64> {
         let connection = self.session.connection()?;
-        Ok(blocking(py, session::server_memory_usage(&connection)))
+        Ok(blocking(py, session::server_memory_usage(&connection))?)
     }
 
     /// Get cumulative server processing time for this connection.
@@ -448,7 +451,7 @@ impl PyConnection {
     ///     ```
     fn server_processing_time(&self, py: Python<'_>) -> PyResult<u64> {
         let connection = self.session.connection()?;
-        Ok(blocking(py, session::server_processing_time(&connection)))
+        Ok(blocking(py, session::server_processing_time(&connection))?)
     }
 
     /// Get connection performance statistics.
@@ -473,7 +476,7 @@ impl PyConnection {
     ///     ```
     fn statistics(&self, py: Python<'_>) -> PyResult<PyConnectionStatistics> {
         let connection = self.session.connection()?;
-        Ok(blocking(py, connection.statistics()).into())
+        Ok(blocking(py, connection.statistics())?.into())
     }
 
     /// Reset connection statistics to zero.
@@ -492,7 +495,7 @@ impl PyConnection {
     ///     ```
     fn reset_statistics(&self, py: Python<'_>) -> PyResult<()> {
         let connection = self.session.connection()?;
-        blocking(py, connection.reset_statistics());
+        blocking(py, connection.reset_statistics())?;
         Ok(())
     }
 
@@ -501,6 +504,7 @@ impl PyConnection {
     /// Args:
     ///     sql: SQL query string
     ///     config: Optional Arrow configuration (`batch_size`, etc.)
+    ///     parameters: Values for the `?` placeholders, bound as by `execute`
     ///
     /// Returns:
     ///     `RecordBatchReader` for streaming results
@@ -517,15 +521,19 @@ impl PyConnection {
     /// # With custom batch size
     /// config = ArrowConfig(batch_size=10000)
     /// reader = conn.execute_arrow("SELECT * FROM T", config=config)
+    ///
+    /// reader = conn.execute_arrow("SELECT * FROM T WHERE ID = ?", parameters=[1])
     /// ```
-    #[pyo3(signature = (sql, config=None))]
+    #[pyo3(signature = (sql, config=None, *, parameters=None))]
     fn execute_arrow(
         &self,
         py: Python<'_>,
         sql: &str,
         config: Option<&PyArrowConfig>,
+        parameters: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyRecordBatchReader> {
-        let executed = blocking(py, self.session.execute(sql, None))?;
+        let row = parameters.map(ParameterRow::from_python).transpose()?;
+        let executed = blocking(py, self.session.execute(sql, row))??;
         let Some(result_set) = executed.outcome.into_result_set()? else {
             return Ok(PyRecordBatchReader::empty());
         };

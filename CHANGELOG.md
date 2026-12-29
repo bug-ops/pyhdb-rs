@@ -7,9 +7,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- **Release**: Linux wheels and MCP binaries require glibc 2.28; the MCP image is based on Debian 13 (#550)
+- **`hdbconnect-arrow`**
+  - Removed unused public traits, helpers, `TypeCategory`, `SchemaFromHana`, the string builders' `with_capacity` and `HanaCompatibleBuilder::reset` (#550)
+  - Schema functions take `ArrowTypeOptions`; the listed public enums and config structs, `BatchConfig` included, are `#[non_exhaustive]` (#550)
+  - A processor that failed on a row refuses further use; the `profiling` feature installs no allocator (#550)
+- **`pyhdb-rs`**
+  - A parameter row of the wrong length raises `ProgrammingError`; `max_size(0)` and unknown URL schemes are rejected (#550)
+  - Fetching `24:00:00` and unrepresentable parameter values raise `DataError` (#550)
+- **`hdbconnect-mcp`**
+  - Unknown config keys are errors; `[dml]`, `[procedure]`, `[auth]`, `[http]` and `[transport]` `mode`/`http_host` are not read from the working-directory file (#550)
+  - With `auth` and `http`, `[auth]` or `MCP_AUTH_*` turns on JWT authentication (#550)
+  - JWKS and discovery require HTTPS except on loopback, follow no redirects and refuse expired keys (#550)
+  - `config::load_config` returns `LoadedConfig`, `JwksCache::refresh` returns `JwksRefresh`; `QueryGuard::execute_with_error`, `ExecuteError` and `ToolResult` are removed (#550)
+  - Cache, limit, status and error types changed; `AuthMode::BearerToken` holds `BearerToken`; unused auth settings are removed (#550)
+  - The listed public enums and config structs are `#[non_exhaustive]` (#550)
+  - OTLP exports spans only; log events stay on stderr (#550)
+  - A working-directory config file that would hide an operator file with `[auth]` stops startup (#550)
+  - Every `call_procedure` discards its database session (#550)
+  - The sample k8s Secret moved to `secret.yaml.example` and needs `password` and `bearer-token` keys (#550)
+
+### Added
+
+- **Specs**: draft specification for an opt-in microsecond Arrow timestamp unit (#523)
+- **`hdbconnect-arrow`**: `TimestampUnit::Microsecond`, `ArrowTypeOptions` and `Identifier` (#550)
+- **`pyhdb-rs`**: `ArrowConfig(timestamp_unit=)`, `execute_arrow(parameters=)`, sync `ConnectionBuilder.autocommit`, NumPy and pandas parameter values (#550)
+- **`hdbconnect-mcp`**
+  - JWT/OIDC authentication with roles and tenant schemas in the server binary, built into the image and release archives (#550)
+  - `HANA_PASSWORD_FILE`, `MCP_HTTP_BEARER_TOKEN_FILE`, `[dml]`, `[procedure]` and `[http]` config sections (#550)
+  - Cancellation of tool calls, tracing spans, connection and session limits (#550)
+- **CI**: tool drift report, lockfile audit, release dry run (#550)
+
+### Changed
+
+- **Build**: Lean 4.37.1, updated tools, hardened systemd and Kubernetes samples (#550)
+- **`hdbconnect-arrow`**: tables with many integer columns convert 16-27% slower (measured on Apple Silicon) (#550)
+
 ### Fixed
 
 - **Release**: publishing to crates.io no longer fails on the dependency cooldown for sibling crates (#453)
+- **CI**: wheel build failures fail the CI gate; dependabot updates `uv.lock`; released archives are attested (#550)
+- **`hdbconnect-arrow`**: conversion errors name the column; string columns no longer reserve large first buffers (#550)
+- **`pyhdb-rs`**: no segfault when threads share an Arrow stream; a driver panic raises `DataError`; faster row-wise timestamp fetch (#550)
+- **`hdbconnect-mcp`**
+  - Health checks work with a bearer token; CORS allows browser MCP clients (#550)
+  - Config errors no longer quote file content; session-changing statements do not affect other clients (#550)
+  - Response and cache sizes are bounded by bytes; cache metrics are recorded; a driver panic returns an error reply (#550)
 
 ## [0.7.0] - 2026-12-21
 

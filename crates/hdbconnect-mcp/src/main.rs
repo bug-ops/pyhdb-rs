@@ -6,7 +6,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::Parser;
-use hdbconnect_mcp::config::{self, AllowedOperations, ConfigBuilder, LogFilter, TransportMode};
+use hdbconnect_mcp::config::{
+    self, AllowedOperations, ConfigBuilder, LoadedConfig, LogFilter, TransportMode,
+};
 use hdbconnect_mcp::observability::{init_observability, shutdown_observability};
 use hdbconnect_mcp::transport::run_transport;
 use hdbconnect_mcp::{
@@ -14,6 +16,7 @@ use hdbconnect_mcp::{
 };
 #[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -26,7 +29,8 @@ use url::Url;
     reason = "independent command line flags"
 )]
 struct Args {
-    /// HANA connection URL (hdbsql://user:password@host:port)
+    /// HANA connection URL (hdbsql://host:port); give the credentials with `HANA_USER` and
+    /// `HANA_PASSWORD_FILE`
     #[arg(short, long)]
     url: Option<String>,
 
@@ -194,8 +198,8 @@ const fn cli_operation_config(args: &Args, mut builder: ConfigBuilder) -> Config
     builder
 }
 
-/// Cancelled by the first SIGINT or SIGTERM.
-fn shutdown_on_signal() -> std::io::Result<CancellationToken> {
+/// Cancelled by the first SIGINT or SIGTERM, which the returned task waits for.
+fn shutdown_on_signal() -> std::io::Result<(CancellationToken, JoinHandle<()>)> {
     let token = CancellationToken::new();
     let cancel = token.clone();
     #[cfg(unix)]
@@ -204,7 +208,7 @@ fn shutdown_on_signal() -> std::io::Result<CancellationToken> {
     let mut interrupt = signal(SignalKind::interrupt())?;
     #[cfg(windows)]
     let mut interrupt = tokio::signal::windows::ctrl_c()?;
-    tokio::spawn(async move {
+    let listener = tokio::spawn(async move {
         #[cfg(unix)]
         tokio::select! {
             _ = terminate.recv() => {}
@@ -215,7 +219,7 @@ fn shutdown_on_signal() -> std::io::Result<CancellationToken> {
         tracing::info!("Shutdown signal received");
         cancel.cancel();
     });
-    Ok(token)
+    Ok((token, listener))
 }
 
 fn main() -> anyhow::Result<()> {
@@ -230,13 +234,17 @@ fn main() -> anyhow::Result<()> {
 
 async fn run(args: Args) -> anyhow::Result<()> {
     // Precedence: CLI flag > env > config file > default
-    let builder = apply_cli(&args, config::load_config(args.config.as_deref())?)?;
+    let LoadedConfig { builder, file, .. } = config::load_config(args.config.as_deref())?;
+    let builder = apply_cli(&args, builder)?;
 
     // Build configuration
     let config = builder.build()?;
 
     // Initialize observability
     init_observability(&config.telemetry)?;
+    if let Some(file) = file {
+        tracing::info!("Loaded configuration from {}", file.display());
+    }
 
     // Create connection pool
     let pool = create_pool(config.connection_url.as_str(), config.pool_size)?;
@@ -256,7 +264,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
     tracing::debug!("Log filter: {}", config.telemetry.log_level);
     tracing::info!("Transport: {:?}", config.transport.mode);
     tracing::info!("Read-only mode: {}", config.read_only);
-    tracing::info!("Row limit: {:?}", config.row_limit);
+    tracing::info!("Row limit: {}", config.row_limit);
     tracing::info!("Query timeout: {:?}", config.query_timeout);
     tracing::info!("DML enabled: {}", config.dml.allow_dml);
     if config.dml.allow_dml {
@@ -264,7 +272,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
             "DML confirmation required: {}",
             config.dml.require_confirmation
         );
-        tracing::info!("DML max affected rows: {:?}", config.dml.max_affected_rows);
+        tracing::info!("DML max affected rows: {}", config.dml.max_affected_rows);
         tracing::info!(
             "DML WHERE clause required: {}",
             config.dml.require_where_clause
@@ -277,18 +285,22 @@ async fn run(args: Args) -> anyhow::Result<()> {
             config.procedure.require_confirmation
         );
         tracing::info!(
-            "Procedure max result sets: {:?}",
+            "Procedure max result sets: {}",
             config.procedure.max_result_sets
         );
         tracing::info!(
-            "Procedure max rows per result set: {:?}",
+            "Procedure max rows per result set: {}",
             config.procedure.max_rows_per_result_set
         );
     }
 
     // Run transport
-    let result = run_transport(handler, &config, shutdown_on_signal()?).await;
+    let (shutdown, signal_listener) = shutdown_on_signal()?;
+    let result = run_transport(handler, &config, shutdown).await;
 
+    // `close_pool` waits for an idle runtime, which a listening task would prevent.
+    signal_listener.abort();
+    let _cancelled = signal_listener.await;
     close_pool(&pool_handle).await;
 
     // Shutdown observability

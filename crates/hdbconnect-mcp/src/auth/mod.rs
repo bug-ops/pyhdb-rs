@@ -37,6 +37,7 @@
 mod claims;
 mod config;
 mod error;
+mod http;
 mod jwks;
 mod jwt;
 #[cfg(feature = "http")]
@@ -53,11 +54,15 @@ pub use config::{
     TenantConfig,
 };
 pub use error::{AuthError, Result};
-pub use jwks::{JwkSet, JwksCache, JwksRefreshTask};
+pub use jwks::{JwkSet, JwksCache, JwksRefresh, JwksRefreshTask};
 pub use jwt::JwtValidator;
 #[cfg(feature = "http")]
 pub use middleware::{AuthState, jwt_auth_middleware};
+#[cfg(feature = "http")]
+pub(crate) use oidc::discover_jwks_uri;
 pub use oidc::{CachedOidcClient, IdTokenClaims, OidcClient, OidcConfig, TenantClaims};
 pub use rbac::{Permission, RbacEnforcer};
 pub use tenant::{TenantResolver, effective_schema_filter};
 pub use user_context::extract_user_id;
+
+pub use crate::bearer::{BearerToken, InvalidBearerToken};

@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 from hana_standin import MessageType
-from test_mcp import BINARY, DML_FLAGS, mcp
+from test_mcp import BINARY, DML_FLAGS, mcp, wait_for
 from test_mcp_tools import PROCEDURE_FLAGS, error_message
 
 if TYPE_CHECKING:
@@ -123,7 +123,7 @@ def test_failed_dml_commit_reports_an_unknown_outcome(standin: Server, tmp_path:
     assert requests[-1]["session"] != failed
 
 
-@pytest.mark.parametrize(
+STALLED_COMMITS = pytest.mark.parametrize(
     ("flags", "tool", "arguments"),
     [
         (DML_FLAGS, "execute_dml", {"sql": "INSERT INTO STALLCOMMIT VALUES (1)"}),
@@ -134,6 +134,9 @@ def test_failed_dml_commit_reports_an_unknown_outcome(standin: Server, tmp_path:
         ),
     ],
 )
+
+
+@STALLED_COMMITS
 def test_timed_out_commit_is_reported_and_its_session_discarded(
     standin: Server,
     tmp_path: Path,
@@ -150,6 +153,25 @@ def test_timed_out_commit_is_reported_and_its_session_discarded(
     assert requests[-1]["session"] != stalled
     after = [e["sql"] for e in requests if e["session"] == stalled]
     assert "ROLLBACK" not in [(sql or "").upper() for sql in after], after
+
+
+@STALLED_COMMITS
+def test_commit_of_a_cancelled_call_that_times_out_is_logged_as_unknown(
+    standin: Server,
+    tmp_path: Path,
+    flags: tuple[str, ...],
+    tool: str,
+    arguments: dict[str, object],
+) -> None:
+    with mcp(tmp_path, *flags, "--query-timeout", "2", HANA_URL=standin.url) as client:
+        client.send(
+            {"id": 100, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}
+        )
+        assert wait_for(lambda: "COMMIT" in (sql.upper() for sql in standin.commands()))
+        client.send({"method": "notifications/cancelled", "params": {"requestId": 100}})
+        assert wait_for(lambda: "outcome is unknown" in client.stderr.read_text()), (
+            client.stderr.read_text()
+        )
 
 
 @pytest.mark.skipif(not hasattr(signal, "SIGUSR1"), reason="needs POSIX signals")
@@ -178,6 +200,16 @@ def test_shutdown_reply_states_the_outcome_is_unknown(standin: Server, tmp_path:
             reply = json.loads(line)
     message = error_message(reply)
     assert "shutting down" in message and "unknown outcome" in message, message
+
+
+def test_session_of_a_procedure_call_is_not_reused(standin: Server, tmp_path: Path) -> None:
+    with mcp(tmp_path, *PROCEDURE_FLAGS, "--pool-size", "1", HANA_URL=standin.url) as client:
+        client.result("call_procedure", procedure="FLAG", parameters={"enabled": True})
+        client.result("execute_sql", sql="SELECT * FROM ROWS_1")
+    requests = [e for e in standin.entries() if e["event"] == "request" and e["sql"]]
+    called = next(e["session"] for e in requests if e["sql"].startswith("CALL"))
+    queried = next(e["session"] for e in requests if "ROWS_1" in e["sql"])
+    assert queried != called
 
 
 @pytest.mark.parametrize("value", [True, False])

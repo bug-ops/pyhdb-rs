@@ -214,6 +214,8 @@ pub enum Request {
     Convert(ConvertInput),
     /// Strict temporal parsing.
     ParseTemporal(TemporalInput),
+    /// Microsecond timestamp of a datetime label; any string is allowed.
+    TimestampMicros(TextInput),
 }
 
 /// Why a value has no exact representation.
@@ -418,6 +420,17 @@ mod tests {
                 "{line}"
             );
         }
+    }
+
+    #[test]
+    fn test_timestamp_micros_line_carries_the_text() {
+        let request = Request::TimestampMicros(TextInput {
+            text: "1970-01-01T00:00:00".to_owned(),
+        });
+        assert_eq!(
+            serde_json::to_string(&request).unwrap(),
+            r#"{"op":"timestamp_micros","input":{"text":"1970-01-01T00:00:00"}}"#
+        );
     }
 
     #[test]

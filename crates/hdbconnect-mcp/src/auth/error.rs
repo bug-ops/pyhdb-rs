@@ -6,6 +6,7 @@ use crate::Cause;
 
 /// Why a request could not be authenticated or authorized.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum AuthError {
     /// The request carries no credentials.
     #[error("authentication required")]
@@ -63,6 +64,10 @@ pub enum AuthError {
     #[error("JWKS parse failed: {0}")]
     JwksParse(#[source] Cause),
 
+    /// There are no keys recent enough to verify a token with, and none could be fetched now.
+    #[error("verification keys unavailable")]
+    KeysUnavailable,
+
     /// An authentication setting cannot be used.
     #[error("configuration error: invalid {setting}: {cause}")]
     InvalidSetting {
@@ -76,6 +81,23 @@ pub enum AuthError {
     /// A setting the token's algorithm needs is absent.
     #[error("configuration error: {0} not configured")]
     MissingSetting(&'static str),
+}
+
+impl AuthError {
+    /// Whether the token could not be judged, as opposed to being refused.
+    #[cfg_attr(
+        not(any(feature = "http", test)),
+        expect(dead_code, reason = "only the HTTP layer picks a status code")
+    )]
+    pub(crate) const fn keys_unavailable(&self) -> bool {
+        matches!(
+            self,
+            Self::KeysUnavailable
+                | Self::JwksFetch(_)
+                | Self::JwksParse(_)
+                | Self::DiscoveryFailed(_)
+        )
+    }
 }
 
 impl From<jsonwebtoken::errors::Error> for AuthError {
@@ -114,6 +136,7 @@ impl From<AuthError> for rmcp::ErrorData {
             }
 
             AuthError::DiscoveryFailed(_)
+            | AuthError::KeysUnavailable
             | AuthError::JwksFetch(_)
             | AuthError::JwksParse(_)
             | AuthError::InvalidSetting { .. }
@@ -150,6 +173,14 @@ mod tests {
         let err: rmcp::ErrorData = AuthError::AlgorithmNotAllowed.into();
         assert_eq!(err.message, "signature algorithm not allowed");
         assert_eq!(err.code, rmcp::ErrorData::invalid_params("", None).code);
+    }
+
+    #[test]
+    fn unavailable_keys_are_told_apart_from_a_refused_token() {
+        assert!(AuthError::KeysUnavailable.keys_unavailable());
+        assert!(AuthError::JwksFetch(Cause::new("down")).keys_unavailable());
+        assert!(!AuthError::InvalidSignature.keys_unavailable());
+        assert!(!AuthError::KeyNotFound("kid".into()).keys_unavailable());
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Acceptance tests: conversion errors carry no row data (#362) and type categories (#349).
+//! Acceptance tests: conversion errors carry no row data (#362).
 
 use hdbconnect_arrow::builders::{
     BinaryBuilderWrapper, BooleanBuilderWrapper, Date32BuilderWrapper, Decimal128BuilderWrapper,
@@ -6,8 +6,8 @@ use hdbconnect_arrow::builders::{
     LargeBinaryBuilderWrapper, LargeStringBuilderWrapper, StringBuilderWrapper,
     Time64NanosecondBuilderWrapper, TimestampNanosecondBuilderWrapper,
 };
-use hdbconnect_arrow::{FromHanaValue, HanaCompatibleBuilder, Result, TypeCategory};
-use hdbconnect_async::{HdbValue, TypeId};
+use hdbconnect_arrow::{HanaCompatibleBuilder, Result};
+use hdbconnect_async::HdbValue;
 
 const SECRET: &str = "secret";
 const NUMBER: i32 = 12345;
@@ -78,47 +78,5 @@ fn test_append_hana_value_mismatch_does_not_echo_the_value() {
         leaks.is_empty(),
         "row data in errors:\n{}",
         leaks.join("\n")
-    );
-}
-
-#[test]
-fn test_from_hana_mismatch_does_not_echo_the_value() {
-    let text = HdbValue::STRING(SECRET.to_string());
-    let number = HdbValue::INT(NUMBER);
-
-    let leaks: Vec<String> = [
-        assert_redacted("i8", i8::from_hana(&text)),
-        assert_redacted("i16", i16::from_hana(&text)),
-        assert_redacted("i32", i32::from_hana(&text)),
-        assert_redacted("i64", i64::from_hana(&text)),
-        assert_redacted("f32", f32::from_hana(&text)),
-        assert_redacted("f64", f64::from_hana(&text)),
-        assert_redacted("bool", bool::from_hana(&text)),
-        assert_redacted("bytes", Vec::<u8>::from_hana(&number)),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-
-    assert!(
-        leaks.is_empty(),
-        "row data in errors:\n{}",
-        leaks.join("\n")
-    );
-}
-
-#[test]
-fn test_from_type_id_matches_the_arrow_mapping() {
-    assert_eq!(
-        TypeCategory::from_type_id(TypeId::NSTRING),
-        TypeCategory::String
-    );
-    assert_eq!(
-        TypeCategory::from_type_id(TypeId::BSTRING),
-        TypeCategory::Binary
-    );
-    assert_eq!(
-        TypeCategory::from_type_id(TypeId::BINTEXT),
-        TypeCategory::Lob
     );
 }

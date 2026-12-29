@@ -1,19 +1,19 @@
-//! HTTP authentication middleware
+//! Static bearer token authentication of the HTTP transport.
 
 use axum::extract::Request;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::Response;
 
-use crate::bearer::{BearerToken, token_matches};
+use crate::bearer::{BearerToken, parse_bearer, token_matches};
 
-/// Bearer token authentication configuration
+/// The token every request has to present, if any.
 #[derive(Debug, Clone)]
-pub struct AuthConfig {
+pub struct BearerAuth {
     token: Option<BearerToken>,
 }
 
-impl AuthConfig {
+impl BearerAuth {
     /// Requires `token` on every request, or no authentication when `None`.
     pub const fn new(token: Option<BearerToken>) -> Self {
         Self { token }
@@ -27,7 +27,7 @@ impl AuthConfig {
 /// Extract and validate Bearer token from Authorization header
 pub async fn bearer_auth_middleware(
     headers: HeaderMap,
-    auth: axum::extract::Extension<AuthConfig>,
+    auth: axum::extract::Extension<BearerAuth>,
     request: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
@@ -39,7 +39,7 @@ pub async fn bearer_auth_middleware(
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok());
 
-    match auth_header.map(|value| value.strip_prefix("Bearer ")) {
+    match auth_header.map(parse_bearer) {
         Some(Some(provided_token)) => {
             if token_matches(expected_token.as_str(), provided_token) {
                 Ok(next.run(request).await)
@@ -71,14 +71,14 @@ mod tests {
     const TOKEN: &str = "s3cret";
 
     #[test]
-    fn test_auth_config_disabled() {
-        let config = AuthConfig::new(None);
+    fn bearer_auth_disabled() {
+        let config = BearerAuth::new(None);
         assert!(!config.is_enabled());
     }
 
     #[test]
-    fn test_auth_config_enabled() {
-        let config = AuthConfig::new(Some(BearerToken::new("test-token").unwrap()));
+    fn bearer_auth_enabled() {
+        let config = BearerAuth::new(Some(BearerToken::new("test-token").unwrap()));
         assert!(config.is_enabled());
     }
 
@@ -86,7 +86,7 @@ mod tests {
         let app = Router::new()
             .route("/", get(|| async { "ok" }))
             .layer(axum::middleware::from_fn(bearer_auth_middleware))
-            .layer(axum::extract::Extension(AuthConfig::new(Some(
+            .layer(axum::extract::Extension(BearerAuth::new(Some(
                 BearerToken::new(token).unwrap(),
             ))));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -62,7 +62,7 @@ pub use async_support::{
     AsyncPyConnection, AsyncPyCursor, PooledConnection, PyConnectionPool, PyConnectionPoolBuilder,
     pool::AcquireGuard,
 };
-pub use config::{PyArrowConfig, PyConnectionConfig, PyDecimalRounding};
+pub use config::{PyArrowConfig, PyConnectionConfig, PyDecimalRounding, PyTimestampUnit};
 #[cfg(feature = "async")]
 pub use connection::PyAsyncConnectionBuilder;
 pub use connection::{PyCacheStats, PyConnection, PyConnectionBuilder};
@@ -130,6 +130,7 @@ fn pyhdb_rs_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // so no provider is auto-registered. install_default() is idempotent (returns Err if already
     // set).
     let _ = aws_lc_rs::default_provider().install_default();
+    runtime::silence_contained_panics();
 
     // DB-API 2.0 module globals
     m.add("apilevel", APILEVEL)?;
@@ -149,6 +150,7 @@ fn pyhdb_rs_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyConnectionConfig>()?;
     m.add_class::<PyArrowConfig>()?;
     m.add_class::<PyDecimalRounding>()?;
+    m.add_class::<PyTimestampUnit>()?;
     m.add_class::<PyCacheStats>()?;
     m.add_class::<PyConnectionStatistics>()?;
 

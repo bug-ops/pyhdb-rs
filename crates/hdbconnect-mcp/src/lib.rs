@@ -1,8 +1,9 @@
 //! MCP server for SAP HANA database
 
+mod access;
 #[cfg(feature = "auth")]
 pub mod auth;
-#[cfg(feature = "http")]
+#[cfg(any(feature = "auth", feature = "http"))]
 mod bearer;
 pub mod cache;
 mod call;
@@ -25,6 +26,7 @@ pub mod transport;
 mod trust;
 pub mod types;
 
+pub use access::AccessLevel;
 #[cfg(feature = "auth")]
 pub use auth::{
     AuthConfig, AuthError, AuthMode, AuthenticatedUser, CachedOidcClient, IdTokenClaims, Issuer,
@@ -37,12 +39,12 @@ pub use auth::{AuthState, jwt_auth_middleware};
 #[cfg_attr(docsrs, doc(cfg(feature = "cache")))]
 pub use cache::InMemoryCache;
 pub use cache::{
-    CacheBackend, CacheConfig, CacheError, CacheKey, CacheNamespace, CacheProvider, CacheResult,
-    CacheStats, CacheTtlConfig, NoopCache, TracedCache, create_cache,
+    CacheBackend, CacheConfig, CacheEntry, CacheError, CacheKey, CacheNamespace, CacheProvider,
+    CacheResult, CacheScope, CacheTtlConfig, NoopCache, TracedCache, create_cache,
 };
 pub use config::{
-    AllowedOperations, Config, ConfigBuilder, DmlConfig, DmlOperation, LogFilter, ProcedureConfig,
-    TelemetryConfig, TransportConfig, TransportMode,
+    AllowedOperations, Config, ConfigBuilder, CorsOrigin, DmlConfig, DmlOperation, HttpConfig,
+    LogFilter, ProcedureConfig, TelemetryConfig, TransportConfig, TransportMode,
 };
 pub use error::{Cause, ConfigError, DriverError, Error, PoolError, Result, TransportError};
 pub use identifier::{CatalogName, Identifier, QualifiedName};

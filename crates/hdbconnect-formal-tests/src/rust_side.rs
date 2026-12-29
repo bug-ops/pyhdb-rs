@@ -13,8 +13,8 @@ use hdbconnect_arrow::builders::{
 };
 use hdbconnect_arrow::formal::{
     DecimalBindError, DecimalFit, Inexact, TemporalError, fit_fixed, fit_floating, parse_date,
-    parse_datetime, parse_time, rescale_i128, rescale_to_i128, rescale_to_i256, round_half_even,
-    shortened,
+    parse_datetime, parse_datetime_micros, parse_time, rescale_i128, rescale_to_i128,
+    rescale_to_i256, round_half_even, shortened,
 };
 use hdbconnect_arrow::{ArrowConversionError, DecimalRounding, HanaCompatibleBuilder};
 use hdbconnect_async::HdbValue;
@@ -52,6 +52,9 @@ pub fn evaluate(request: &Request) -> Result<Outcome, Precondition> {
         Request::RoundHalfEven(input) => round(input),
         Request::Convert(input) => convert(input),
         Request::ParseTemporal(input) => parse_temporal(input),
+        Request::TimestampMicros(input) => {
+            parse_datetime_micros(&input.text).map_or_else(invalid, |instant| Ok(value(instant)))
+        }
         Request::ParseDecimal(input) => Ok(parse_decimal(input)),
         Request::DriverEncode(input) => driver_encode(input),
         Request::Shortened(input) => Ok(shortened(&input.text)
@@ -290,6 +293,21 @@ mod tests {
             scale_diff: BigInt::from(2_u8).pow(64).into(),
         });
         assert!(evaluate(&wide_diff).is_err());
+    }
+
+    #[test]
+    fn test_timestamp_micros_drops_the_seventh_digit_toward_the_past() {
+        let micros = |text: &str| {
+            evaluate(&Request::TimestampMicros(TextInput {
+                text: text.to_owned(),
+            }))
+        };
+        assert_eq!(micros("1969-12-31T23:59:59.9999999"), Ok(value(-1)));
+        assert_eq!(micros("1970-01-01T00:00:00.0000019"), Ok(value(1)));
+        assert_eq!(
+            micros("1582-10-10T00:00:00"),
+            Ok(Outcome::Invalid(InvalidKind::Date))
+        );
     }
 
     #[test]

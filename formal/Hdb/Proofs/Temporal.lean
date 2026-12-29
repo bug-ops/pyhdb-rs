@@ -300,27 +300,27 @@ theorem parseDate_label_julian {y m d : Nat} (hy : y < 10 ^ 4) (hm : m < 10 ^ 2)
       if 1 ≤ y ∧ 1 ≤ m ∧ m ≤ 12 ∧ 1 ≤ d ∧ d ≤ julianMonthLen y m then
         .ok (max minDay (daysFromJulian y m d))
       else .error .invalidDate := by
-  simp only [parseDate, scanDate_label hy hm hd, hj, ↓reduceIte]
+  simp only [parseDate, hybridDays, scanDate_label hy hm hd, hj, ↓reduceIte]
 
 /-- A label in the gap is `invalidDate`. -/
 theorem parseDate_label_gap {y m d : Nat} (hy : y < 10 ^ 4) (hm : m < 10 ^ 2) (hd : d < 10 ^ 2)
     (hj : isJulianLabel y m d = false) (hg : isGapLabel y m d = true) :
     parseDate (renderLabel y m d) = .error .invalidDate := by
-  simp only [parseDate, scanDate_label hy hm hd, hj, hg, Bool.false_eq_true, ↓reduceIte]
+  simp only [parseDate, hybridDays, scanDate_label hy hm hd, hj, hg, Bool.false_eq_true, ↓reduceIte]
 
 /-- A Gregorian label that is not a date is `invalidDate`. -/
 theorem parseDate_label_none {y m d : Nat} (hy : y < 10 ^ 4) (hm : m < 10 ^ 2) (hd : d < 10 ^ 2)
     (hj : isJulianLabel y m d = false) (hg : isGapLabel y m d = false)
     (ho : CivilDate.ofNat? y m d = none) :
     parseDate (renderLabel y m d) = .error .invalidDate := by
-  simp only [parseDate, scanDate_label hy hm hd, hj, hg, ho, Bool.false_eq_true, ↓reduceIte]
+  simp only [parseDate, hybridDays, scanDate_label hy hm hd, hj, hg, ho, Bool.false_eq_true, ↓reduceIte]
 
 /-- A date from 1582-10-15 on parses to its day count. -/
 theorem parseDate_label_greg (c : CivilDate) (h : 15821015 ≤ labelKey c.year c.month c.day) :
     parseDate (renderLabel c.year c.month c.day) = .ok (refDays c) := by
   obtain ⟨hy, hm, hd⟩ := CivilDate.fields_lt c
   obtain ⟨hj, hg⟩ := (gregorianLabel_iff hm hd).2 h
-  simp only [parseDate, scanDate_label hy hm hd, hj, hg, Bool.false_eq_true, ↓reduceIte,
+  simp only [parseDate, hybridDays, scanDate_label hy hm hd, hj, hg, Bool.false_eq_true, ↓reduceIte,
     ofNat_self, Hdb.Proofs.daysFromCivilCorrect c]
 
 /-- A rendered date from 1582-10-15 on parses to its day count: the scanner reads it and the
@@ -385,18 +385,18 @@ theorem parseDate_ok_cases {cs : List Char} {n : Int} (h : parseDate cs = .ok n)
       cases hj : isJulianLabel y m d
       · cases hg : isGapLabel y m d
         · cases ho : CivilDate.ofNat? y m d with
-          | none => simp [parseDate, hs, hj, hg, ho] at h
+          | none => simp [parseDate, hybridDays, hs, hj, hg, ho] at h
           | some date =>
             obtain ⟨rfl, rfl, rfl⟩ := ofNat_inv ho
             refine Or.inr ⟨rfl, rfl, date, rfl, rfl, rfl, ?_⟩
-            simp only [parseDate, hs, hj, hg, ho, Bool.false_eq_true, ↓reduceIte,
+            simp only [parseDate, hybridDays, hs, hj, hg, ho, Bool.false_eq_true, ↓reduceIte,
               Hdb.Proofs.daysFromCivilCorrect date, Except.ok.injEq] at h
             exact h.symm
-        · simp [parseDate, hs, hj, hg] at h
+        · simp [parseDate, hybridDays, hs, hj, hg] at h
       · by_cases hv : 1 ≤ y ∧ 1 ≤ m ∧ m ≤ 12 ∧ 1 ≤ d ∧ d ≤ julianMonthLen y m
-        · simp only [parseDate, hs, hj, hv, and_self, ↓reduceIte, Except.ok.injEq] at h
+        · simp only [parseDate, hybridDays, hs, hj, hv, and_self, ↓reduceIte, Except.ok.injEq] at h
           exact Or.inl ⟨rfl, hv.1, hv.2.1, hv.2.2.1, hv.2.2.2.1, hv.2.2.2.2, h.symm⟩
-        · simp [parseDate, hs, hj, hv] at h
+        · simp [parseDate, hybridDays, hs, hj, hv] at h
 
 /-- FR-009-009: proof of `Hdb.Spec.parseDateOnlyRendered`. -/
 theorem parseDateOnlyRendered : Hdb.Spec.parseDateOnlyRendered := by

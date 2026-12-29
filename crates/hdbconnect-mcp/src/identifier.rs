@@ -10,12 +10,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::Error;
 
-/// HANA limits identifiers to 127 characters.
-const MAX_LENGTH: usize = 127;
+/// HANA limits every name to the length of an identifier.
+const MAX_LENGTH: usize = hdbconnect_arrow::Identifier::MAX_LENGTH;
 
 /// An identifier that is safe to quote into SQL text.
 ///
-/// ASCII letters, digits, `_`, `$` and `#`, not starting with a digit.
+/// The rules are those of [`hdbconnect_arrow::Identifier`]: ASCII letters, digits, `_`, `$` and
+/// `#`, not starting with a digit.
 ///
 /// # Examples
 ///
@@ -27,13 +28,13 @@ const MAX_LENGTH: usize = 127;
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "String", into = "String")]
-pub struct Identifier(String);
+pub struct Identifier(hdbconnect_arrow::Identifier);
 
 impl Identifier {
     /// The identifier as written by the caller.
     #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
+    pub const fn as_str(&self) -> &str {
+        self.0.as_str()
     }
 }
 
@@ -41,34 +42,21 @@ impl TryFrom<String> for Identifier {
     type Error = Error;
 
     fn try_from(name: String) -> Result<Self, Error> {
-        let valid = name.len() <= MAX_LENGTH
-            && name
-                .chars()
-                .next()
-                .is_some_and(|first| !first.is_ascii_digit())
-            && name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '#'));
-        if valid {
-            Ok(Self(name))
-        } else {
-            Err(Error::InvalidName(format!(
-                "'{name}' must be 1-127 characters (a-z, A-Z, 0-9, _, $, #) and not start with a \
-                 digit"
-            )))
-        }
+        hdbconnect_arrow::Identifier::try_from(name)
+            .map(Self)
+            .map_err(|refused| Error::InvalidName(refused.to_string()))
     }
 }
 
 impl From<Identifier> for String {
     fn from(identifier: Identifier) -> Self {
-        identifier.0
+        identifier.0.into()
     }
 }
 
 impl fmt::Display for Identifier {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        self.0.fmt(f)
     }
 }
 
@@ -197,7 +185,7 @@ impl From<CatalogName> for String {
 
 impl From<Identifier> for CatalogName {
     fn from(identifier: Identifier) -> Self {
-        Self(identifier.0)
+        Self(identifier.0.into())
     }
 }
 
@@ -268,21 +256,5 @@ mod tests {
         let spellings = |name: &str| CatalogName::try_from(name.to_string()).unwrap().spellings();
         assert_eq!(spellings("orders"), ["orders", "ORDERS"]);
         assert_eq!(spellings("\"orders\""), ["orders", "orders"]);
-    }
-}
-
-#[cfg(test)]
-mod properties {
-    use proptest::prelude::*;
-
-    use super::*;
-
-    proptest! {
-        #[test]
-        fn accepted_identifiers_cannot_leave_their_quotes(name in any::<String>()) {
-            if let Ok(identifier) = Identifier::try_from(name) {
-                prop_assert!(!identifier.as_str().contains(['"', '\'', ';', ' ', '\n', '-', '/']));
-            }
-        }
     }
 }

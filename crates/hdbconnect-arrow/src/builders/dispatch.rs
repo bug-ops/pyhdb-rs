@@ -19,7 +19,8 @@ use super::string::{
     LargeStringBuilderWrapper, StringBuilderWrapper,
 };
 use super::temporal::{
-    Date32BuilderWrapper, Time64NanosecondBuilderWrapper, TimestampNanosecondBuilderWrapper,
+    Date32BuilderWrapper, Time64NanosecondBuilderWrapper, TimestampMicrosecondBuilderWrapper,
+    TimestampNanosecondBuilderWrapper,
 };
 use crate::Result;
 use crate::traits::builder::HanaCompatibleBuilder;
@@ -29,6 +30,7 @@ use crate::traits::builder::HanaCompatibleBuilder;
 /// Used for schema profile analysis to detect homogeneous schemas
 /// where all columns share the same builder type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum BuilderKind {
     /// `UInt8` builder (HANA TINYINT)
     UInt8,
@@ -64,6 +66,8 @@ pub enum BuilderKind {
     Time64Nanosecond,
     /// `TimestampNanosecond` builder (HANA LONGDATE, SECONDDATE)
     TimestampNanosecond,
+    /// `TimestampMicrosecond` builder (HANA LONGDATE, SECONDDATE)
+    TimestampMicrosecond,
 }
 
 /// Enum-wrapped builder for static dispatch.
@@ -77,6 +81,7 @@ pub enum BuilderKind {
 /// For homogeneous schemas (all columns same type), the match can be hoisted
 /// outside the row loop for monomorphized inner loops.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum BuilderEnum {
     // ═══════════════════════════════════════════════════════════════════════════
     // Inline small variants (primitive and temporal types)
@@ -101,6 +106,8 @@ pub enum BuilderEnum {
     Time64Nanosecond(Time64NanosecondBuilderWrapper),
     /// `TimestampNanosecond` builder variant
     TimestampNanosecond(TimestampNanosecondBuilderWrapper),
+    /// `TimestampMicrosecond` builder variant
+    TimestampMicrosecond(TimestampMicrosecondBuilderWrapper),
 
     // ═══════════════════════════════════════════════════════════════════════════
     // Boxed large variants (string, binary, decimal - larger inner size)
@@ -135,6 +142,7 @@ macro_rules! dispatch {
             BuilderEnum::Date32($b) => $body,
             BuilderEnum::Time64Nanosecond($b) => $body,
             BuilderEnum::TimestampNanosecond($b) => $body,
+            BuilderEnum::TimestampMicrosecond($b) => $body,
             BuilderEnum::Decimal128($b) => $body,
             BuilderEnum::Decimal256($b) => $body,
             BuilderEnum::Utf8($b) => $body,
@@ -161,6 +169,7 @@ impl BuilderEnum {
             Self::Date32(_) => BuilderKind::Date32,
             Self::Time64Nanosecond(_) => BuilderKind::Time64Nanosecond,
             Self::TimestampNanosecond(_) => BuilderKind::TimestampNanosecond,
+            Self::TimestampMicrosecond(_) => BuilderKind::TimestampMicrosecond,
             Self::Decimal128(_) => BuilderKind::Decimal128,
             Self::Decimal256(_) => BuilderKind::Decimal256,
             Self::Utf8(_) => BuilderKind::Utf8,

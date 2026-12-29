@@ -10,7 +10,7 @@ import textwrap
 from pathlib import Path
 
 import pytest
-from pyhdb_rs import CursorHoldability, DecimalRounding, dbapi
+from pyhdb_rs import CursorHoldability, DecimalRounding, TimestampUnit, dbapi
 
 ROOT = Path(__file__).parents[2]
 DOCUMENTS = [ROOT / "README.md", ROOT / "python" / "README.md", ROOT / "examples" / "python"]
@@ -50,7 +50,7 @@ def test_stub_return_types_are_exported(name: str) -> None:
     assert hasattr(importlib.import_module("pyhdb_rs"), name)
 
 
-@pytest.mark.parametrize("runtime", [CursorHoldability, DecimalRounding])
+@pytest.mark.parametrize("runtime", [CursorHoldability, DecimalRounding, TimestampUnit])
 def test_stub_describes_enums_as_the_runtime_classes(runtime: type) -> None:
     stub = ast.parse((ROOT / "python" / "pyhdb_rs" / "_core.pyi").read_text())
     [declared] = [

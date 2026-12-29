@@ -8,3 +8,5 @@ rules:
       - fuzz.yml
       - formal.yml
       - release.yml
+      - security.yml
+      - tool-drift.yml

@@ -12,6 +12,7 @@ use hdbconnect_async::{
     ConnectParamsBuilder, Connection, ConnectionConfiguration, HdbError, IntoConnectParamsBuilder,
 };
 use percent_encoding::percent_decode_str;
+use tracing::Instrument;
 use url::Url;
 
 use crate::trust::ConnectTarget;
@@ -23,6 +24,34 @@ const DISCONNECT_GRACE: Duration = Duration::from_secs(1);
 pub type Pool = managed::Pool<ConnectionManager>;
 /// A session borrowed from the [`Pool`].
 pub type PooledConnection = managed::Object<ConnectionManager>;
+
+/// What a database request does, as named in traces.
+#[derive(Debug, Clone, Copy)]
+pub enum DbOperation {
+    Query,
+    Dml,
+    SetSchema,
+    Prepare,
+    Call,
+    Fetch,
+    Commit,
+    Rollback,
+}
+
+impl DbOperation {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Query => "query",
+            Self::Dml => "dml",
+            Self::SetSchema => "set_schema",
+            Self::Prepare => "prepare",
+            Self::Call => "call",
+            Self::Fetch => "fetch",
+            Self::Commit => "commit",
+            Self::Rollback => "rollback",
+        }
+    }
+}
 
 /// A checked out connection that knows whether it may be reused.
 ///
@@ -54,10 +83,18 @@ impl SessionLease {
     /// Every request that can time out or be cancelled must go through this.
     pub fn run<'a, T: 'a>(
         &'a self,
+        operation: DbOperation,
         request: impl Future<Output = crate::Result<T>> + 'a,
     ) -> impl Future<Output = crate::Result<T>> + 'a {
+        let span = tracing::info_span!(
+            "hana_request",
+            otel.name = operation.name(),
+            otel.kind = "client",
+            db.system.name = "sap.hana",
+            db.operation.name = operation.name(),
+        );
         // Driver futures are tens of kilobytes, hence the box.
-        track(&self.abandoned_request, Box::pin(request))
+        track(&self.abandoned_request, Box::pin(request)).instrument(span)
     }
 
     /// Ask the database for no more than `rows` rows per round trip.

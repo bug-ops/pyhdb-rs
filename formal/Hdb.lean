@@ -7,6 +7,7 @@ import Hdb.Model.DecimalParameter
 import Hdb.Spec.Decimal
 import Hdb.Spec.Temporal
 import Hdb.Spec.DecimalParameter
+import Hdb.Spec.TimestampMicros
 import Hdb.Proofs.Basic
 import Hdb.Proofs.Rescale
 import Hdb.Proofs.Rounding
@@ -16,3 +17,4 @@ import Hdb.Proofs.Digits
 import Hdb.Proofs.Scan
 import Hdb.Proofs.Temporal
 import Hdb.Proofs.DecimalParameter
+import Hdb.Proofs.TimestampMicros

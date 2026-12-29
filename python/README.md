@@ -36,7 +36,7 @@ Async support is built into the package. The `pandas` and `all` extras require P
 
 ### Supported Python versions
 
-Every row installs a prebuilt wheel. No compiler is needed.
+Every row installs a prebuilt wheel. No compiler is needed. Linux wheels exist for glibc 2.28 or later (`manylinux_2_28`) and for musl (`musllinux_1_2`).
 
 | Python | Wheel | Status |
 |--------|-------|--------|
@@ -49,6 +49,18 @@ Every row installs a prebuilt wheel. No compiler is needed.
 **Note:** Free-threaded Python 3.13t is not supported. PyO3 0.30 builds free-threaded extensions for 3.14 and later only, so installing from the source distribution on 3.13t fails at build time.
 
 **Note:** Free-threading support is declared as Beta (`Programming Language :: Python :: Free Threading :: 2 - Beta`). Importing `pyhdb_rs` keeps the GIL disabled. Polars publishes no free-threaded wheel, so `pyhdb_rs[polars]` and `pyhdb_rs[all]` cannot be installed on 3.14t or 3.15t. Use the `pandas` extra or plain PyArrow there.
+
+## Upgrading to 0.8.0
+
+Check these changes if you come from 0.7.0:
+
+- **Linux wheels:** the glibc wheels require glibc 2.28 or later (`manylinux_2_28`). See [Supported Python versions](#supported-python-versions).
+- **Parameter rows:** a row with fewer or more values than the statement has input parameters raises `ProgrammingError`, and nothing is sent. See [Query parameters](#query-parameters).
+- **Pool size:** `ConnectionPoolBuilder.max_size(0)` raises `ProgrammingError`.
+- **URL schemes:** a scheme other than `hdbsql` or `hdbsqls` raises `InterfaceError`. See [Connection URL options](#connection-url-options).
+- **`DataError`:** fetching `24:00:00` and binding a value that cannot be represented raise `DataError`. Update `except` clauses that expect `ValueError`, `OverflowError` or `UnicodeEncodeError`; the original exception is the `__cause__` of the `DataError` for a parameter value.
+
+The [changelog](https://github.com/bug-ops/pyhdb-rs/blob/main/CHANGELOG.md) lists every change.
 
 ## Upgrading to 0.7.0
 
@@ -187,7 +199,13 @@ asyncio.run(main())
 
 ## Query parameters
 
-The async API takes parameters for `execute_arrow`, and its cursor supports `execute` and `executemany`. The async cursor cannot fetch rows, so read query results with `execute_arrow`:
+`execute_arrow` binds the `?` placeholders from `parameters=`, in the sync and the async API:
+
+```python
+reader = conn.execute_arrow("SELECT * FROM SALES_ORDERS WHERE CUSTOMER_ID = ?", parameters=[1001])
+```
+
+The async cursor supports `execute` and `executemany` but cannot fetch rows, so read query results with `execute_arrow`:
 
 ```python
 async with pool.acquire() as conn:
@@ -198,6 +216,15 @@ async with pool.acquire() as conn:
 ```
 
 Parameterized statements are prepared once and cached per connection (16 by default). Change the size with `ConnectionConfig(max_cached_statements=...)`; `0` disables the cache. Integers must fit in 64 bits, otherwise `DataError` is raised.
+
+A row holds one value for each input parameter. A shorter or longer row raises `ProgrammingError` with both counts, and nothing is sent.
+
+NumPy and pandas values:
+
+- An object with `__index__`, such as `numpy.int64`, binds like an `int`, and `numpy.float32` like a `float`.
+- The nanoseconds of a `pandas.Timestamp` are kept to 100 ns; a finer value raises `DataError`. `pandas.NaT` binds `NULL`.
+- `numpy.datetime64` raises `DataError`. Convert it with `.item()` (second to microsecond units) or to `pandas.Timestamp`.
+- An `OverflowError`, `ValueError` or `UnicodeEncodeError` raised while a value is read becomes a `DataError`, with the original as `__cause__`.
 
 `execute`, `executemany`, `callproc` and `execute_arrow` check numbers against the parameter type:
 
@@ -272,6 +299,8 @@ On an async cursor, write `await cursor.executemany_arrow(sql, data)`.
 hdbsqls://USER:PASSWORD@HOST:39017?db=TENANT&network_group=ha-group
 ```
 
+The scheme is `hdbsql` (plain) or `hdbsqls` (TLS), in any letter case. Any other scheme raises `InterfaceError`.
+
 The same options apply to `connect()` and to the sync, async and pool builders. An unknown or invalid option raises `InterfaceError`.
 
 | Option | Meaning |
@@ -310,13 +339,15 @@ TLS uses `rustls` with the `aws-lc-rs` provider and prefers post-quantum key exc
 
 ## Timeouts
 
+`ConnectionPoolBuilder.max_size(n)` (default 10) needs `n` of at least 1; `0` raises `ProgrammingError`.
+
 `ConnectionPoolBuilder.connection_timeout(seconds)` (default 30) bounds the whole `acquire()`: waiting for a free connection, connecting and resetting. When it expires, `OperationalError` is raised. `0` raises `ProgrammingError`.
 
 For `read_timeout`, `None` or `0` means no timeout (`ConnectionConfig(read_timeout=0).read_timeout` is `None`). Negative, non-finite, too large or sub-nanosecond values raise `ProgrammingError`.
 
 ## Threads
 
-Synchronous calls release the GIL while they wait for HANA, so other Python threads keep running. `pyhdb_rs.threadsafety` is `2`: threads may share the module and connections, but not cursors.
+Synchronous calls release the GIL while they wait for HANA, so other Python threads keep running. `pyhdb_rs.threadsafety` is `2`: threads may share the module and connections, but not cursors. Several threads may read one Arrow stream exported by a reader: the calls are served one at a time, and each batch goes to one thread.
 
 **Rule of thumb:** give each thread its own connection.
 
@@ -377,6 +408,18 @@ df = pl.DataFrame(reader)
 ```
 
 With the default `DecimalRounding.Exact`, a value with more fraction digits than the column scale raises an error. `DecimalRounding.HalfEven` rounds it half to even instead. A value too large for the column is an error in both modes.
+
+`SECONDDATE` and `LONGDATE` columns arrive as Arrow `timestamp[ns]`, which covers 1677-09-21 to 2262-04-11. A value outside that range, such as `9999-12-31`, fails the batch. Choose microseconds to read every year from 1 to 9999:
+
+```python
+from pyhdb_rs import ArrowConfig, TimestampUnit
+
+config = ArrowConfig(timestamp_unit=TimestampUnit.Microsecond)
+reader = conn.execute_arrow("SELECT VALID_TO FROM CONTRACTS", config=config)
+df = pl.DataFrame(reader)
+```
+
+In microsecond mode the seventh fraction digit of a `LONGDATE` is dropped, toward the earlier instant, and a date before 1582-10-15 is read on the Julian calendar, as for `DATE` columns (see [Dates before 1583](#dates-before-1583)).
 
 ## Error handling
 

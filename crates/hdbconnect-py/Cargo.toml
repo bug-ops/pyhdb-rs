@@ -29,7 +29,7 @@ test-utils = ["hdbconnect-arrow/test-utils"]
 
 # Dependencies sorted ALPHABETICALLY
 [dependencies]
-arrow-array = { workspace = true }
+arrow-array = { workspace = true, features = ["ffi"] }
 arrow-buffer = { workspace = true }
 arrow-schema = { workspace = true }
 deadpool = { workspace = true, optional = true, features = ["managed"] }

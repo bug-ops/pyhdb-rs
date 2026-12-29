@@ -207,31 +207,6 @@ mod tests {
     }
 
     #[test]
-    fn test_record_cache_hit_does_not_panic() {
-        record_cache_hit("schema");
-        record_cache_hit("query");
-    }
-
-    #[test]
-    fn test_record_cache_miss_does_not_panic() {
-        record_cache_miss("schema");
-        record_cache_miss("query");
-    }
-
-    #[test]
-    fn test_record_cache_eviction_does_not_panic() {
-        record_cache_eviction("schema");
-        record_cache_eviction("query");
-    }
-
-    #[test]
-    fn test_set_cache_size_does_not_panic() {
-        set_cache_size("schema", 100);
-        set_cache_size("query", 0);
-        set_cache_size("total", u64::MAX);
-    }
-
-    #[test]
     fn test_set_pool_stats_does_not_panic() {
         set_pool_stats(10, 8, 5, 2);
         set_pool_stats(0, 0, 0, 0);

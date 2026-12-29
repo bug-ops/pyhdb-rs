@@ -4,6 +4,7 @@ use thiserror::Error;
 
 /// Cache operation errors
 #[derive(Error, Debug)]
+#[non_exhaustive]
 pub enum CacheError {
     /// The cache backend cannot be reached.
     #[error("Cache connection error: {0}")]

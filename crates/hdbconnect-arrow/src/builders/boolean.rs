@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use arrow_array::ArrayRef;
-use arrow_array::builder::BooleanBuilder;
+use arrow_array::builder::{ArrayBuilder, BooleanBuilder};
 
 use crate::Result;
 use crate::traits::builder::HanaCompatibleBuilder;
@@ -14,7 +14,6 @@ use crate::types::conversion::value_kind;
 #[derive(Debug)]
 pub struct BooleanBuilderWrapper {
     builder: BooleanBuilder,
-    len: usize,
 }
 
 impl BooleanBuilderWrapper {
@@ -23,7 +22,6 @@ impl BooleanBuilderWrapper {
     pub fn new(capacity: usize) -> Self {
         Self {
             builder: BooleanBuilder::with_capacity(capacity),
-            len: 0,
         }
     }
 
@@ -45,28 +43,25 @@ impl HanaCompatibleBuilder for BooleanBuilderWrapper {
                 self.builder.append_value(*b);
             }
             other => {
-                return Err(crate::ArrowConversionError::value_conversion(
-                    "boolean",
-                    format!("expected BOOLEAN, got {}", value_kind(other)),
-                ));
+                return Err(crate::ArrowConversionError::conversion(format!(
+                    "expected BOOLEAN, got {}",
+                    value_kind(other)
+                )));
             }
         }
-        self.len += 1;
         Ok(())
     }
 
     fn append_null(&mut self) {
         self.builder.append_null();
-        self.len += 1;
     }
 
     fn finish(&mut self) -> ArrayRef {
-        self.len = 0;
         Arc::new(self.builder.finish())
     }
 
     fn len(&self) -> usize {
-        self.len
+        ArrayBuilder::len(&self.builder)
     }
 
     fn capacity(&self) -> Option<usize> {

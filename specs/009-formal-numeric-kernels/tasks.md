@@ -90,7 +90,7 @@ graph TD
 **Spec reference**: FR-009-011
 **Acceptance criteria**:
 - [x] `formal/{lean-toolchain,lakefile.toml,lake-manifest.json,.gitignore,Hdb.lean}`; options `autoImplicit=false`, `linter.missingDocs=true`
-- [x] `lean = "4.36.0"` in mise; locks updated; py313/py314 locks byte-identical
+- [x] `lean = "4.36.0"` in mise; locks updated; py313/py314 locks byte-identical (later bumped to 4.37.1)
 - [x] `lake build --wfail` passes on the empty package
 **Dependencies**: none
 **Files**: `formal/*`, `.config/mise/{config.toml,mise.lock}`

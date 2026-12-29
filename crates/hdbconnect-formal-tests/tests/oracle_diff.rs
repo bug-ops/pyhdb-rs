@@ -13,6 +13,7 @@ use hdbconnect_formal_tests::strategy::{
     column, convert_request, decimal_text_edges, driver_encode_request, edge_mantissas,
     fit_fixed_request, fit_floating_request, parse_decimal_request, rescale_request, round_request,
     scale_diff_edges, shortened_request, target_scale, temporal_edges, temporal_request,
+    timestamp_micros_request,
 };
 use hdbconnect_formal_tests::upstream_render::{DAYDATE_RAW_MAX, render_daydate};
 use hdbconnect_formal_tests::wire::{
@@ -81,6 +82,12 @@ proptest! {
     #[test]
     #[ignore = "needs the Lean oracle: run `mise run formal:diff`"]
     fn parse_temporal_matches_oracle(request in temporal_request()) {
+        agree(&request)?;
+    }
+
+    #[test]
+    #[ignore = "needs the Lean oracle: run `mise run formal:diff`"]
+    fn timestamp_micros_matches_oracle(request in timestamp_micros_request()) {
         agree(&request)?;
     }
 
@@ -202,6 +209,14 @@ fn every_temporal_edge_matches_oracle() {
         for text in temporal_edges(kind) {
             check(&Request::ParseTemporal(TemporalInput { kind, text }));
         }
+    }
+}
+
+#[test]
+#[ignore = "needs the Lean oracle: run `mise run formal:diff`"]
+fn every_timestamp_micros_edge_matches_oracle() {
+    for text in temporal_edges(TemporalKind::Datetime) {
+        check(&Request::TimestampMicros(TextInput { text }));
     }
 }
 

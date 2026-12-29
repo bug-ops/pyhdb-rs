@@ -1,13 +1,14 @@
 //! Reading the HANA system views. Every name is bound as a query parameter.
 
 use hdbconnect_async::{HdbValue, Row};
+use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
+use crate::access::SchemaScope;
 use crate::constants::SQL_TRUE;
 use crate::helpers::take_rows;
 use crate::identifier::CatalogName;
-use crate::pool::SessionLease;
-use crate::security::QueryGuard;
+use crate::pool::{DbOperation, SessionLease};
 use crate::types::{
     ColumnInfo, ParameterDirection, ProcedureInfo, ProcedureParameter, RelationKind, TableInfo,
     TableSchema,
@@ -53,7 +54,7 @@ const PROCEDURE_PARAMETERS: &str = "SELECT PARAMETER_NAME, POSITION, DATA_TYPE_N
 /// Catalog queries over one session.
 pub struct Catalog<'a> {
     pub conn: &'a SessionLease,
-    pub guard: &'a QueryGuard,
+    pub scope: SchemaScope<'a>,
 }
 
 impl Catalog<'_> {
@@ -69,7 +70,9 @@ impl Catalog<'_> {
             };
             take_rows(result_set, max).await
         };
-        self.conn.run(self.guard.execute(request)).await
+        self.conn
+            .run(DbOperation::Query, self.scope.server.execute(request))
+            .await
     }
 
     async fn typed<T: DeserializeOwned>(
@@ -86,15 +89,23 @@ impl Catalog<'_> {
     }
 
     /// The schema a call refers to: the requested one, spelled as it exists, or the
-    /// session's current schema. Fails if the schema filter denies it.
+    /// caller's own. Fails if the scope does not include it.
     pub async fn schema(&self, requested: Option<&CatalogName>) -> Result<String> {
         let schema = if let Some(name) = requested {
             self.existing_schema(name).await?
         } else {
-            self.current_schema().await?
+            self.own_schema().await?
         };
-        self.guard.validate_schema(&schema)?;
+        self.scope.validate(&schema)?;
         Ok(schema)
+    }
+
+    /// The schema of a call that names none.
+    async fn own_schema(&self) -> Result<String> {
+        match self.scope.tenant {
+            Some(tenant) => Ok(tenant.as_str().to_string()),
+            None => self.current_schema().await,
+        }
     }
 
     async fn existing_schema(&self, name: &CatalogName) -> Result<String> {
@@ -125,8 +136,7 @@ impl Catalog<'_> {
 
     pub async fn relations(&self, schema: &str, max: usize) -> Result<Vec<TableInfo>> {
         let params = vec![schema.to_string(), schema.to_string()];
-        // The driver cannot deserialize into an enum.
-        let rows: Vec<(String, String, String)> = self.typed(RELATIONS, params, max).await?;
+        let rows: Vec<RelationRow> = self.typed(RELATIONS, params, max).await?;
         Ok(rows.into_iter().map(table_info).collect())
     }
 
@@ -139,8 +149,8 @@ impl Catalog<'_> {
         let schemas = if let Some(schema) = requested_schema {
             schema.spellings()
         } else {
-            let current = self.current_schema().await?;
-            [current.clone(), current]
+            let own = self.own_schema().await?;
+            [own.clone(), own]
         };
         let names = name.spellings();
         let key = [&schemas[..], &names[..]].concat();
@@ -152,7 +162,7 @@ impl Catalog<'_> {
                 schema: schemas[0].clone(),
                 name: name.to_string(),
             })?;
-        self.guard.validate_schema(&schema)?;
+        self.scope.validate(&schema)?;
 
         let columns = columns_of(rows, &schema, &table);
         Ok(TableSchema {
@@ -194,7 +204,7 @@ impl Catalog<'_> {
                 schema,
                 name: name.to_string(),
             })?;
-        self.guard.validate_schema(&target_schema)?;
+        self.scope.validate(&target_schema)?;
         Ok((target_schema, target))
     }
 
@@ -234,74 +244,107 @@ impl Catalog<'_> {
     }
 }
 
-/// Schema, relation, column, data type, nullability and position.
-type ColumnRow = (String, String, String, String, String, i32);
+// The driver fills a row by column name, needs a field for every column and cannot
+// deserialize into an enum.
 
-/// Owner and name of a synonym, then schema and name of what it stands for.
-type SynonymRow = (String, String, String, String);
+#[derive(Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+struct RelationRow {
+    name: String,
+    kind: String,
+    table_type: String,
+}
 
-/// Name, schema, type and whether it is read-only.
-type ProcedureRow = (String, String, String, String);
+#[derive(Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+struct ColumnRow {
+    schema_name: String,
+    table_name: String,
+    column_name: String,
+    data_type_name: String,
+    is_nullable: String,
+    #[expect(dead_code, reason = "selected to order the union")]
+    position: i32,
+}
 
-/// Name, position, data type, direction, length, precision, scale and default.
-type ParameterRow = (
-    String,
-    u32,
-    String,
-    String,
-    Option<i64>,
-    Option<i64>,
-    Option<i64>,
-    String,
-);
+/// A synonym and what it stands for.
+#[derive(Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+struct SynonymRow {
+    schema_name: String,
+    synonym_name: String,
+    object_schema: String,
+    object_name: String,
+}
 
-fn table_info((name, kind, table_type): (String, String, String)) -> TableInfo {
+#[derive(Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+struct ProcedureRow {
+    procedure_name: String,
+    schema_name: String,
+    procedure_type: String,
+    is_read_only: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+struct ParameterRow {
+    parameter_name: String,
+    position: u32,
+    data_type_name: String,
+    parameter_type: String,
+    length: Option<i64>,
+    precision: Option<i64>,
+    scale: Option<i64>,
+    has_default_value: String,
+}
+
+fn table_info(row: RelationRow) -> TableInfo {
     TableInfo {
-        name,
-        kind: if kind == "VIEW" {
+        name: row.name,
+        kind: if row.kind == "VIEW" {
             RelationKind::View
         } else {
             RelationKind::Table
         },
-        table_type,
+        table_type: row.table_type,
     }
 }
 
 fn columns_of(rows: Vec<ColumnRow>, schema: &str, table: &str) -> Vec<ColumnInfo> {
     rows.into_iter()
-        .filter(|row| row.0 == schema && row.1 == table)
-        .map(|(_, _, name, data_type, nullable, _)| ColumnInfo {
-            name,
-            data_type,
-            nullable: nullable == SQL_TRUE,
+        .filter(|row| row.schema_name == schema && row.table_name == table)
+        .map(|row| ColumnInfo {
+            name: row.column_name,
+            data_type: row.data_type_name,
+            nullable: row.is_nullable == SQL_TRUE,
         })
         .collect()
 }
 
-fn procedure_info((name, schema, procedure_type, read_only): ProcedureRow) -> ProcedureInfo {
+fn procedure_info(row: ProcedureRow) -> ProcedureInfo {
     ProcedureInfo {
-        name,
-        schema,
-        procedure_type,
-        is_read_only: read_only == SQL_TRUE,
+        name: row.procedure_name,
+        schema: row.schema_name,
+        procedure_type: row.procedure_type,
+        is_read_only: row.is_read_only == SQL_TRUE,
     }
 }
 
 fn procedure_parameter(row: ParameterRow) -> Result<ProcedureParameter> {
-    let (name, position, data_type, direction, length, precision, scale, default) = row;
     let positive =
         |value: Option<i64>| value.and_then(|v| u32::try_from(v).ok()).filter(|v| *v > 0);
-    let direction = ParameterDirection::from_hana_str(&direction)
-        .ok_or(Error::UnknownParameterDirection(direction))?;
+    let direction = ParameterDirection::from_hana_str(&row.parameter_type)
+        .ok_or(Error::UnknownParameterDirection(row.parameter_type))?;
     Ok(ProcedureParameter {
-        name,
-        position,
-        data_type,
+        name: row.parameter_name,
+        position: row.position,
+        data_type: row.data_type_name,
         direction,
-        length: positive(length),
-        precision: positive(precision),
-        scale: positive(scale),
-        has_default: default == SQL_TRUE,
+        length: positive(row.length),
+        precision: positive(row.precision),
+        scale: positive(row.scale),
+        has_default: row.has_default_value == SQL_TRUE,
     })
 }
 
@@ -314,8 +357,12 @@ fn synonym_target(
     owners
         .iter()
         .flat_map(|owner| names.iter().map(move |name| (*owner, name)))
-        .find_map(|(owner, name)| synonyms.iter().find(|s| s.0 == owner && s.1 == *name))
-        .map(|s| (s.2.clone(), s.3.clone()))
+        .find_map(|(owner, name)| {
+            synonyms
+                .iter()
+                .find(|s| s.schema_name == owner && s.synonym_name == *name)
+        })
+        .map(|s| (s.object_schema.clone(), s.object_name.clone()))
 }
 
 /// The relation among `rows` that matches the spellings most exactly.
@@ -327,7 +374,10 @@ fn best_match(
     schemas
         .iter()
         .flat_map(|schema| names.iter().map(move |name| (schema, name)))
-        .find(|(schema, name)| rows.iter().any(|r| r.0 == **schema && r.1 == **name))
+        .find(|(schema, name)| {
+            rows.iter()
+                .any(|r| r.schema_name == **schema && r.table_name == **name)
+        })
         .map(|(schema, name)| (schema.clone(), name.clone()))
 }
 
@@ -338,21 +388,27 @@ mod tests {
     use super::*;
 
     fn row(schema: &str, name: &str) -> ColumnRow {
-        let owned = str::to_string;
-        (
-            owned(schema),
-            owned(name),
-            owned("ID"),
-            owned("INTEGER"),
-            owned("TRUE"),
-            1,
-        )
+        ColumnRow {
+            schema_name: schema.to_owned(),
+            table_name: name.to_owned(),
+            column_name: "ID".to_owned(),
+            data_type_name: "INTEGER".to_owned(),
+            is_nullable: "TRUE".to_owned(),
+            position: 1,
+        }
     }
 
     #[test]
     fn catalog_rows_are_mapped() {
         let owned = str::to_string;
-        let kind = |kind: &str| table_info((owned("A"), owned(kind), owned("ROW"))).kind;
+        let kind = |kind: &str| {
+            table_info(RelationRow {
+                name: owned("A"),
+                kind: owned(kind),
+                table_type: owned("ROW"),
+            })
+            .kind
+        };
         assert_matches!(kind("VIEW"), RelationKind::View);
         assert_matches!(kind("TABLE"), RelationKind::Table);
 
@@ -362,21 +418,27 @@ mod tests {
         assert!(columns[0].nullable);
 
         let procedure = |flag: &str| {
-            procedure_info((owned("P"), owned("S"), owned("SQL"), owned(flag))).is_read_only
+            procedure_info(ProcedureRow {
+                procedure_name: owned("P"),
+                schema_name: owned("S"),
+                procedure_type: owned("SQL"),
+                is_read_only: owned(flag),
+            })
+            .is_read_only
         };
         assert!(procedure("TRUE"));
         assert!(!procedure("FALSE"));
 
-        let parameter = procedure_parameter((
-            owned("P"),
-            1,
-            owned("DECIMAL"),
-            owned("IN"),
-            Some(0),
-            Some(10),
-            None,
-            owned("TRUE"),
-        ))
+        let parameter = procedure_parameter(ParameterRow {
+            parameter_name: owned("P"),
+            position: 1,
+            data_type_name: owned("DECIMAL"),
+            parameter_type: owned("IN"),
+            length: Some(0),
+            precision: Some(10),
+            scale: None,
+            has_default_value: owned("TRUE"),
+        })
         .unwrap();
         assert_eq!(
             (parameter.length, parameter.precision, parameter.scale),
@@ -394,9 +456,11 @@ mod tests {
 
     #[test]
     fn synonyms_are_selected_by_owner_then_spelling() {
-        let synonym = |owner: &str, name: &str, target: &str| {
-            let owned = str::to_string;
-            (owned(owner), owned(name), owned("T"), owned(target))
+        let synonym = |owner: &str, name: &str, target: &str| SynonymRow {
+            schema_name: owner.to_owned(),
+            synonym_name: name.to_owned(),
+            object_schema: "T".to_owned(),
+            object_name: target.to_owned(),
         };
         let synonyms = [
             synonym("PUBLIC", "p", "PUBLIC_WRITTEN"),

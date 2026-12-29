@@ -18,7 +18,7 @@ related:
 > [!info] Metadata
 > **Baseline**: version 0.6.0, commit e4f1339
 > **Nature**: requirements state intended behavior. Implementation status is not asserted except where section 7 lists a gap.
-> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA. The backlog sweep delta (`changes/archive/2026-12-07-p0-p3-backlog-sweep.md`) is applied with the same level of evidence. The number and ML-DSA delta (`changes/archive/2026-12-08-issue-392-numbers-and-pqc.md`) is verified by unit tests and, for FR-014, the stand-in; ML-DSA tokens are tested through `JwtValidator` only. The authentication hardening delta (`changes/archive/2026-12-21-auth-hardening.md`, shipped in 0.7.0) is verified by unit tests; the empty-token refusal also by a probe of the built binary.
+> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA. The backlog sweep delta (`changes/archive/2026-12-07-p0-p3-backlog-sweep.md`) is applied with the same level of evidence. The number and ML-DSA delta (`changes/archive/2026-12-08-issue-392-numbers-and-pqc.md`) is verified by unit tests and, for FR-014, the stand-in; ML-DSA tokens are tested through `JwtValidator` only. The authentication hardening delta (`changes/archive/2026-12-21-auth-hardening.md`, shipped in 0.7.0) is verified by unit tests; the empty-token refusal also by a probe of the built binary. The server hardening changes of the 0.8.0 backlog sweep (FR-001, FR-003, FR-005 to FR-007, FR-009, FR-012, FR-015, FR-016, FR-018) are verified by unit tests and the stand-in; JWT authentication against a loopback identity provider only.
 
 ## 1. Overview
 
@@ -50,17 +50,19 @@ THEN it serves HTTP and answers /health
 
 THE SYSTEM SHALL resolve configuration with the precedence: command-line flag, environment variable, configuration file, built-in default. An unset flag SHALL NOT override a lower layer. The schema filter mode and schema list are resolved separately by the same precedence, a blank value counting as unset. IF schemas are given without a mode, or mode `whitelist` or `blacklist` without schemas, THEN THE SYSTEM SHALL refuse to start. `HANA_USER` and `HANA_PASSWORD` apply to every URL source, except for a credential part already present in `--url`. `--verbose` wins over `RUST_LOG`.
 
+The `[dml]`, `[procedure]`, `[auth]` and `[http]` sections and the `[transport]` keys `mode` and `http_host` are read only from a file named with `--config`, the user file or `/etc`; in the implicit working-directory file they are a startup error that names the section or key and `--config`. A working-directory `hdbconnect-mcp.toml` is not loaded, and the server stops and names `--config`, while a later standard file has an `[auth]` table or cannot be read as TOML. A configuration error shows path, line, column and kind of problem, never file content.
+
 **Priority**: must
 
 ### FR-002
 
-IF a configuration value is invalid or unknown THEN THE SYSTEM SHALL refuse to start with an error naming it.
+IF a configuration value or a key of a configuration file is invalid or unknown THEN THE SYSTEM SHALL refuse to start with an error naming it. Row, result-set and affected-row limits are positive.
 
 **Priority**: must
 
 ### FR-003
 
-THE SYSTEM SHALL support stdio (default) and, with feature `http`, streamable HTTP at `/mcp` with `/health`, configurable bind address (default 127.0.0.1:8080) and CORS origin.
+THE SYSTEM SHALL support stdio (default) and, with feature `http`, streamable HTTP at `/mcp` with `/health`, configurable bind address (default 127.0.0.1:8080) and CORS origin. `/health` needs no credentials and returns `status` and `version`; `/metrics` and `/mcp` are behind authentication. CORS allows GET, POST and DELETE with the MCP request headers and exposes `Mcp-Session-Id`; an invalid origin is a configuration error. A request header must arrive within 10 s. At most 512 connections are served; above that `/health` still answers and other requests get 503 with `Connection: close` (at most 32 such connections). At most 256 sessions exist, and with JWT authentication at most 32 per subject; an `initialize` above a limit gets 503 with `Retry-After`. A slot is reserved before the session is created and freed when creation fails, is cancelled or the session ends.
 
 **Priority**: must
 
@@ -74,17 +76,26 @@ WHEN the HTTP transport is exposed on a network THE SYSTEM SHALL accept requests
 
 WHEN SIGINT or SIGTERM arrives THE SYSTEM SHALL stop accepting requests, finish or cancel in-flight work within a bound, and exit. In-flight tool calls get 10 s and are answered; calls still running then, and new calls, receive a shutting-down error. Exit can follow the signal by about 11 s, so a supervisor's stop timeout must be longer.
 
+WHEN a client cancels a tool call THE SYSTEM SHALL end it and discard a connection with a running statement or open transaction. A commit that has started is not interrupted. A commit whose outcome cannot be established is logged as unknown. A driver panic during a call is answered with an internal error without the panic text, and the session is discarded.
+
 **Priority**: must
 
 ### FR-006
 
-THE SYSTEM SHALL authenticate and authorize every network request according to the configured policy before it reaches a tool or administrative endpoint. With feature `auth` the policy covers JWT/OIDC validation, tenant mapping and role-based permissions.
+THE SYSTEM SHALL authenticate and authorize every network request according to the configured policy before it reaches a tool or administrative endpoint. With features `auth` and `http` the server binary validates JWT/OIDC tokens, maps tenants and applies roles.
+
+- **Startup**: an `[auth]` table or any environment variable whose name starts with `MCP_AUTH_`, whatever its value, selects JWT mode. A blank value counts as missing. The server does not start unless the configuration is complete: `issuer`, `audience`, `roles_claim` and at least one role name, no unknown key, no static bearer token, HTTP transport, and a successful discovery and first key fetch.
+- **Tenants**: `tenant_claim` needs a schema prefix, a suffix, an `[auth.tenants]` table (exclusive with prefix and suffix) or a schema whitelist. The tenant schema is compared exactly. A caller who names no schema gets the tenant schema.
+- **Requests**: a missing or invalid token gets 401, unavailable keys 503, a caller without a configured role or with an unknown or refused tenant 403, and a session of another issuer or subject 404.
+- **Permissions**: read < execute < write. `ping` and the list and describe tools need read; `call_procedure` needs execute; `execute_dml` needs write; `execute_sql` needs read for a statement proven to be a plain query and write otherwise. Tenant-bound callers get neither `execute_sql` nor `execute_dml`, and `call_procedure` only for procedures of the tenant schema, synonym targets included.
+- **Confirmations**: a configured confirmation is always asked and `force` does not replace it. A client that cannot be asked gets an error that names the setting.
+- **Procedure sessions**: WHEN a `CALL` was sent THE SYSTEM SHALL discard the database session after it, in every access mode.
 
 **Priority**: must
 
 ### FR-007
 
-WHERE feature `cache` is enabled and configured THE SYSTEM SHALL cache metadata and query results with separate lifetimes, size bounds, and keys that isolate callers and policies. Enabling the cache SHALL require one documented setting; the backend defaults to memory.
+WHERE feature `cache` is enabled and configured THE SYSTEM SHALL cache metadata and query results with separate lifetimes, size bounds, and keys that isolate callers and policies. Enabling the cache SHALL require one documented setting; the backend defaults to memory. Keys and values together stay within `cache.max_total_bytes` (default 64 MiB); a larger value is not stored. Expired entries are evicted first, then the least recently used. Logs of cache keys carry no SQL. With JWT authentication the key scope includes subject, permission and tenant schema.
 
 **Priority**: should
 
@@ -96,7 +107,7 @@ WHERE feature `metrics` is enabled THE SYSTEM SHALL export Prometheus request, q
 
 ### FR-009
 
-WHERE feature `telemetry` is enabled THE SYSTEM SHALL export traces over OTLP to `http` and `https` endpoints.
+WHERE feature `telemetry` is enabled THE SYSTEM SHALL export traces over OTLP to `http` and `https` endpoints: one span per tool call with tool name and outcome, with child spans for the pool wait and the HANA request, without SQL text, parameters or subject. Log events are not exported and stay on stderr.
 
 **Priority**: should
 
@@ -108,7 +119,7 @@ THE SYSTEM SHALL write logs to stderr, optionally as JSON, keeping stdout for th
 
 ### FR-012
 
-THE SYSTEM SHALL ship a Dockerfile, Kubernetes manifests and a systemd unit that build with the workspace MSRV and start a reachable server.
+THE SYSTEM SHALL ship a Dockerfile, Kubernetes manifests and a systemd unit that build with the workspace MSRV and start a reachable server. The image is built with features `http,telemetry,metrics,auth`; release archives include `http` and `auth`. Linux binaries require glibc 2.28 or later.
 
 **Priority**: must
 
@@ -126,7 +137,7 @@ WHEN a request holds a JSON number that cannot be parsed without changing its va
 
 ### FR-015
 
-WHERE feature `auth` is enabled THE SYSTEM SHALL verify JWT signatures with ML-DSA-44, ML-DSA-65 and ML-DSA-87 (JWK `kty: AKP`) in addition to the classical algorithms, applying the same claim rules to both: an issuer equal to the configured identifier as an exact string (a trailing slash counts), unexpired `exp`, `nbf` not further ahead than the clock skew, and, when an audience is configured, a matching `aud` that must be present. A JWKS key whose `use` is present and is not `sig` is ignored, as is an unusable `AKP` key, including one carrying private key material. An ML-DSA token longer than 16 KiB is rejected. A key that cannot be used (malformed RSA or EC key, unsupported algorithm or curve) is skipped and never fails the refresh. The JWKS is fetched again after its lifetime, and once for a token whose `kid` the cache does not hold, so a rotated key is accepted without waiting; every fetch, whichever its cause, passes one gate that allows at most one fetch per 60 seconds across all callers, failures included, so an unreachable identity provider is not hit by every request. A token without `kid` never causes a fetch. When the fetch after the lifetime fails, the stale keys stay in use (an empty cache returns the error).
+WHERE feature `auth` is enabled THE SYSTEM SHALL verify JWT signatures with ML-DSA-44, ML-DSA-65 and ML-DSA-87 (JWK `kty: AKP`) in addition to the classical algorithms, applying the same claim rules to both: an issuer equal to the configured identifier as an exact string (a trailing slash counts), unexpired `exp`, `nbf` not further ahead than the clock skew, and, when an audience is configured, a matching `aud` that must be present. A JWKS key whose `use` is present and is not `sig` is ignored, as is an unusable `AKP` key, including one carrying private key material. An ML-DSA token longer than 16 KiB is rejected. A key that cannot be used (malformed RSA or EC key, unsupported algorithm or curve) is skipped and never fails the refresh. Keys younger than their lifetime (1 h) are used directly; up to twice the lifetime they are used at once while one refresh runs in the background; older keys are not used, and the request waits for a refresh or gets 503. A token whose `kid` the cache does not hold causes a fetch, so a rotated key is accepted without waiting; every fetch, whichever its cause, passes one gate that allows at most one fetch per 60 seconds across all callers, failures included, so an unreachable identity provider is not hit by every request. A token without `kid` never causes a fetch. A fetch that the gate suppresses does not count as successful. Discovery and JWKS requests use `https` except on loopback, follow no redirects, check the status, read at most 1 MiB and time out after 10 s.
 
 **Priority**: must
 
@@ -134,11 +145,19 @@ WHERE feature `auth` is enabled THE SYSTEM SHALL verify JWT signatures with ML-D
 
 WHERE the HTTP transport is configured with `MCP_HTTP_BEARER_TOKEN` THE SYSTEM SHALL require `Authorization: Bearer <token>` with exactly that value, compared in constant time. IF the value is empty, blank, padded with whitespace, not printable ASCII or not valid Unicode THEN THE SYSTEM SHALL refuse to start with an error that names the variable and never prints the value. An unset variable means no bearer authentication.
 
+`MCP_HTTP_BEARER_TOKEN_FILE` and `HANA_PASSWORD_FILE` name a file that holds the value, with one trailing line break removed. IF both the value and the file variant are set, or the file is unreadable or empty, THEN THE SYSTEM SHALL refuse to start. The bearer token is not a configuration file key.
+
 **Priority**: must
 
 ### FR-017
 
 WHERE feature `auth` is enabled THE SYSTEM SHALL let a library user restrict token signatures with `SignaturePolicy`, on `JwtConfig` and on `OidcConfig`: `AnySupported` (default) or `QuantumResistantOnly`, which accepts ML-DSA and HMAC (HS256/384/512) and refuses RS*, PS*, ES* and EdDSA before any key is looked up. With `http` also enabled, `jwt_auth_middleware` SHALL be mountable with axum `from_fn_with_state`.
+
+**Priority**: must
+
+### FR-018
+
+WHEN tool results are read THE SYSTEM SHALL fetch and convert rows one by one and keep the retained JSON of a response within 8 MiB, procedure result sets included, marking a stopped read `truncated`.
 
 **Priority**: must
 
@@ -150,13 +169,14 @@ WHERE feature `auth` is enabled THE SYSTEM SHALL let a library user restrict tok
 
 | Group | Environment variables (defaults) |
 |-------|----------------------------------|
-| Database | `HANA_URL`, `HANA_USER`, `HANA_PASSWORD`, `HANA_POOL_SIZE` (4) |
+| Database | `HANA_URL`, `HANA_USER`, `HANA_PASSWORD`, `HANA_PASSWORD_FILE`, `HANA_POOL_SIZE` (4) |
 | Limits | `MCP_READ_ONLY` (true), `MCP_ROW_LIMIT` (10000), `MCP_QUERY_TIMEOUT_SECS` (30) |
 | Schema policy | `MCP_SCHEMA_FILTER_MODE` (none), `MCP_SCHEMA_FILTER_SCHEMAS` |
 | DML | `HANA_ALLOW_DML` (false), `HANA_DML_CONFIRM` (true), `HANA_DML_MAX_ROWS` (1000), `HANA_DML_REQUIRE_WHERE` (true), `HANA_DML_OPERATIONS` (all) |
 | Procedures | `HANA_ALLOW_PROCEDURES` (false), `HANA_PROCEDURE_CONFIRM` (true), `HANA_PROCEDURE_MAX_RESULT_SETS` (10), `HANA_PROCEDURE_MAX_ROWS` (1000) |
-| Transport | `MCP_TRANSPORT` (stdio), `MCP_HTTP_HOST`, `MCP_HTTP_PORT`, `MCP_CORS_ORIGIN`, `MCP_HTTP_BEARER_TOKEN`, `MCP_HTTP_ALLOWED_HOSTS` |
+| Transport | `MCP_TRANSPORT` (stdio), `MCP_HTTP_HOST`, `MCP_HTTP_PORT`, `MCP_CORS_ORIGIN`, `MCP_HTTP_BEARER_TOKEN`, `MCP_HTTP_BEARER_TOKEN_FILE`, `MCP_HTTP_ALLOWED_HOSTS` |
 | Cache | `MCP_CACHE_ENABLED` (false), `MCP_CACHE_BACKEND`, `MCP_CACHE_DEFAULT_TTL_SECS` (300), `MCP_CACHE_SCHEMA_TTL_SECS` (3600), `MCP_CACHE_QUERY_TTL_SECS` (60), `MCP_CACHE_MAX_ENTRIES` (10000), `MCP_CACHE_MAX_VALUE_SIZE` (1 MiB) |
+| Authentication | `MCP_AUTH_<KEY>` for `issuer`, `audience`, `jwks_uri`, `clock_skew_secs` (at most 300), `signature_policy`, `tenant_claim`, `tenant_schema_prefix`, `tenant_schema_suffix`, `roles_claim`, `read_role`, `execute_role`, `write_role`; `[auth.tenants]` in a file only |
 | Observability | `RUST_LOG`, `MCP_JSON_LOGS`, `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_SERVICE_NAME` |
 
 Features: `auth`, `cache`, `http`, `metrics`, `telemetry`; all off by default.
@@ -176,9 +196,9 @@ Features: `auth`, `cache`, `http`, `metrics`, `telemetry`; all off by default.
 | SAP HANA server certificates are verified only with classical signatures | NFR-SEC-002 | server support unverified; ML-DSA chain tested against a test server only | #397 |
 | Post-quantum key exchange with HANA is unverified | FR-013 | no live HANA | #353 |
 | The raw message number check is a local workaround for the protocol library | FR-014 (workaround) | canary test on the library behavior | #439 |
-| Classical token signatures are accepted by default and identity provider TLS may fall back to classical key exchange | FR-013, FR-017, [[constitution]] V | code reading | #422 |
-| The library's `AuthMode::BearerToken` accepts an empty or blank token string | FR-006 | code reading | #447 |
-| The server binary does not validate JWT or OIDC tokens, map tenants or apply roles, even with feature `auth`: they are library API only, and the binary compares the static token | FR-006 | code reading, `hdbconnect-mcp` README | none filed |
+| Classical token signatures are accepted by default, the HTTP transport leaves TLS to a proxy, and identity provider TLS may fall back to classical key exchange | FR-006, FR-013, FR-017, [[constitution]] V | code reading | #422 |
+| An open event stream outlives the expiry of its token; new requests are checked | FR-006 | design | none filed |
+| Credential file delivery through systemd is not verified | FR-012 | container test inconclusive | #546 |
 
 ## 8. Success Criteria
 

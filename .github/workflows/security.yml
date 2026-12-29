@@ -29,6 +29,22 @@ jobs:
       - name: Check advisories and licenses
         run: cargo deny check
 
+  lockfile-audit:
+    name: Audit fuzz and Python lockfiles
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-mise
+        with:
+          install-args: cargo-deny python uv
+      - name: Audit fuzz/Cargo.lock and python/uv.lock
+        run: mise run audit:lockfiles
+        env:
+          MISE_TASK_RUN_AUTO_INSTALL: "false"
+
   dependency-review:
     name: Dependency Review
     runs-on: ubuntu-latest

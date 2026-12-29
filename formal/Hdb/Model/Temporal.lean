@@ -4,8 +4,8 @@ import Hdb.Model.Calendar
 # Strict temporal parsers
 
 Mirror of `parse_date`, `parse_time` and `parse_datetime` in
-`hdbconnect-arrow/src/kernels/temporal.rs`. `parseDate` reads a label of HANA's hybrid calendar;
-`parseDatetime` stays proleptic Gregorian (every pre-1582 timestamp is out of `i64` nanoseconds
+`hdbconnect-arrow/src/kernels/temporal.rs`. `parseDate` and `parseDatetimeLabel` read a label of HANA's
+hybrid calendar; `parseDatetime` stays proleptic Gregorian (every pre-1582 timestamp is out of `i64` nanoseconds
 anyway). The grammar is the `Display` language of hdbconnect
 0.33: `DDDD-DD-DD`, `DD:DD:DD`, `<date>T<time>` and `<date>T<time>.DDDDDDD` with ASCII digits
 only. The check order is: whole shape (`malformed`), date (`invalidDate`), time (`invalidTime`),
@@ -75,24 +75,27 @@ def scanDatetime (cs : List Char) : Option ((Nat × Nat × Nat) × (Nat × Nat �
 /-- Nanoseconds per second. -/
 def nanosPerSecond : Int := 1000000000
 
-/-- Parses a date label of HANA's hybrid calendar into days since 1970-01-01 of the proleptic
-Gregorian calendar: Julian up to 1582-10-04, Gregorian from 1582-10-15, the ten days between are
+/-- The days since 1970-01-01 of the proleptic Gregorian calendar of a date label of HANA's hybrid
+calendar: Julian up to 1582-10-04, Gregorian from 1582-10-15, the ten days between are
 `invalidDate`. A label before 0001-01-01 of that calendar (0001-01-01 and 0001-01-02) reads as
 `minDay`, so an accepted result lies in `minDay` to `maxDay`. -/
+def hybridDays (y m d : Nat) : Except TemporalError Int :=
+  if isJulianLabel y m d then
+    if 1 ≤ y ∧ 1 ≤ m ∧ m ≤ 12 ∧ 1 ≤ d ∧ d ≤ julianMonthLen y m then
+      .ok (max minDay (daysFromJulian y m d))
+    else .error .invalidDate
+  else if isGapLabel y m d then .error .invalidDate
+  else
+    match CivilDate.ofNat? y m d with
+    | none => .error .invalidDate
+    | some date => match daysFromCivil date with
+      | some days => .ok days
+      | none => .error .outOfRange
+
+/-- Parses a date label `YYYY-MM-DD` into the days `hybridDays` gives it. -/
 def parseDate (cs : List Char) : Except TemporalError Int :=
   match scanDate cs with
-  | some ((y, m, d), []) =>
-    if isJulianLabel y m d then
-      if 1 ≤ y ∧ 1 ≤ m ∧ m ≤ 12 ∧ 1 ≤ d ∧ d ≤ julianMonthLen y m then
-        .ok (max minDay (daysFromJulian y m d))
-      else .error .invalidDate
-    else if isGapLabel y m d then .error .invalidDate
-    else
-      match CivilDate.ofNat? y m d with
-      | none => .error .invalidDate
-      | some date => match daysFromCivil date with
-        | some days => .ok days
-        | none => .error .outOfRange
+  | some ((y, m, d), []) => hybridDays y m d
   | _ => .error .malformed
 
 /-- Parses a time into nanoseconds since midnight. -/
@@ -121,5 +124,28 @@ def parseDatetime (cs : List Char) : Except TemporalError Int :=
           let ns := days * 86400 * nanosPerSecond + t.seconds * nanosPerSecond
             + (f.getD 0 : Nat) * 100
           if fitsBits 64 ns then .ok ns else .error .outOfRange
+
+/-- Mirror of `parse_datetime_label`: the days of the date label on the hybrid calendar and the
+nanoseconds since midnight. -/
+def parseDatetimeLabel (cs : List Char) : Except TemporalError (Int × Int) :=
+  match scanDatetime cs with
+  | none => .error .malformed
+  | some ((y, m, d), (h, mi, s), f) =>
+    match hybridDays y m d with
+    | .error e => .error e
+    | .ok days =>
+      match TimeOfDay.ofNat? h mi s with
+      | none => .error .invalidTime
+      | some t => .ok (days, t.seconds * nanosPerSecond + (f.getD 0 : Nat) * 100)
+
+/-- Parses a `SECONDDATE` or `LONGDATE` label into microseconds since 1970-01-01T00:00:00,
+dropping the seventh fraction digit. The day is read by `parseDatetimeLabel`; the time of day is
+never negative, so the division rounds toward the earlier instant also before 1970. -/
+def parseTimestampMicros (cs : List Char) : Except TemporalError Int :=
+  match parseDatetimeLabel cs with
+  | .error e => .error e
+  | .ok (days, nanos) =>
+    let us := days * 86400 * 1000000 + nanos / 1000
+    if fitsBits 64 us then .ok us else .error .outOfRange
 
 end Hdb.Model

@@ -36,18 +36,8 @@ pub trait HanaCompatibleBuilder: Sealed + Send {
 
     /// Finish building and return the Arrow array.
     ///
-    /// After calling this method, the builder is reset and can be reused.
+    /// The builder is empty afterwards and can be reused; the buffers belong to the array.
     fn finish(&mut self) -> ArrayRef;
-
-    /// Reset the builder, clearing all data while preserving capacity.
-    ///
-    /// This is more efficient than calling `finish()` when you want to
-    /// reuse the builder without creating an array. Useful for batch
-    /// boundary resets where the previous batch data is discarded.
-    fn reset(&mut self) {
-        // Default implementation: call finish() and discard the result
-        let _ = self.finish();
-    }
 
     /// Returns the number of values (including nulls) appended so far.
     fn len(&self) -> usize;
@@ -105,40 +95,6 @@ mod tests {
         builder.append_hana_value(&HdbValue::INT(42)).unwrap();
         let _ = builder.finish();
         assert!(builder.is_empty());
-    }
-
-    // ═══════════════════════════════════════════════════════════════════════════
-    // reset Tests
-    // ═══════════════════════════════════════════════════════════════════════════
-
-    #[test]
-    fn test_reset_clears_builder() {
-        let mut builder = Int32BuilderWrapper::new(10);
-        builder.append_hana_value(&HdbValue::INT(42)).unwrap();
-        builder.append_hana_value(&HdbValue::INT(43)).unwrap();
-        assert_eq!(builder.len(), 2);
-
-        builder.reset();
-        assert_eq!(builder.len(), 0);
-        assert!(builder.is_empty());
-    }
-
-    #[test]
-    fn test_reset_on_empty_builder() {
-        let mut builder = Int32BuilderWrapper::new(10);
-        builder.reset();
-        assert_eq!(builder.len(), 0);
-    }
-
-    #[test]
-    fn test_reset_allows_reuse() {
-        let mut builder = Int32BuilderWrapper::new(10);
-        builder.append_hana_value(&HdbValue::INT(42)).unwrap();
-        builder.reset();
-
-        builder.append_hana_value(&HdbValue::INT(100)).unwrap();
-        builder.append_hana_value(&HdbValue::INT(200)).unwrap();
-        assert_eq!(builder.len(), 2);
     }
 
     // ═══════════════════════════════════════════════════════════════════════════

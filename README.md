@@ -76,7 +76,11 @@ Add to Claude Desktop config:
   "mcpServers": {
     "hana": {
       "command": "hdbconnect-mcp",
-      "args": ["--url", "hdbsql://user:pass@hana:30015"]
+      "args": ["--url", "hdbsql://hana:30015"],
+      "env": {
+        "HANA_USER": "REPORTING",
+        "HANA_PASSWORD_FILE": "/home/me/.config/hdbconnect-mcp/password"
+      }
     }
   }
 }
@@ -165,7 +169,7 @@ Production-ready server that exposes SAP HANA to Claude, Cline, Cursor, and any 
 - Read-only mode blocks DML/DDL by default; writes and stored procedures are opt-in, with confirmation prompts and row limits
 - Row limits prevent data exfiltration
 - HTTP transport can require a static bearer token (`MCP_HTTP_BEARER_TOKEN`)
-- OIDC/JWT validation and per-user cache keys are available as a [library API](crates/hdbconnect-mcp/README.md#auth), not in the server binary
+- With the `auth` and `http` features, the server can [authenticate callers by JWT](crates/hdbconnect-mcp/README.md#jwt-authentication), grant tools by role and bind tenants to one schema
 
 **Available tools:**
 
@@ -227,6 +231,7 @@ flowchart TB
 | Python API | [python/README.md](python/README.md) |
 | MCP Server | [crates/hdbconnect-mcp/README.md](crates/hdbconnect-mcp/README.md) |
 | Arrow Integration | [crates/hdbconnect-arrow/README.md](crates/hdbconnect-arrow/README.md) |
+| Upgrading to 0.8.0 | [Python](python/README.md#upgrading-to-080), [MCP server](crates/hdbconnect-mcp/README.md#upgrading-to-08), [Arrow crate](crates/hdbconnect-arrow/README.md#upgrading-to-08) |
 | Upgrading to 0.7.0 | [Python](python/README.md#upgrading-to-070), [MCP server](crates/hdbconnect-mcp/README.md#upgrading-to-07), [Arrow crate](crates/hdbconnect-arrow/README.md#upgrading-to-07) |
 | Changelog | [CHANGELOG.md](CHANGELOG.md) |
 | Security policy | [SECURITY.md](SECURITY.md) |

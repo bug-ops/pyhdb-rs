@@ -20,6 +20,8 @@ MCP (Model Context Protocol) server providing AI assistants with secure, program
 
 ## Installation
 
+The Linux release binaries for glibc need glibc 2.28 or later; the musl binaries are static.
+
 ### From crates.io
 
 ```bash
@@ -37,6 +39,13 @@ cargo install --path .
 > [!IMPORTANT]
 > Requires Rust 1.100 or later. See the [`hdbconnect-arrow` MSRV policy](../hdbconnect-arrow/README.md#msrv-policy) (this crate shares the workspace MSRV).
 
+## Upgrading to 0.8
+
+- An unknown key in the config file stops the server, and a file in the working directory [may not set some keys](#configuration-file).
+- A limit of `0` and a CORS origin that no browser would send are rejected.
+- Library users: the error enums, `CacheNamespace` and the configuration structs are `#[non_exhaustive]`. Add a wildcard arm to a `match`, and build a configuration from `new()`, `default()` or `ConfigBuilder` and then set its fields.
+- In a build with `auth` and `http`, an `[auth]` table or any `MCP_AUTH_*` variable now turns on [JWT authentication](#jwt-authentication), and incomplete settings stop the server.
+
 ## Upgrading to 0.7
 
 - The minimum Rust version is 1.100.
@@ -48,11 +57,15 @@ cargo install --path .
 ### Standalone Server
 
 ```bash
+export HANA_USER="REPORTING"
+export HANA_PASSWORD_FILE="$HOME/.config/hdbconnect-mcp/password"
 hdbconnect-mcp \
-  --url "hdbsql://user:password@host:39017" \
+  --url "hdbsql://host:39017" \
   --row-limit 10000 \
   --pool-size 4
 ```
+
+Do not put a password into `--url`: every local user can read the arguments of a process.
 
 Read-only mode is the default: `execute_sql` accepts only query statements until you explicitly opt in to writes (see [Configuration](#configuration)).
 
@@ -66,22 +79,50 @@ Add to `claude_desktop_config.json`:
     "hana": {
       "command": "hdbconnect-mcp",
       "args": [
-        "--url", "hdbsql://user:password@host:39017",
+        "--url", "hdbsql://host:39017",
         "--row-limit", "10000"
-      ]
+      ],
+      "env": {
+        "HANA_USER": "REPORTING",
+        "HANA_PASSWORD_FILE": "/home/me/.config/hdbconnect-mcp/password"
+      }
     }
   }
 }
 ```
-
-> [!TIP]
-> Set the `HANA_URL` environment variable instead of passing `--url`, so credentials don't need to live in the args array: `"env": { "HANA_URL": "hdbsql://user:password@host:39017" }`
 
 ## Configuration
 
 Precedence (highest to lowest): **CLI flags** > **environment variables** > **config file** > defaults. See [`config::env`](src/config/env.rs) for the variable names.
 
 The config file is the one passed with `--config`, otherwise the first of `./hdbconnect-mcp.toml`, `~/.config/hdbconnect-mcp/config.toml` and `/etc/hdbconnect-mcp/config.toml`. An invalid option value in a flag, variable or file stops the server at startup.
+
+### Configuration file
+
+The file has the sections `[connection]`, `[security]`, `[transport]`, `[observability]`, `[cache]`, `[dml]`, `[procedure]`, `[http]` and [`[auth]`](#jwt-authentication). An unknown key is an error.
+
+```toml
+[dml]
+allow_dml = true
+require_confirmation = true
+max_affected_rows = 100
+require_where_clause = true
+allowed_operations = ["insert", "update"]
+
+[procedure]
+allow_procedures = true
+require_confirmation = true
+max_result_sets = 5
+max_rows_per_result_set = 500
+
+[http]
+cors_origin = "https://app.example.com"
+allowed_hosts = ["mcp.example.com"]
+```
+
+`./hdbconnect-mcp.toml` comes from whoever controls the working directory, so it may not contain `[auth]`, `[dml]`, `[procedure]`, `[http]`, `transport.mode` or `transport.http_host`. Put these into a file named with `--config`, the user file or the file in `/etc`. The server logs which file it loaded.
+
+If `./hdbconnect-mcp.toml` would be loaded while the user file or the file in `/etc` has an `[auth]` table, or cannot be read as TOML, the server stops: name the file to load with `--config`.
 
 Layers also combine for the schema filter: the mode and the schema list can come from different sources. A `whitelist` or `blacklist` filter without schemas stops the server at startup.
 
@@ -101,6 +142,8 @@ export HANA_PASSWORD="..."
 hdbconnect-mcp --url "hdbsql://host:39017"
 ```
 
+`HANA_PASSWORD_FILE` names a file that holds the password instead; one trailing newline is removed. Setting both variables is an error.
+
 ### TLS certificates
 
 Use an `hdbsqls://` URL. To trust your own certificate authority, add `tls_certificate_dir=<directory>` (PEM or DER files with the extension `.pem`, `.crt` or `.cer`) or `tls_certificate_env=<variable>` (a variable holding PEM text).
@@ -109,7 +152,7 @@ Use an `hdbsqls://` URL. To trust your own certificate authority, add `tls_certi
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--url` / `-u` | required | HANA connection URL (`hdbsql://user:password@host:port`) |
+| `--url` / `-u` | required | HANA connection URL (`hdbsql://host:port`); give the credentials with [`HANA_USER` and `HANA_PASSWORD_FILE`](#credentials) |
 | `--row-limit` / `-l` | `10000` | Maximum rows per result; a tool call can lower it but not raise it |
 | `--pool-size` / `-p` | `4` | Database connection pool size |
 | `--query-timeout` | `30` | Query timeout in seconds |
@@ -151,30 +194,39 @@ An invalid log filter in `RUST_LOG` or `log_level` stops the server at startup. 
 docker stop --time 15 <container>
 ```
 
-With the HTTP transport, set `MCP_HTTP_ALLOWED_HOSTS` to a comma-separated list of the `Host` header values the server accepts, for example when clients reach it through a public DNS name.
+With the HTTP transport:
+
+- Set `MCP_HTTP_ALLOWED_HOSTS` (or `[http] allowed_hosts`) to the `Host` header values the server accepts, for example when clients reach it through a public DNS name. It accepts loopback names otherwise.
+- Set `MCP_CORS_ORIGIN` (or `[http] cors_origin`) to the browser origin that may call the server, `*` or `scheme://host[:port]`. The default is `http://localhost:3000`.
+- The server holds at most 256 MCP sessions (32 per subject with [JWT authentication](#jwt-authentication)) and 512 connections, and closes a connection that does not send its request headers within 10 seconds, which includes an idle keep-alive connection: give a reverse proxy a shorter keep-alive timeout towards the server. It does not share these limits fairly between clients: without authentication one client can take all of them, so put a reverse proxy in front of an exposed server.
 
 ### Docker
 
-The [Dockerfile](Dockerfile) builds the server with the `http` and `telemetry` features. Build it from the repository root:
+The [Dockerfile](Dockerfile) builds the server with the `http`, `telemetry`, `metrics` and `auth` features. Build it from the repository root:
 
 ```bash
 docker build -f crates/hdbconnect-mcp/Dockerfile -t hdbconnect-mcp .
 
 export MCP_HTTP_BEARER_TOKEN="$(openssl rand -hex 32)"
 docker run -p 127.0.0.1:8080:8080 \
-  -e HANA_URL="hdbsql://user:password@host:39017" \
+  -e HANA_URL="hdbsql://host:39017" \
+  -e HANA_USER="REPORTING" \
+  -v "$PWD/hana-password:/run/secrets/hana-password:ro" \
+  -e HANA_PASSWORD_FILE=/run/secrets/hana-password \
   -e MCP_HTTP_HOST=0.0.0.0 \
   -e MCP_HTTP_BEARER_TOKEN \
   hdbconnect-mcp
 ```
 
-The image uses the HTTP transport and binds to `127.0.0.1` inside the container, so set `MCP_HTTP_HOST=0.0.0.0` to reach a published port. A token that fails the [validation rules](#http) stops the container at startup. `GET /health` reports that the server is up.
+The image uses the HTTP transport and binds to `127.0.0.1` inside the container, so set `MCP_HTTP_HOST=0.0.0.0` to reach a published port. `hana-password` holds the database password and must be readable by the `mcp` user of the image. A token that fails the [validation rules](#http) stops the container at startup. `GET /health` reports that the server is up.
 
 ## MCP Tools
 
 Every tool publishes an output schema and annotations that tell clients whether it only reads. `execute_sql`, `execute_dml` and `call_procedure` are annotated as destructive.
 
 List results are objects with a `truncated` field, which is `true` when the row limit cut the list.
+
+A client that cancels a call gets its pooled connection back at once. The server does not tell HANA to stop: the statement may run on until HANA notices the closed session. A commit that has already started is not interrupted, and a cancelled `call_procedure` without `explicit_transaction` may still have committed.
 
 ### Numbers in requests
 
@@ -273,7 +325,7 @@ Execute SQL queries with configurable row limits.
 
 A LOB or binary value larger than 1 MiB is cut and returned as `{ "truncated": true, "total_bytes": 5242880, "data": "..." }`.
 
-Row data in one response is limited to 8 MiB. The result's `truncated` field is `true` when rows are omitted because of this limit or the row limit. Value conversion, including LOB reads, must finish within `--query-timeout`.
+Row data in one response is limited to 8 MiB, and rows are fetched in batches sized to what is left of that limit. The result's `truncated` field is `true` when rows are omitted because of this limit or the row limit. Value conversion, including LOB reads, must finish within `--query-timeout`.
 
 > [!CAUTION]
 > In read-only mode (default), each statement must be one of:
@@ -289,7 +341,7 @@ Execute `INSERT`, `UPDATE`, or `DELETE` with safety checks. Disabled by default 
 **Parameters:**
 - `sql` (required) — DML statement
 - `schema` (optional) — `{ "name": "SALES" }`, schema context (defaults to `CURRENT_SCHEMA`)
-- `force` (optional) — Skip the interactive confirmation prompt
+- `force` (optional) — Skip the interactive confirmation prompt; ignored with [JWT authentication](#jwt-authentication)
 
 **Unknown outcome:** the commit must finish within `--query-timeout`. If it fails or times out, the error says that the statement may or may not have been committed. Check the data before you retry.
 
@@ -303,7 +355,7 @@ Execute `INSERT`, `UPDATE`, or `DELETE` with safety checks. Disabled by default 
 ```
 
 > [!CAUTION]
-> `UPDATE`/`DELETE` require a `WHERE` clause unless `--no-where-clause` is set. Statements are rejected outright if the operation isn't in `--dml-ops`, and a client that supports MCP elicitation is asked to confirm before anything runs (unless `--no-dml-confirm` or `force: true`).
+> `UPDATE`/`DELETE` require a `WHERE` clause unless `--no-where-clause` is set. Statements are rejected outright if the operation isn't in `--dml-ops`, and a client that supports MCP elicitation is asked to confirm before anything runs (unless `--no-dml-confirm` or `force: true`). With [JWT authentication](#jwt-authentication) only `--no-dml-confirm` skips the question, and a client that cannot be asked gets an error.
 
 ### `list_procedures`
 
@@ -351,12 +403,14 @@ Get the parameter definitions of a stored procedure. Requires `--allow-procedure
 
 Execute a stored procedure. Disabled by default — requires `--no-read-only --allow-procedures`.
 
+The database session is closed after each call that is sent to HANA, whether it succeeds or not, so every procedure call costs a new HANA connection. A call refused before it is sent keeps the session.
+
 **Parameters:**
 - `procedure` (required) — Procedure name, `SCHEMA.PROCEDURE` or `PROCEDURE`
 - `parameters` (optional) — Input values as a JSON object keyed by parameter name, e.g. `{ "CUSTOMER_ID": 42 }`. `IN` parameters you leave out keep their default. Every `INOUT` parameter needs a value, which can be `null`
 - `schema` (optional) — `{ "name": "SALES" }`, schema context if not part of `procedure`
 - `explicit_transaction` (optional) — Disable auto-commit for this call
-- `force` (optional) — Skip the interactive confirmation prompt
+- `force` (optional) — Skip the interactive confirmation prompt; ignored with [JWT authentication](#jwt-authentication)
 
 **Number limits:** pass `DECIMAL` values and large integers as JSON strings, e.g. `{ "AMOUNT": "12345678901234567890.12" }` (see [Numbers in requests](#numbers-in-requests)). A number out of range for a `REAL`, `DOUBLE` or `DECIMAL` parameter is refused. A `DECIMAL` declared without precision and scale cannot receive every 34 or 35 digit number intact: such a number is refused if it would otherwise be sent exactly, and a longer one, which is cut off anyway, may lose one more digit.
 
@@ -379,7 +433,7 @@ Execute a stored procedure. Disabled by default — requires `--no-read-only --a
 Output parameters count toward the same 8 MiB response limit as result set rows. A value that does not fit is left out of `output_parameters`, the call still succeeds, and the result's `message` field says that values were omitted.
 
 > [!CAUTION]
-> A client that supports MCP elicitation is asked to confirm before the procedure runs (unless `--no-procedure-confirm` or `force: true`). Result sets are capped by `--procedure-max-result-sets`, `--procedure-max-rows` and `--row-limit`.
+> A client that supports MCP elicitation is asked to confirm before the procedure runs (unless `--no-procedure-confirm` or `force: true`). With [JWT authentication](#jwt-authentication) only `--no-procedure-confirm` skips the question, and a client that cannot be asked gets an error. Result sets are capped by `--procedure-max-result-sets`, `--procedure-max-rows` and `--row-limit`.
 
 ## Features
 
@@ -396,7 +450,7 @@ Enable HTTP transport for remote MCP access.
 hdbconnect-mcp = { version = "0.7", features = ["http"] }
 ```
 
-Run with `--transport http --http-host 0.0.0.0 --http-port 8080`. To require authentication, set `MCP_HTTP_BEARER_TOKEN`: every HTTP request must then send `Authorization: Bearer <token>` with that exact value (compared in constant time). The token must be printable ASCII (`0x20` to `0x7E`, interior spaces allowed) with no leading or trailing whitespace; an empty, blank, non-ASCII, control-character or non-Unicode value stops startup with a configuration error that names `MCP_HTTP_BEARER_TOKEN` and never prints the value. An unset variable still means no bearer authentication. The server binary compares this static token and does not validate JWT or OIDC tokens, even when built with the [`auth`](#auth) feature. See [`deploy/`](deploy/) for a sample systemd unit and Kubernetes manifests.
+Run with `--transport http --http-host 0.0.0.0 --http-port 8080`. To require authentication, set `MCP_HTTP_BEARER_TOKEN`, or `MCP_HTTP_BEARER_TOKEN_FILE` to a file that holds the token: every HTTP request except `GET /health` must then send `Authorization: Bearer <token>` with that exact value (compared in constant time). The token must be printable ASCII (`0x20` to `0x7E`, interior spaces allowed) with no leading or trailing whitespace; an empty, blank, non-ASCII, control-character or non-Unicode value stops startup with a configuration error that names `MCP_HTTP_BEARER_TOKEN` and never prints the value. An unset variable still means no bearer authentication. With the [`auth`](#auth) feature the server can validate JWTs instead, see [JWT authentication](#jwt-authentication); a static token and JWT settings together stop it. See [`deploy/`](deploy/) for a sample systemd unit and Kubernetes manifests.
 
 ### `cache`
 
@@ -416,7 +470,8 @@ backend = "memory"        # default
 schema_ttl_secs = 3600
 query_ttl_secs = 60
 max_entries = 10000
-max_value_size = 1048576  # bytes
+max_value_size = 1048576  # bytes per entry
+max_total_bytes = 67108864  # bytes for all entries, only in the file
 ```
 
 The matching variables are `MCP_CACHE_BACKEND`, `MCP_CACHE_DEFAULT_TTL_SECS`, `MCP_CACHE_SCHEMA_TTL_SECS`, `MCP_CACHE_QUERY_TTL_SECS`, `MCP_CACHE_MAX_ENTRIES` and `MCP_CACHE_MAX_VALUE_SIZE`.
@@ -428,23 +483,79 @@ The matching variables are `MCP_CACHE_BACKEND`, `MCP_CACHE_DEFAULT_TTL_SECS`, `M
 - Query results cached for 60 seconds (configurable)
 - Cache hit latency: 3-6 microseconds vs database round-trip
 
-**Multi-tenant safety:**
-With the `auth` feature, cache keys include the authenticated user when your application embeds the library and adds `jwt_auth_middleware` (see [`auth`](#auth)):
-- Different users get different cache keys (includes `user_id` hash)
-- User A cannot read User B's cached query results
-- Cache poisoning attacks affect only attacker's own cache entries
+**Separation of callers:**
+With [JWT authentication](#jwt-authentication), every entry, catalog data included, belongs to one subject with one access level and tenant schema, so no caller reads what was cached for another.
 
-**Single-user deployments:**
-The `hdbconnect-mcp` binary does not identify users, on either transport, so all its queries use the `_system` user. This is safe and recommended for personal AI assistants or service accounts.
+Without it the binary does not tell callers apart, on either transport, and all its clients share one cache. This fits personal AI assistants and service accounts. An application that embeds the library and adds `jwt_auth_middleware` (see [`auth`](#auth)) gets query results cached per user.
 
 **Schema staleness:**
 DDL changes (ALTER TABLE, DROP COLUMN) may not be reflected until TTL expires. For environments with frequent schema changes, reduce TTL or disable caching.
 
 ### `auth`
 
-Add a library API for OIDC/JWT authentication and tenant resolution.
+JWT authentication for the server (together with [`http`](#http)), and a library API for OIDC/JWT authentication and tenant resolution.
 
-The `hdbconnect-mcp` binary does not use this API: its HTTP transport only compares the static `MCP_HTTP_BEARER_TOKEN` (see [`http`](#http)). To validate JWTs, embed the library in your own HTTP application and add `jwt_auth_middleware` (also requires `http`) or call `JwtValidator` yourself.
+#### JWT authentication
+
+The server then accepts a request on `/mcp` or `/metrics` only with a valid `Authorization: Bearer <JWT>`; `GET /health` stays open. Configure it with an `[auth]` table in the [config file](#configuration-file) or with `MCP_AUTH_<KEY>` variables, such as `MCP_AUTH_ISSUER`; a variable overrides the file.
+
+```toml
+[auth]
+issuer = "https://idp.example.com/"
+audience = "hana-mcp"
+roles_claim = "roles"
+read_role = "hana.read"
+write_role = "hana.write"
+tenant_claim = "tenant"
+
+[auth.tenants]          # optional lookup table, only in the file
+acme = "ACME_DATA"
+```
+
+| Key | Description |
+|-----|-------------|
+| `issuer` | Required. Must equal the `iss` claim exactly |
+| `audience` | Required. The `aud` claim must name it |
+| `jwks_uri` | Where the signing keys are; by default discovered from the issuer. `https`, or `http` on a loopback host |
+| `clock_skew_secs` | Allowed clock difference, `60` by default, at most `300` |
+| `signature_policy` | `any-supported` (default) or `quantum-resistant-only` |
+| `roles_claim` | Required. Top-level claim with the roles, a string or an array of strings |
+| `read_role`, `execute_role`, `write_role` | The role that grants each level; at least one is required |
+| `tenant_claim` | Binds each caller to one schema, named by this claim |
+| `tenant_schema_prefix`, `tenant_schema_suffix` | Put around the claim to form the schema name; the claim may then hold only `A-Z`, `0-9` and `_` |
+
+As soon as an `[auth]` table or any variable whose name starts with `MCP_AUTH_` exists, even an empty one, the server starts only with complete settings, the HTTP transport, no static bearer token, and signing keys it could fetch.
+
+**Levels.** Each level includes the ones before it.
+
+| Level | Tools |
+|-------|-------|
+| read | `ping`, `list_*`, `describe_*`, `execute_sql` with a plain query |
+| execute | `call_procedure` |
+| write | `execute_dml`, and any other `execute_sql` when read-only mode is off |
+
+The tool settings of the server still apply: a role does not enable a disabled tool. All callers share the database user of the server, so grant that user no more than the most privileged caller needs.
+
+**Tenants.** With `tenant_claim`, a caller sees one schema, which the [schema filter](#safety) must allow as well. `execute_sql` and `execute_dml` are refused, and `call_procedure` runs only procedures of that schema, synonym targets included; what such a procedure reads is up to the procedure and the database privileges. `tenant_claim` needs a prefix, a suffix, `[auth.tenants]` or a schema whitelist, and your identity provider must control the claim, so that users cannot choose it.
+
+**Confirmations.** A configured confirmation is always asked, and `force` does not replace it. A client that cannot be asked, which includes every client on protocol version 2026-07-28, can write or call procedures only if you switch the confirmation off.
+
+**Replies.**
+
+| Status | Cause |
+|--------|-------|
+| `401` | No token, or an invalid one |
+| `403` | No role or no tenant schema for the caller |
+| `404` | The session is unknown or belongs to another subject |
+| `503` | The signing keys are unavailable, or (with `Retry-After`) there are too many sessions: 256 in total, 32 per subject |
+
+A response stream that is already open stays open after its token expires; every new request is checked.
+
+The server speaks plain HTTP, so put a TLS terminating proxy in front of it, preferably one that negotiates the post-quantum group `X25519MLKEM768`. With `any-supported`, tokens signed with classical algorithms are accepted, which is not post-quantum safe; set `quantum-resistant-only` if your identity provider signs with ML-DSA.
+
+#### Library API
+
+An application that serves the library over its own HTTP stack adds `jwt_auth_middleware` (also requires `http`) or calls `JwtValidator` itself. This API is separate from the authentication of the server binary.
 
 ```toml
 [dependencies]
@@ -454,7 +565,7 @@ hdbconnect-mcp = { version = "0.7", features = ["auth", "http", "cache"] }
 **Library features:**
 - JWT validation with post-quantum ML-DSA-44, ML-DSA-65 and ML-DSA-87 signatures, and with RSA (RS and PS), ECDSA, EdDSA and HMAC algorithms
 - OIDC discovery support
-- Tenant schema resolution from JWT claims; the MCP tools do not restrict queries to that schema
+- Tenant schema resolution from JWT claims; outside the server binary the MCP tools do not restrict queries to that schema
 - Per-user cache keys when combined with the `cache` feature and `jwt_auth_middleware`
 - Role-based access control (RBAC) foundations
 
@@ -508,7 +619,7 @@ Expose Prometheus metrics via the `metrics`/`metrics-exporter-prometheus` crates
 hdbconnect-mcp = { version = "0.7", features = ["metrics", "http"] }
 ```
 
-The HTTP server serves Prometheus metrics at `/metrics`. All names start with `hdbconnect_mcp_`; they cover requests (`requests_total`), queries (`queries_total`, `query_duration_seconds`, `query_errors_total`, `query_rows_total`), the cache (`cache_hits_total`, `cache_misses_total`) and the pool (`pool_connections`, `pool_wait_seconds`, `pool_errors_total`).
+The HTTP server serves Prometheus metrics at `/metrics`. All names start with `hdbconnect_mcp_`; they cover requests (`requests_total`), queries (`queries_total`, `query_duration_seconds`, `query_errors_total`, `query_rows_total`), the cache (`cache_hits_total`, `cache_misses_total`, `cache_evictions_total`, `cache_size`) and the pool (`pool_connections`, `pool_wait_seconds`, `pool_errors_total`).
 
 ### `telemetry`
 
@@ -520,6 +631,8 @@ hdbconnect-mcp = { version = "0.7", features = ["telemetry"] }
 ```
 
 Set `OTEL_EXPORTER_OTLP_ENDPOINT` to an `http://` or `https://` collector address, and `OTEL_SERVICE_NAME` to name the service.
+
+Every tool call is one trace: a span named after the tool, with its `outcome` (`ok`, `error` or `cancelled`), and child spans for the wait for a pooled connection and for each HANA request (`db.system.name`, `db.operation.name`). Spans carry no SQL, parameters or user names. OTLP exports spans only: log events are not exported and stay on stderr.
 
 ## Architecture
 
@@ -536,6 +649,7 @@ Set `OTEL_EXPORTER_OTLP_ENDPOINT` to an `http://` or `https://` collector addres
 │  ├─ types.rs       │  JSON Schema types for tool I/O
 │  ├─ sql.rs         │  SQL safety checks (read-only, DML, WHERE clause)
 │  ├─ catalog.rs     │  Catalog queries for discovery tools
+│  ├─ access/        │  Per-caller authorization of the server binary
 │  ├─ auth/          │  OIDC/JWT library API (feature "auth")
 │  ├─ cache/         │  Per-user result caching (feature "cache")
 │  └─ observability/ │  Tracing, metrics, OTLP export

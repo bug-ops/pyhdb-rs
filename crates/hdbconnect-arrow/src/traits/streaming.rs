@@ -1,108 +1,14 @@
-//! Streaming traits using Generic Associated Types (GATs).
-//!
-//! GATs enable streaming patterns where returned items can borrow from
-//! the iterator itself, avoiding unnecessary allocations.
-//!
-//! # Why GATs?
-//!
-//! Traditional iterators cannot yield references to internal state because
-//! the `Item` type is fixed at trait definition time. GATs allow the item
-//! type to have a lifetime parameter tied to `&self`, enabling zero-copy
-//! streaming.
-//!
-//! # Example
-//!
-//! ```rust,ignore
-//! impl LendingBatchIterator for MyReader {
-//!     type Item<'a> = &'a RecordBatch where Self: 'a;
-//!
-//!     fn next_batch(&mut self) -> Option<Result<Self::Item<'_>>> {
-//!         // Return reference to internal buffer
-//!         self.buffer.as_ref().map(Ok)
-//!     }
-//! }
-//! ```
+//! Configuration of the conversion of rows into record batches.
 
 use std::num::NonZeroUsize;
 
-use arrow_array::RecordBatch;
-use arrow_schema::SchemaRef;
-
 use crate::types::hana::DecimalRounding;
-
-/// A lending iterator that yields borrowed record batches.
-///
-/// This trait uses GATs to allow the yielded items to borrow from `self`,
-/// enabling zero-copy streaming without intermediate allocations.
-///
-/// Unlike `Iterator`, which owns its items, `LendingBatchIterator` can
-/// yield references to internal buffers that are reused between iterations.
-pub trait LendingBatchIterator {
-    /// The type of items yielded by this iterator.
-    ///
-    /// The lifetime parameter `'a` allows items to borrow from `self`.
-    type Item<'a>
-    where
-        Self: 'a;
-
-    /// Advance the iterator and return the next batch.
-    ///
-    /// Returns `None` when iteration is complete.
-    fn next_batch(&mut self) -> Option<crate::Result<Self::Item<'_>>>;
-
-    /// Returns the schema of batches produced by this iterator.
-    fn schema(&self) -> SchemaRef;
-
-    /// Returns a hint of the remaining number of batches, if known.
-    ///
-    /// Returns `(lower_bound, upper_bound)` where `upper_bound` is `None`
-    /// if the count is unknown.
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        (0, None)
-    }
-}
-
-/// A batch processor that transforms input rows into Arrow `RecordBatches`.
-///
-/// Uses GATs to allow flexible lifetime relationships between the processor
-/// and the batches it produces.
-pub trait BatchProcessor {
-    /// Configuration type for this processor.
-    type Config;
-
-    /// Error type produced by this processor.
-    type Error: std::error::Error;
-
-    /// The batch type produced, which may borrow from the processor.
-    type Batch<'a>
-    where
-        Self: 'a;
-
-    /// Create a new processor with the given configuration.
-    fn new(config: Self::Config, schema: SchemaRef) -> Self;
-
-    /// Process a chunk of rows into a batch.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if processing fails.
-    fn process<'a>(
-        &'a mut self,
-        rows: &[hdbconnect_async::Row],
-    ) -> Result<Self::Batch<'a>, Self::Error>;
-
-    /// Flush any buffered data and return the final batch.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if flushing fails.
-    fn flush(&mut self) -> Result<Option<RecordBatch>, Self::Error>;
-}
 
 /// Configuration for batch processing.
 ///
 /// Controls memory allocation and processing behavior for batch conversion.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct BatchConfig {
     /// Maximum number of rows per batch.
     ///
@@ -112,7 +18,8 @@ pub struct BatchConfig {
 
     /// Initial capacity for string builders (bytes).
     ///
-    /// Pre-allocating string capacity reduces reallocations.
+    /// Pre-allocating string capacity reduces reallocations. It also bounds what a
+    /// column reserves for its `max_length` in the first batch.
     /// Default: 1MB.
     pub string_capacity: usize,
 

@@ -3,8 +3,9 @@
 use std::sync::Arc;
 
 use jsonwebtoken::{DecodingKey, Validation, decode_header};
+use serde::de::DeserializeOwned;
 
-use super::claims::JwtClaims;
+use super::claims::{JwtClaims, StandardClaims};
 use super::config::JwtConfig;
 use super::error::{AuthError, Result};
 use super::jwks::JwksCache;
@@ -62,28 +63,35 @@ impl JwtValidator {
     /// token with an RS*, PS*, ES* or `EdDSA` header is rejected as
     /// [`AuthError::AlgorithmNotAllowed`] before any key is looked up.
     pub async fn validate(&self, token: &str) -> Result<JwtClaims> {
-        match MlDsaToken::detect(token) {
-            Some(token) => self.validate_ml_dsa(&token).await,
-            None => self.validate_classical(token).await,
-        }
+        self.verify(token).await
     }
 
-    async fn validate_ml_dsa(&self, token: &MlDsaToken<'_>) -> Result<JwtClaims> {
+    /// [`Self::validate`] with the claims read into `C`, for claim names chosen by configuration.
+    pub(crate) async fn verify<C: DeserializeOwned>(&self, token: &str) -> Result<C> {
+        let payload = match MlDsaToken::detect(token) {
+            Some(token) => self.verify_ml_dsa(&token).await?,
+            None => self.verify_classical(token).await?,
+        };
+        read_claims(&payload)
+    }
+
+    /// The claims of a token whose signature and registered claims hold.
+    async fn verify_ml_dsa(&self, token: &MlDsaToken<'_>) -> Result<Vec<u8>> {
         let key = self
             .jwks()?
             .ml_dsa_key(token.kid(), token.variant())
             .await?;
-        let claims = token.verify(&key)?;
+        let payload = token.verify(&key)?;
         mldsa::check_claims(
-            &claims.standard,
+            &read_claims(&payload)?,
             self.config.issuer.as_str(),
             &self.config.audience,
             self.config.clock_skew.as_secs(),
         )?;
-        Ok(claims)
+        Ok(payload)
     }
 
-    async fn validate_classical(&self, token: &str) -> Result<JwtClaims> {
+    async fn verify_classical(&self, token: &str) -> Result<Vec<u8>> {
         let header = decode_header(token).map_err(|_| AuthError::InvalidToken)?;
         if !self.config.signature_policy.allows(header.alg) {
             return Err(AuthError::AlgorithmNotAllowed);
@@ -106,9 +114,11 @@ impl JwtValidator {
         validation.validate_nbf = true;
         validation.leeway = self.config.clock_skew.as_secs();
 
-        let token_data = jsonwebtoken::decode::<JwtClaims>(token, &key, &validation)?;
+        // Requires `sub` and `iss`, which the validation above does not insist on.
+        jsonwebtoken::decode::<StandardClaims>(token, &key, &validation)?;
 
-        Ok(token_data.claims)
+        let payload = token.split('.').nth(1).ok_or(AuthError::InvalidToken)?;
+        mldsa::decode_segment(payload)
     }
 
     fn jwks(&self) -> Result<&JwksCache> {
@@ -138,6 +148,10 @@ impl JwtValidator {
         // Every other algorithm takes its key from the JWKS
         self.jwks()?.decoding_key(kid, alg).await
     }
+}
+
+fn read_claims<C: DeserializeOwned>(payload: &[u8]) -> Result<C> {
+    serde_json::from_slice(payload).map_err(|_| AuthError::InvalidToken)
 }
 
 #[cfg(test)]
@@ -205,6 +219,38 @@ mod tests {
         assert_eq!(validated.standard.sub, "user123");
         assert_eq!(validated.custom.tenant_id, Some("tenant1".to_string()));
         assert_eq!(validated.custom.roles, vec!["admin"]);
+    }
+
+    #[tokio::test]
+    async fn verify_reads_claims_of_any_shape_and_still_requires_the_registered_ones() {
+        let secret = "test-secret-key-at-least-32-bytes-long";
+        let config = JwtConfig::default().with_hs_secret(secret.to_string());
+        let validator = JwtValidator::new(config, None).unwrap();
+        let sign = |claims: serde_json::Value| {
+            encode(
+                &Header::new(jsonwebtoken::Algorithm::HS256),
+                &claims,
+                &EncodingKey::from_secret(secret.as_bytes()).unwrap(),
+            )
+            .unwrap()
+        };
+        let exp = current_time() + 3600;
+
+        let token = sign(
+            serde_json::json!({"sub": "u", "iss": "https://example.com", "exp": exp, "groups": ["a"]}),
+        );
+        let claims: serde_json::Value = validator.verify(&token).await.unwrap();
+        assert_eq!(claims["groups"], serde_json::json!(["a"]));
+
+        for incomplete in [
+            serde_json::json!({"iss": "https://example.com", "exp": exp}),
+            serde_json::json!({"sub": "u", "exp": exp}),
+        ] {
+            let result = validator
+                .verify::<serde_json::Value>(&sign(incomplete))
+                .await;
+            assert_matches!(result, Err(AuthError::InvalidToken));
+        }
     }
 
     #[tokio::test]

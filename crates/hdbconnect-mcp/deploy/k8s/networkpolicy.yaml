@@ -1,0 +1,18 @@
+# Only pods of the same namespace reach the server. Add a namespaceSelector for a client or a
+# Prometheus elsewhere. Egress stays open, because the HANA address differs per installation.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: hdbconnect-mcp
+spec:
+  podSelector:
+    matchLabels:
+      app: hdbconnect-mcp
+  policyTypes:
+  - Ingress
+  ingress:
+  - from:
+    - podSelector: {}
+    ports:
+    - protocol: TCP
+      port: 8080

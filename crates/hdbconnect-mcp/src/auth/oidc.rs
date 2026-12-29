@@ -3,21 +3,21 @@
 //! Provides OIDC discovery and token validation using `openidconnect` types directly.
 //! Custom claims are implemented via `AdditionalClaims` trait.
 
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use openidconnect::core::CoreProviderMetadata;
-use openidconnect::{
-    AsyncHttpClient, ClientId, ClientSecret, HttpRequest, HttpResponse, IssuerUrl,
-};
+use openidconnect::{ClientId, ClientSecret, IssuerUrl};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
+use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
+use url::Url;
 
 use super::claims::AuthenticatedUser;
 use super::config::{Issuer, JwtConfig, SignaturePolicy};
 use super::error::{AuthError, Result};
+use super::http::AuthHttpClient;
 use super::jwt::JwtValidator;
 use crate::Cause;
 
@@ -41,6 +41,7 @@ pub type IdTokenClaims =
 
 /// OIDC client configuration
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct OidcConfig {
     /// OIDC issuer URL for discovery
     pub issuer_url: IssuerUrl,
@@ -133,58 +134,34 @@ impl OidcConfig {
             clock_skew: self.clock_skew,
             hs_secret: None,
             jwks_cache_ttl: Duration::from_hours(1),
-            jwks_refresh_interval: Duration::from_mins(5),
             signature_policy: self.signature_policy,
         }
     }
 }
 
-/// Failure of an HTTP exchange with the OIDC provider.
-#[derive(Debug, thiserror::Error)]
-enum OidcHttpError {
-    #[error(transparent)]
-    Transport(#[from] reqwest::Error),
-    #[error(transparent)]
-    Response(#[from] openidconnect::http::Error),
-}
+/// The `jwks_uri` in the discovery document of `issuer`, for callers that build their own
+/// validator.
+pub async fn discover_jwks_uri(issuer: &Issuer) -> Result<Url> {
+    tracing::info!(%issuer, "Discovering OIDC provider");
 
-/// Adapts the workspace `reqwest` client to `openidconnect`, whose bundled client needs `ring`.
-struct OidcHttpClient(reqwest::Client);
+    let issuer_url =
+        IssuerUrl::new(issuer.as_str().to_owned()).map_err(|e| AuthError::InvalidSetting {
+            setting: "issuer URL",
+            cause: Cause::new(e),
+        })?;
+    let http_client = AuthHttpClient::new().map_err(|e| AuthError::InvalidSetting {
+        setting: "HTTP client",
+        cause: Cause::new(e),
+    })?;
 
-impl OidcHttpClient {
-    fn new() -> Result<Self> {
-        reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            // Following redirects would expose discovery to SSRF.
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map(Self)
-            .map_err(|e| AuthError::InvalidSetting {
-                setting: "HTTP client",
-                cause: Cause::new(e),
-            })
-    }
+    let provider_metadata = CoreProviderMetadata::discover_async(issuer_url, &http_client)
+        .await
+        .map_err(|e| AuthError::DiscoveryFailed(Cause::new(e)))?;
 
-    async fn send(&self, request: HttpRequest) -> std::result::Result<HttpResponse, OidcHttpError> {
-        let response = self.0.execute(request.try_into()?).await?;
-        let mut builder = openidconnect::http::Response::builder()
-            .status(response.status())
-            .version(response.version());
-        for (name, value) in response.headers() {
-            builder = builder.header(name, value);
-        }
-        Ok(builder.body(response.bytes().await?.to_vec())?)
-    }
-}
-
-impl<'c> AsyncHttpClient<'c> for OidcHttpClient {
-    type Error = OidcHttpError;
-    type Future =
-        Pin<Box<dyn Future<Output = std::result::Result<HttpResponse, Self::Error>> + Send + 'c>>;
-
-    fn call(&'c self, request: HttpRequest) -> Self::Future {
-        Box::pin(self.send(request))
-    }
+    Url::parse(provider_metadata.jwks_uri().as_str()).map_err(|e| AuthError::InvalidSetting {
+        setting: "JWKS URI",
+        cause: Cause::new(e),
+    })
 }
 
 /// OIDC client wrapper providing JWKS discovery.
@@ -205,25 +182,8 @@ impl std::fmt::Debug for OidcClient {
 impl OidcClient {
     /// Create OIDC client via discovery
     pub async fn discover(config: OidcConfig) -> Result<Self> {
-        tracing::info!(issuer = %config.issuer_url, "Discovering OIDC provider");
-
-        let http_client = OidcHttpClient::new()?;
-
-        let provider_metadata =
-            CoreProviderMetadata::discover_async(config.issuer_url.clone(), &http_client)
-                .await
-                .map_err(|e| AuthError::DiscoveryFailed(Cause::new(e)))?;
-
-        // Get JWKS URI from provider metadata
-        let jwks_endpoint = provider_metadata.jwks_uri().clone();
-        let jwks_endpoint_url =
-            url::Url::parse(jwks_endpoint.as_str()).map_err(|e| AuthError::InvalidSetting {
-                setting: "JWKS URI",
-                cause: Cause::new(e),
-            })?;
-
-        // Create JWT config with discovered JWKS URI
         let mut jwt_config = config.to_jwt_config();
+        let jwks_endpoint_url = discover_jwks_uri(&jwt_config.issuer).await?;
         jwt_config.jwks_uri = Some(jwks_endpoint_url.clone());
 
         // Create JWKS cache and validator
@@ -246,7 +206,7 @@ impl OidcClient {
     }
 
     /// Create OIDC client with a pre-configured JWKS URI (without discovery)
-    pub async fn with_jwks_uri(config: OidcConfig, jwks_endpoint: url::Url) -> Result<Self> {
+    pub async fn with_jwks_uri(config: OidcConfig, jwks_endpoint: Url) -> Result<Self> {
         tracing::info!(issuer = %config.issuer_url, jwks_uri = %jwks_endpoint, "Creating OIDC client with explicit JWKS URI");
 
         // Create JWT config with provided JWKS URI
@@ -286,7 +246,7 @@ impl OidcClient {
 
 /// Cached OIDC client with automatic refresh
 pub struct CachedOidcClient {
-    client: RwLock<Option<Arc<OidcClient>>>,
+    client: OnceCell<RwLock<Arc<OidcClient>>>,
     config: OidcConfig,
     refresh_interval: Duration,
 }
@@ -303,37 +263,26 @@ impl std::fmt::Debug for CachedOidcClient {
 impl CachedOidcClient {
     /// A client that rediscovers the provider every `refresh_interval`.
     #[must_use]
-    #[expect(
-        clippy::missing_const_for_fn,
-        reason = "const is not part of the public contract"
-    )]
     pub fn new(config: OidcConfig, refresh_interval: Duration) -> Self {
         Self {
-            client: RwLock::new(None),
+            client: OnceCell::new(),
             config,
             refresh_interval,
         }
     }
 
-    /// Get or initialize the OIDC client
+    /// Get or initialize the OIDC client.
+    ///
+    /// Concurrent callers share one discovery.
     pub async fn get(&self) -> Result<Arc<OidcClient>> {
-        // Check if we have a cached client
-        {
-            let guard = self.client.read();
-            if let Some(ref client) = *guard {
-                return Ok(Arc::clone(client));
-            }
-        }
-
-        // Initialize client
-        let new_client = Arc::new(OidcClient::discover(self.config.clone()).await?);
-
-        {
-            let mut guard = self.client.write();
-            *guard = Some(Arc::clone(&new_client));
-        }
-
-        Ok(new_client)
+        let client = self
+            .client
+            .get_or_try_init(|| async {
+                let discovered = OidcClient::discover(self.config.clone()).await?;
+                Ok::<_, AuthError>(RwLock::new(Arc::new(discovered)))
+            })
+            .await?;
+        Ok(Arc::clone(&client.read()))
     }
 
     /// Spawn background refresh task
@@ -353,7 +302,12 @@ impl CachedOidcClient {
                         tracing::debug!("Refreshing OIDC discovery");
                         match OidcClient::discover(self.config.clone()).await {
                             Ok(new_client) => {
-                                *self.client.write() = Some(Arc::new(new_client));
+                                let new_client = Arc::new(new_client);
+                                let current = self
+                                    .client
+                                    .get_or_init(|| async { RwLock::new(Arc::clone(&new_client)) })
+                                    .await;
+                                *current.write() = new_client;
                                 tracing::debug!("OIDC discovery refreshed");
                             }
                             Err(e) => {
@@ -392,31 +346,75 @@ impl From<&IdTokenClaims> for AuthenticatedUser {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
 
-    #[tokio::test]
-    async fn http_client_returns_redirects_unfollowed() {
+    /// Publishes the metadata of an issuer on loopback and counts the discovery requests.
+    async fn provider() -> (String, Arc<AtomicUsize>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
+        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        let discoveries = Arc::new(AtomicUsize::new(0));
+        let (published, counter) = (issuer.clone(), Arc::clone(&discoveries));
         tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let _read = socket.read(&mut [0; 1024]).await.unwrap();
-            socket
-                .write_all(b"HTTP/1.1 302 Found\r\nlocation: /x\r\ncontent-length: 2\r\n\r\nhi")
-                .await
-                .unwrap();
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let (published, counter) = (published.clone(), Arc::clone(&counter));
+                tokio::spawn(async move {
+                    let mut request = [0; 1024];
+                    let read = socket.read(&mut request).await.unwrap();
+                    let body = if request[..read].starts_with(b"GET /.well-known/") {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        serde_json::json!({
+                            "issuer": published,
+                            "authorization_endpoint": format!("{published}/authorize"),
+                            "jwks_uri": format!("{published}/jwks"),
+                            "response_types_supported": ["code"],
+                            "subject_types_supported": ["public"],
+                            "id_token_signing_alg_values_supported": ["RS256"],
+                        })
+                        .to_string()
+                    } else {
+                        r#"{"keys":[]}"#.to_owned()
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                });
+            }
         });
-        let request = openidconnect::http::Request::get(format!("http://{address}/"))
-            .body(Vec::new())
-            .unwrap();
+        (issuer, discoveries)
+    }
 
-        let response = OidcHttpClient::new().unwrap().call(request).await.unwrap();
+    #[tokio::test]
+    async fn concurrent_first_requests_share_one_discovery() {
+        let (issuer, discoveries) = provider().await;
+        let config = OidcConfig::new(&issuer, "client").unwrap();
+        let cached = Arc::new(CachedOidcClient::new(config, Duration::from_hours(1)));
 
-        assert_eq!(response.status(), 302);
-        assert_eq!(response.headers()["location"], "/x");
-        assert_eq!(response.body(), b"hi");
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            let cached = Arc::clone(&cached);
+            tasks.spawn(async move { cached.get().await.map(drop) });
+        }
+        while let Some(result) = tasks.join_next().await {
+            result.unwrap().unwrap();
+        }
+
+        assert_eq!(discoveries.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn discovery_yields_the_published_jwks_uri() {
+        let (issuer, _) = provider().await;
+
+        let uri = discover_jwks_uri(&issuer.parse().unwrap()).await.unwrap();
+
+        assert_eq!(uri.as_str(), format!("{issuer}/jwks"));
     }
 
     #[test]

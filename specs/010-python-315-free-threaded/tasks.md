@@ -160,7 +160,7 @@ graph TD
 **Spec reference**: [[010-python-315-free-threaded/spec#FR-010-007|FR-010-007]], [[010-python-315-free-threaded/spec#FR-010-009|FR-010-009]], [[010-python-315-free-threaded/spec#FR-010-006|FR-010-006]]
 **Acceptance criteria**:
 - [x] A test runs `python -I -c "import sys, pyhdb_rs; assert not sys._is_gil_enabled()"` in a subprocess with `PYTHON_GIL` removed; skipped on GIL builds
-- [ ] A thread test starts N threads with their own connections against the e2e stand-in and passes on every leg (runs and passes on 3.12, 3.14t, 3.15, 3.15t only: the e2e interpreters)
+- [ ] A thread test starts N threads with their own connections against the e2e stand-in and passes on every leg (runs and passes on 3.12, 3.14t, 3.15, 3.15t, the e2e interpreters; a CI step for 3.13 and 3.14 on Ubuntu was added by #450 and is ticked once CI shows it green)
 - [x] A helper asserts the installed wheel tag and `Py_GIL_DISABLED` against the leg
 **Dependencies**: T002, T006
 **Files**: `tests/python/**`, `tests/e2e/**`
