@@ -91,7 +91,22 @@ assert text.startswith("row 10003: [301]"), text
     assert [e["parameter_rows"] for e in standin.executions()] == [10_000, 5]
 
 
-@pytest.mark.parametrize("marker", ["NONE_E1", "0_E1", "XXXXX_E1"])
+@pytest.mark.parametrize(
+    "marker",
+    [
+        "NONE_E1",
+        "0_E1",
+        "XXXXX_E1",
+        # The driver appends surplus errors as failures, so a list ending in one proves nothing.
+        "1111_E1",
+        "0000_E1",
+        "111_E2",
+        "X_E5",
+        "1X1_E3",
+        # The accepted price: a refused last row is not named.
+        "1111X_E1",
+    ],
+)
 def test_executemany_names_no_row_for_an_ambiguous_reply(standin: Server, marker: str) -> None:
     run(
         standin.url,
