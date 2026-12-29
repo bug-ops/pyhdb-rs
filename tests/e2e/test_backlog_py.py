@@ -142,6 +142,8 @@ def test_python_datetime_binds_pandas_timestamps_unchanged(standin: Server) -> N
     )
     expected = ["2024-01-02", "2024-01-02T12:30:00", "2024-01-02T12:30:00.000001"]
     assert [e["parameters"] for e in standin.executions()] == [expected] * 3
+    # A raw LONGDATE counts 100 ns ticks from 1; only the last value holds one.
+    assert [e["longdates"][0] % 10 for e in standin.executions()] == [1, 1, 2]
 
 
 def test_cache_stats_reports_capacity_zero_when_caching_is_disabled(standin: Server) -> None:

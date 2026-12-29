@@ -64,6 +64,7 @@ Procedure ``DECPARAM`` has the DECIMAL IN parameter ``AMOUNT``; ``FIXEDPARAM`` h
 
 A command holding two statements is rejected like on a real server. Every request is
 appended to the log as one JSON object per line, with its fetch size and client info if sent.
+An execution that binds LONGDATE values also logs their raw 100 ns counts as ``longdates``.
 Logged parameter strings above 1000 characters are replaced by their length.
 """
 
@@ -461,8 +462,11 @@ def _input_count(sql: str) -> int:
     return sql.count("?") - _NAMED_ARGUMENT.findall(sql).count(_OUT_ARGUMENT)
 
 
-def _decode_parameters(data: bytes) -> Parameters:
-    """Decode bound parameters; binary values as hex, timestamps in ISO 8601."""
+def _decode_parameters(data: bytes, longdates: list[int]) -> Parameters:
+    """Decode bound parameters; binary values as hex, timestamps in ISO 8601.
+
+    ISO 8601 stops at microseconds, so the raw LONGDATE integers are collected in ``longdates``.
+    """
     values: Parameters = []
     offset = 0
     while offset < len(data):
@@ -476,6 +480,7 @@ def _decode_parameters(data: bytes) -> Parameters:
             offset += struct.calcsize(fmt)
         elif type_code == TypeId.LONGDATE:
             raw = struct.unpack_from("<q", data, offset)[0]
+            longdates.append(raw)
             values.append(_decode_instant(raw, 864_000_000_000, 10))
             offset += 8
         elif type_code == TypeId.SECONDDATE:
@@ -914,8 +919,11 @@ class Session:
         statement_id = struct.unpack("<Q", request.body(PartKind.STATEMENT_ID))[0]
         sql = self.statements[statement_id]
         rows, data = request.parts.get(PartKind.PARAMETERS, (1, b""))
-        parameters = _decode_parameters(data)
+        longdates: list[int] = []
+        parameters = _decode_parameters(data, longdates)
+        raw = {"longdates": longdates} if longdates else {}
         self.log.write(
+            **raw,
             session=self.session_id,
             event="execute",
             sql=sql,
