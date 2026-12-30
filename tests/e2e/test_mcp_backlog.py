@@ -48,6 +48,17 @@ def test_query_fetch_size_follows_the_requested_limit(standin: Server, tmp_path:
     assert _fetch_sizes(standin, "ROWS_50000") == {4}
 
 
+def test_query_fetch_size_is_capped_by_the_declared_column_widths(
+    standin: Server, tmp_path: Path
+) -> None:
+    with mcp(tmp_path, HANA_URL=standin.url) as client:
+        result = client.result("execute_sql", sql="SELECT * FROM WIDE_3000X5X2")
+    assert result["row_count"] == 3000
+    sizes = [entry["fetch_size"] for entry in standin.requests(MessageType.FETCH_NEXT)]
+    # Five NVARCHAR(5000) columns, 3 bytes a character, in a fetch budget of 32 MiB.
+    assert sizes and max(sizes) <= (32 << 20) // (5 * 15_000), sizes
+
+
 def test_catalog_fetch_size_follows_the_row_limit(standin: Server, tmp_path: Path) -> None:
     with mcp(tmp_path, HANA_URL=standin.url, MCP_ROW_LIMIT="1") as client:
         client.result("list_schemas")

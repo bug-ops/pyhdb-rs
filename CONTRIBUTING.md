@@ -174,7 +174,7 @@ cd python && pytest --benchmark-disable
 cargo llvm-cov --workspace --all-features --exclude hdbconnect-py
 ```
 
-The same checks run as mise tasks: `mise run test:rust`, `mise run test:rust-py`, `mise run test:doc`, `mise run test:python` (after `mise run wheel:build` and `mise run py:install-wheel`) and `mise run coverage:rust`. Python benchmarks run with `mise run bench:python`.
+The same checks run as mise tasks: `mise run test:rust`, `mise run test:rust-py`, `mise run test:doc`, `mise run test:python` (after `mise run wheel:build` and `mise run py:install-wheel`) and `mise run coverage:rust`. Python benchmarks run with `mise run bench:python`. `mise run doc:docsrs` builds the docs of `hdbconnect-arrow` and `hdbconnect-mcp` as docs.rs does, with every feature, and needs the nightly toolchain.
 
 ### End-to-end tests
 
@@ -252,7 +252,7 @@ mise run formal         # all five, in order
 
 The layers above prove the model; differential tests tie the Rust code to it. For three kernels (`days_from_civil`, `divide_half_even`, `rescale_i128`) `formal/Extracted/`, a separate Lake package, closes that gap: Charon and Aeneas translate the Rust code to Lean (`Generated/`), and proofs show that on the inputs their statements cover the translation does not panic and returns the model's result (`divide_half_even` is covered for divisors `10^0` to `10^38` only). The proofs rest on that translation and on the hand-written models of standard-library functions in `External/`.
 
-`formal:extract` downloads Aeneas and Mathlib (about 7 GB on disk) and a Rust nightly, with every download checked against a digest pinned in `formal/Extracted/tools.toml`. It needs Linux x86_64 or macOS on Apple silicon. Each run uninstalls the `nightly-2026-11-25` toolchain of your rustup home and installs it again with the components Charon needs, so other components or targets you added to that nightly are lost. `mise run formal` includes this task. When a change to a kernel moves the extracted code, run `bash formal/Extracted/scripts/extract.sh --update`, review the diff of `Generated/` and fix the proofs.
+`formal:extract` downloads Aeneas and Mathlib (about 7 GB on disk) and a Rust nightly, with every download checked against a digest pinned in `formal/Extracted/tools.toml`. It needs Linux x86_64 or macOS on Apple silicon. The nightly goes into a private rustup home, `formal/Extracted/.lake/rustup`, which every run builds anew; your own toolchains are left as they are. `mise run formal` includes this task. When a change to a kernel moves the extracted code, run `bash formal/Extracted/scripts/extract.sh --update`, review the diff of `Generated/` and fix the proofs.
 
 `formal:verify` re-checks the export of `formal:extract` against statements built without the proofs. Run on the machine that built the proofs it contains nothing; the verdict is the `formal-extract-verify` job.
 
@@ -279,7 +279,7 @@ The same holds for L3: `formal/Extracted/Spec/` and `formal/Extracted/External/`
    mise run deny
    ```
 
-   `mise run ci` runs the `CI Gate` checks in order: formatting, clippy (workspace and per MCP feature), ruff and mypy, the workflow checks (actionlint, zizmor, formal-verify isolation), Rust tests including `hdbconnect-py`, doc tests, the MSRV check, the wheel build, Python tests, the stub check and the end-to-end tests. The MCP Docker image and the Python 3.13, 3.14, 3.14t, 3.15 and 3.15t legs run only in CI (set `MISE_ENV=py313`, `py314`, `py314t`, `py315` or `py315t` to run the Python tasks, for example `MISE_ENV=py315 mise run test:python`, on that interpreter). No task needs a HANA instance: the end-to-end tests use the in-repository stand-in, and Python tests that need a live database skip themselves when `HANA_TEST_URI` is unset.
+   `mise run ci` runs the `CI Gate` checks in order: formatting, clippy (workspace and per MCP feature), ruff and mypy, the workflow checks (actionlint, zizmor, formal-verify isolation), Rust tests including `hdbconnect-py`, doc tests, the docs.rs build of the docs, the MSRV check, the wheel build, Python tests, the stub check and the end-to-end tests. The MCP Docker image and the Python 3.13, 3.14, 3.14t, 3.15 and 3.15t legs run only in CI (set `MISE_ENV=py313`, `py314`, `py314t`, `py315` or `py315t` to run the Python tasks, for example `MISE_ENV=py315 mise run test:python`, on that interpreter). No task needs a HANA instance: the end-to-end tests use the in-repository stand-in, and Python tests that need a live database skip themselves when `HANA_TEST_URI` is unset.
 
 4. **Update documentation**: If your changes affect the public API, update the relevant documentation
 
@@ -297,7 +297,7 @@ The same holds for L3: `formal/Extracted/Spec/` and `formal/Extracted/External/`
 - Ensure all CI checks pass
 - Add a `CHANGELOG.md` entry, and mark breaking changes
 
-CI requires the `CI Gate` check. It covers formatting, clippy, ruff, Rust tests on Linux, macOS and Windows, Python 3.12 to 3.15 tests (including free-threaded 3.14t and 3.15t) with a type stub check, both end-to-end jobs, the MCP Docker image, the MSRV build and the workflow checks (actionlint, zizmor, formal-verify isolation). The formal jobs are described in [Formal Verification](#formal-verification). `cargo deny` and dependency review run in a separate workflow. Documentation-only changes skip most build and test jobs.
+CI requires the `CI Gate` check. It covers formatting, clippy, ruff, Rust tests on Linux, macOS and Windows, Python 3.12 to 3.15 tests (including free-threaded 3.14t and 3.15t) with a type stub check, both end-to-end jobs, the MCP Docker image, the docs.rs build of the docs, the MSRV build and the workflow checks (actionlint, zizmor, formal-verify isolation). The formal jobs are described in [Formal Verification](#formal-verification). `cargo deny` and dependency review run in a separate workflow. Documentation-only changes skip most build and test jobs; the READMEs of `hdbconnect-arrow` and `hdbconnect-mcp` count as code, as their examples are doc tests.
 
 The Python test legs are listed once, in `.github/python-matrix.json`. Wheels are built only by the `.github/actions/build-wheels` action, which fails unless it produces exactly the `cp312-abi3`, `cp314-cp314t` and `cp315-abi3.abi3t` tags.
 

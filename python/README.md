@@ -128,6 +128,62 @@ print(df)
 conn.close()
 ```
 
+### Node.js, Bun and Deno
+
+A JavaScript program can load HANA results into [`nodejs-polars`](https://www.npmjs.com/package/nodejs-polars) without new bindings: a Python process writes an Arrow IPC stream to stdout, and `readIPCStream` loads it. The Python side needs PyArrow (`pip install pyhdb_rs pyarrow`), the JavaScript side `npm install nodejs-polars`.
+
+The writer, `export.py`:
+
+```python
+import sys
+
+import pyarrow as pa
+from pyhdb_rs import ArrowConfig, ConnectionBuilder
+
+conn = ConnectionBuilder.from_url("hdbsql://USER:PASSWORD@HOST:39017").build()
+reader = conn.execute_arrow(
+    "SELECT ORDER_ID, ORDER_DATE, TOTAL_AMOUNT FROM SALES_ORDERS",
+    config=ArrowConfig(floating_decimal_scale=10),
+)
+batches = pa.RecordBatchReader.from_stream(reader)
+with pa.ipc.new_stream(sys.stdout.buffer, batches.schema) as writer:
+    for batch in batches:
+        writer.write_batch(batch)
+conn.close()
+```
+
+The reader in TypeScript, `read.mts`:
+
+```typescript
+import { execFileSync } from "node:child_process";
+import pl from "nodejs-polars";
+
+const bytes = execFileSync("python", ["export.py"], { maxBuffer: 1 << 30 });
+const df = pl.readIPCStream(bytes);
+console.log(df.head().toString());
+
+// Cast 64-bit integers and decimals to strings to get exact values in JavaScript.
+const rows = df
+  .select(pl.col("ORDER_ID").cast(pl.Utf8), pl.col("TOTAL_AMOUNT").cast(pl.Utf8))
+  .toRecords();
+```
+
+Writing the stream:
+
+- Set `floating_decimal_scale` if the result has a `DECIMAL` column declared without precision and scale: `nodejs-polars` 0.26.2 cannot use the default `decimal256`. A value with more fraction digits than the scale fails the export unless you choose a rounding mode, see [Large values and decimals](#large-values-and-decimals).
+- A `SECONDDATE` or `LONGDATE` value outside 1677-09-21 to 2262-04-11 fails the export. Add `timestamp_unit=TimestampUnit.Microsecond` to the `ArrowConfig` for such data.
+- Stdout carries the stream, so print nothing else to it.
+- Check the exit status of the writer: after a failed export, the bytes already written can still load as a shorter frame. `execFileSync` throws on a non-zero status.
+- The data is not zero-copy: the whole stream is held in memory, up to `maxBuffer` bytes, and `readIPCStream` copies it into the frame.
+
+Reading values into JavaScript with `nodejs-polars` 0.26.2:
+
+- Use `toArray()` or `toRecords()`, not `Series.get()`. `get()` returns only the low 32 bits of an `Int64` and fails for boolean, decimal, date and time, and binary columns.
+- `Int64` values arrive as numbers and lose precision above 2^53. Cast the column to `pl.Utf8` first, then use `BigInt()` if you need an integer.
+- Decimal columns cannot be converted without a cast: `pl.Utf8` is exact, `pl.Float64` is approximate.
+- Binary columns cannot be converted, and a cast to `pl.Utf8` works only for valid UTF-8. Convert them in the query instead, for example with `BINTOHEX` for `VARBINARY`.
+- Dates and timestamps become JavaScript `Date` objects, which keep milliseconds only.
+
 ### Async support
 
 The async API provides full async/await support with connection pooling.

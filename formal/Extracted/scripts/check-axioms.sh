@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Checks that each refinement theorem has the type of its statement, and that every L3 declaration, used by a theorem
-# or not, depends only on the kernel's own axioms; sorryAx is rejected too.
+# or not, depends only on the kernel's own axioms; sorryAx is rejected too. No declaration of Generated,
+# External or Spec may replace its compiled code (implemented_by, extern, unproven csimp).
 # `build` runs lake build, which runs project code, and exports the proofs; nothing it produces is
 # trusted. `verify` builds Spec, Generated and External from a tree without proofs, and
 # the gate's Verify.lean checks the export against them in the kernel. Its verdict counts only
@@ -113,6 +114,7 @@ lean_bin=$(cd "$sealed/Extracted" && lean --print-prefix)/bin/lean
   done
   printf 'witness Hdb.Extracted.%s\n' "${proved[@]}"
   printf 'scan %s\n' Generated External Spec
+  printf 'overrides %s\n' Generated External Spec
   # shellcheck disable=SC2086
   printf 'import %s\n' $parent_modules $modules
   echo "own $sealed/Extracted/.lake/build/lib/lean"

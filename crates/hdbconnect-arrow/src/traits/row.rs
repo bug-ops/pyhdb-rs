@@ -9,6 +9,7 @@ use hdbconnect_async::HdbValue;
 #[cfg(any(test, feature = "test-utils"))]
 mod mock;
 #[cfg(any(test, feature = "test-utils"))]
+#[cfg_attr(docsrs, doc(cfg(feature = "test-utils")))]
 pub use mock::{MockRow, MockRowBuilder};
 
 /// Trait for types that can be used as row sources in batch processing.

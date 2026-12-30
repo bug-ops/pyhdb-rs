@@ -10,6 +10,10 @@ keywords = ["sap", "hana", "arrow", "database", "analytics"]
 categories = ["database", "api-bindings"]
 authors.workspace = true
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 [lints]
 workspace = true
 

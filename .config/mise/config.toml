@@ -21,7 +21,7 @@ UV_PYTHON_PREFERENCE = "only-system"
 UV_PROJECT = "{{config_root}}/python"
 RUSTFLAGS = "-D warnings"
 # Commit of bug-ops/pjs (must be on its main) that provides the lean-verify gate scripts.
-FORMAL_GATE_REV = "85e7fd7373eea1893a5b9c1e973178058af06782"
+FORMAL_GATE_REV = "6a7cabe1d184a48cd4269f3d679112db802f5cff"
 
 [tasks.fmt]
 description = "Format Rust sources"
@@ -83,6 +83,12 @@ run = "bash .config/mise/with-libpython.sh cargo test --doc --workspace --all-fe
 description = "Rustdoc gate with broken intra-doc link check"
 env = { RUSTDOCFLAGS = "--deny rustdoc::broken_intra_doc_links" }
 run = "cargo doc --no-deps --workspace"
+
+[tasks."doc:docsrs"]
+description = "Rustdoc of the published crates as docs.rs builds them: every feature, nightly doc(cfg)"
+# No RUSTFLAGS: new compiler lints of nightly are not what this checks.
+env = { RUSTFLAGS = "", RUSTDOCFLAGS = "--cfg docsrs -D warnings" }
+run = "cargo +nightly doc --no-deps --lib --all-features -p hdbconnect-arrow -p hdbconnect-mcp"
 
 [tasks.deny]
 description = "cargo-deny policy check"
@@ -266,6 +272,7 @@ run = [
   { task = "test:rust" },
   { task = "test:rust-py" },
   { task = "test:doc" },
+  { task = "doc:docsrs" },
   { task = "msrv" },
   { task = "wheel:build" },
   { task = "py:install-wheel" },

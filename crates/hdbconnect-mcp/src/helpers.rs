@@ -7,14 +7,14 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use deadpool::managed;
-use hdbconnect_async::{Connection, HdbError, HdbValue, ResultSet, Row};
+use hdbconnect_async::{Connection, HdbError, HdbValue, ResultSet, Row, TypeId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 use tracing::Instrument;
 
 use crate::access::Tool;
-use crate::constants::{MAX_RESPONSE_BYTES, MAX_VALUE_BYTES};
+use crate::constants::{MAX_FETCH_BYTES, MAX_RESPONSE_BYTES, MAX_VALUE_BYTES};
 use crate::pool::{Pool, SessionLease};
 use crate::{Error, PoolError};
 
@@ -66,6 +66,74 @@ fn pool_error(error: managed::PoolError<HdbError>) -> Error {
 /// Rows asked for by the first fetch of a result set, before their size is known.
 pub const FIRST_FETCH_ROWS: usize = 32;
 const MAX_FETCH_ROWS: usize = 1024;
+
+/// Most rows one fetch of a result set asks for, judged by the column widths it declares.
+///
+/// [`fetch_size`] only sees the rows already read, so this is what bounds a fetch whose rows
+/// are far wider than those before them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FetchCeiling(usize);
+
+impl FetchCeiling {
+    /// As many rows of the given `(type, precision)` columns as fit into [`MAX_FETCH_BYTES`],
+    /// but no fewer than the first fetch of a result set asks for.
+    fn of(columns: impl IntoIterator<Item = (TypeId, i16)>) -> Self {
+        let row_bytes = columns
+            .into_iter()
+            .map(|(type_id, precision)| declared_bytes(type_id, precision))
+            .fold(0, usize::saturating_add);
+        Self((MAX_FETCH_BYTES / row_bytes.max(1)).clamp(FIRST_FETCH_ROWS, MAX_FETCH_ROWS))
+    }
+}
+
+/// Most memory one value of a column takes in a fetched row, as far as its type declares it.
+///
+/// The content of a LOB, which the server prefetches in part, and the items of an array are
+/// not declared and so not counted.
+const fn declared_bytes(type_id: TypeId, precision: i16) -> usize {
+    // Negative for LOB types, which declare no length.
+    let declared = if precision < 0 {
+        0
+    } else {
+        precision.unsigned_abs() as usize
+    };
+    let content = match type_id {
+        // At most 3 bytes of UTF-8 for each declared character.
+        TypeId::CHAR
+        | TypeId::VARCHAR
+        | TypeId::NCHAR
+        | TypeId::NVARCHAR
+        | TypeId::STRING
+        | TypeId::NSTRING
+        | TypeId::SHORTTEXT
+        | TypeId::ALPHANUM => declared * 3,
+        TypeId::BINARY | TypeId::VARBINARY | TypeId::BSTRING | TypeId::POINT => declared,
+        // A geometry can be far longer than any width that `precision` can declare.
+        TypeId::GEOMETRY => usize::MAX,
+        TypeId::TINYINT
+        | TypeId::SMALLINT
+        | TypeId::INT
+        | TypeId::BIGINT
+        | TypeId::DECIMAL
+        | TypeId::REAL
+        | TypeId::DOUBLE
+        | TypeId::CLOB
+        | TypeId::NCLOB
+        | TypeId::BLOB
+        | TypeId::BOOLEAN
+        | TypeId::BLOCATOR
+        | TypeId::TEXT
+        | TypeId::BINTEXT
+        | TypeId::LONGDATE
+        | TypeId::SECONDDATE
+        | TypeId::DAYDATE
+        | TypeId::SECONDTIME
+        | TypeId::FIXED8
+        | TypeId::FIXED12
+        | TypeId::FIXED16 => 0,
+    };
+    size_of::<HdbValue<'static>>().saturating_add(content)
+}
 
 /// Pull at most `max` rows; the rest of the result set is never fetched.
 pub async fn take_rows(mut result_set: ResultSet, max: usize) -> Result<Vec<Row>, HdbError> {
@@ -219,32 +287,41 @@ impl ResponseBudget {
 
     /// Convert a single value, `None` if it does not fit into what is left.
     pub async fn convert_value(&mut self, value: HdbValue<'_>) -> crate::Result<Option<Value>> {
-        let (mut rows, _) = self.convert_rows(1, std::iter::once([value])).await?;
+        let (mut rows, _) = self
+            .convert_rows(1, FetchCeiling(MAX_FETCH_ROWS), std::iter::once([value]))
+            .await?;
         Ok(rows.pop().and_then(|mut row| row.pop()))
     }
 
     /// Read and convert at most `max_rows` rows, reporting whether any row was left out.
     ///
-    /// Each fetch asks for about as many rows as the byte budget still holds, so that a
-    /// wide result is not buffered before the limit applies. The first row that exceeds
-    /// the budget ends the read.
+    /// Each fetch asks for about as many rows as the byte budget still holds, and no more
+    /// than the declared column widths allow, so that a wide result is not buffered before
+    /// the limit applies. The first row that exceeds the budget ends the read.
     pub async fn read_rows(
         &mut self,
         conn: &Connection,
         result_set: ResultSet,
         max_rows: usize,
     ) -> crate::Result<(Vec<Vec<Value>>, bool)> {
+        let ceiling = FetchCeiling::of(
+            result_set
+                .metadata()
+                .iter()
+                .map(|field| (field.type_id(), field.precision())),
+        );
         let source = Fetching {
             conn,
             result_set,
             asked: None,
         };
-        self.convert_rows(max_rows, source).await
+        self.convert_rows(max_rows, ceiling, source).await
     }
 
     async fn convert_rows<'a, S>(
         &mut self,
         max_rows: usize,
+        ceiling: FetchCeiling,
         mut source: S,
     ) -> crate::Result<(Vec<Vec<Value>>, bool)>
     where
@@ -258,7 +335,13 @@ impl ResponseBudget {
             let mut converted = Vec::new();
             loop {
                 let used = at_start - self.remaining_bytes;
-                let size = fetch_size(self.remaining_bytes, used, converted.len(), max_rows);
+                let size = fetch_size(
+                    self.remaining_bytes,
+                    used,
+                    converted.len(),
+                    max_rows,
+                    ceiling,
+                );
                 let Some(row) = source.next_row(size).await? else {
                     return Ok((converted, false));
                 };
@@ -341,14 +424,19 @@ where
 /// `used` bytes, and no more than one past `max_rows`, which tells that the result is longer.
 ///
 /// The average misjudges rows that are far wider than those before them, so one fetch also
-/// asks for no more than the largest power of two among the rows already read. That bounds
-/// the damage early in a result only: after about a thousand narrow rows one fetch can still
-/// buffer [`MAX_FETCH_ROWS`] wide ones, which can be hundreds of megabytes.
-fn fetch_size(remaining: usize, used: usize, read: usize, max_rows: usize) -> u32 {
+/// asks for no more than the largest power of two among the rows already read, and never
+/// more than `ceiling`.
+fn fetch_size(
+    remaining: usize,
+    used: usize,
+    read: usize,
+    max_rows: usize,
+    ceiling: FetchCeiling,
+) -> u32 {
     let cap = read
         .max(FIRST_FETCH_ROWS)
         .isolate_highest_one()
-        .min(MAX_FETCH_ROWS);
+        .min(ceiling.0);
     let affordable = used.checked_div(read).map_or(FIRST_FETCH_ROWS, |row_size| {
         (remaining / row_size.max(1)).clamp(1, cap)
     });
@@ -528,13 +616,16 @@ mod tests {
         assert_eq!(result["total_bytes"], json!(size));
     }
 
+    /// The ceiling of a result set whose columns declare no width.
+    const WIDEST: FetchCeiling = FetchCeiling(MAX_FETCH_ROWS);
+
     async fn convert<const N: usize>(
         budget: &mut ResponseBudget,
         rows: [Vec<HdbValue<'static>>; N],
         max_rows: usize,
     ) -> (Vec<Vec<Value>>, bool) {
         budget
-            .convert_rows(max_rows, rows.into_iter())
+            .convert_rows(max_rows, WIDEST, rows.into_iter())
             .await
             .unwrap()
     }
@@ -570,14 +661,16 @@ mod tests {
 
     #[test]
     fn fetch_size_follows_the_budget_and_the_row_limit() {
-        assert_eq!(fetch_size(MAX_RESPONSE_BYTES, 0, 0, usize::MAX), 32);
-        assert_eq!(fetch_size(MAX_RESPONSE_BYTES, 0, 0, 5), 6);
-        assert_eq!(fetch_size(1000, 3200, 32, usize::MAX), 10);
-        assert_eq!(fetch_size(50, 3200, 32, usize::MAX), 1);
-        assert_eq!(fetch_size(MAX_RESPONSE_BYTES, 32, 32, 40), 9);
-        assert_eq!(fetch_size(MAX_RESPONSE_BYTES, 32, 32, 32), 1);
+        let size =
+            |remaining, used, read, max_rows| fetch_size(remaining, used, read, max_rows, WIDEST);
+        assert_eq!(size(MAX_RESPONSE_BYTES, 0, 0, usize::MAX), 32);
+        assert_eq!(size(MAX_RESPONSE_BYTES, 0, 0, 5), 6);
+        assert_eq!(size(1000, 3200, 32, usize::MAX), 10);
+        assert_eq!(size(50, 3200, 32, usize::MAX), 1);
+        assert_eq!(size(MAX_RESPONSE_BYTES, 32, 32, 40), 9);
+        assert_eq!(size(MAX_RESPONSE_BYTES, 32, 32, 32), 1);
         // The cap is the largest power of two among the rows read.
-        for (read, size) in [
+        for (read, expected) in [
             (1, 32),
             (32, 32),
             (63, 32),
@@ -586,11 +679,46 @@ mod tests {
             (5000, 1024),
         ] {
             assert_eq!(
-                fetch_size(MAX_RESPONSE_BYTES, read, read, usize::MAX),
-                size,
+                size(MAX_RESPONSE_BYTES, read, read, usize::MAX),
+                expected,
                 "{read}"
             );
         }
+        let ceiling = FetchCeiling(100);
+        assert_eq!(
+            fetch_size(MAX_RESPONSE_BYTES, 5000, 5000, usize::MAX, ceiling),
+            100
+        );
+    }
+
+    #[test]
+    fn declared_widths_set_the_fetch_ceiling() {
+        let narrow = [(TypeId::INT, 10), (TypeId::NVARCHAR, 20)];
+        assert_eq!(FetchCeiling::of(narrow), WIDEST);
+        let lobs = [(TypeId::NCLOB, -1), (TypeId::BLOB, -1)];
+        assert_eq!(FetchCeiling::of(lobs), WIDEST);
+        assert_eq!(FetchCeiling::of([]), WIDEST);
+
+        let of_columns = |count, column| FetchCeiling::of(std::iter::repeat_n(column, count));
+        let FetchCeiling(text) = of_columns(5, (TypeId::NVARCHAR, 5000));
+        assert!((400..=MAX_FETCH_BYTES / 75_000).contains(&text), "{text}");
+        let FetchCeiling(binary) = of_columns(10, (TypeId::VARBINARY, 5000));
+        assert!(
+            (600..=MAX_FETCH_BYTES / 50_000).contains(&binary),
+            "{binary}"
+        );
+        // Fixed-width values declare no content, so only their own size counts.
+        let FetchCeiling(fixed) = of_columns(2000, (TypeId::BIGINT, 19));
+        assert!(
+            (FIRST_FETCH_ROWS + 1..MAX_FETCH_ROWS).contains(&fixed),
+            "{fixed}"
+        );
+
+        let smallest = FetchCeiling(FIRST_FETCH_ROWS);
+        assert_eq!(of_columns(100, (TypeId::NVARCHAR, 5000)), smallest);
+        let geometry = [(TypeId::GEOMETRY, 0), (TypeId::INT, 10)];
+        assert_eq!(FetchCeiling::of(geometry), smallest);
+        assert_eq!(FetchCeiling::of([(TypeId::POINT, 0)]), WIDEST);
     }
 
     /// A result set that hands out rows of the given widths and records the bytes of
@@ -621,7 +749,7 @@ mod tests {
     }
 
     /// Bytes per fetch of reading rows of `widths` under the default row limit.
-    async fn fetched_bytes(widths: Vec<usize>) -> Vec<usize> {
+    async fn fetched_bytes(widths: Vec<usize>, ceiling: FetchCeiling) -> Vec<usize> {
         let mut fetched = Vec::new();
         let source = Buffered {
             widths: widths.into_iter(),
@@ -629,7 +757,7 @@ mod tests {
             fetched: &mut fetched,
         };
         let mut budget = ResponseBudget::new(Duration::from_mins(1));
-        budget.convert_rows(10_000, source).await.unwrap();
+        budget.convert_rows(10_000, ceiling, source).await.unwrap();
         fetched
     }
 
@@ -638,7 +766,7 @@ mod tests {
         let widths = std::iter::once(1_000_000)
             .chain(std::iter::repeat_n(50, 10_000))
             .collect();
-        let fetched = fetched_bytes(widths).await;
+        let fetched = fetched_bytes(widths, WIDEST).await;
         assert!(fetched.len() <= 15, "{fetched:?}");
         assert!(
             fetched.iter().all(|&bytes| bytes < 1_100_000),
@@ -651,10 +779,24 @@ mod tests {
         let widths = std::iter::repeat_n(1, 32)
             .chain(std::iter::repeat_n(200_000, 1_000))
             .collect();
-        let fetched = fetched_bytes(widths).await;
+        let fetched = fetched_bytes(widths, WIDEST).await;
         assert_eq!(fetched.len(), 3, "{fetched:?}");
         assert!(
             fetched.iter().all(|&bytes| bytes <= 32 * 200_000),
+            "{fetched:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn declared_widths_bound_a_fetch_after_many_narrow_rows() {
+        let widths = std::iter::repeat_n(1, 2_000)
+            .chain(std::iter::repeat_n(75_000, 2_000))
+            .collect();
+        // The widest rows fill five NVARCHAR(5000) columns with 3-byte characters.
+        let ceiling = FetchCeiling::of([(TypeId::NVARCHAR, 5000); 5]);
+        let fetched = fetched_bytes(widths, ceiling).await;
+        assert!(
+            fetched.iter().all(|&bytes| bytes <= MAX_FETCH_BYTES),
             "{fetched:?}"
         );
     }

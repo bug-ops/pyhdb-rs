@@ -59,6 +59,7 @@ pub use error::{AuthError, Result};
 pub use jwks::{JwkSet, JwksCache, JwksRefresh, JwksRefreshTask};
 pub use jwt::JwtValidator;
 #[cfg(feature = "http")]
+#[cfg_attr(docsrs, doc(cfg(feature = "http")))]
 pub use middleware::{AuthState, jwt_auth_middleware};
 #[cfg(feature = "http")]
 pub(crate) use oidc::discover_jwks_uri;

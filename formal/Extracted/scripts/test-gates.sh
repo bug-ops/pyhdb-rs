@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Negative tests of check-approval.sh, check-axioms.sh, fetch-mathlib.sh and fetch-tools.sh: each
-# tampering must be rejected for its own reason, on a throwaway copy of formal/ with an approval
+# Negative tests of check-approval.sh, check-axioms.sh, extract.sh, fetch-mathlib.sh and
+# fetch-tools.sh: each tampering must be rejected for its own reason, on a throwaway copy of formal/ with an approval
 # record that the test writes itself, so the result does not depend on the real one.
 # Usage: test-gates.sh approval | axioms | mathlib | rustup
 #   approval  needs git and the gate scripts (lib.sh), and no Lean
 #   axioms    needs `lake build` in this checkout, whose Lake dependencies the copy borrows
 #   mathlib   needs git, no Lean and no network: a stub `lake` serves the files
-#   rustup    needs git, no network: stub `curl` and `rustup` serve and record the installation
+#   rustup    needs git, no network and no Lean: stub `curl`, `rustup`, `charon` and `aeneas` serve and
+#             record the installation and the extraction
 # Exit codes: 0 passed, 1 failed, 2 usage.
 set -euo pipefail
 
@@ -181,9 +182,11 @@ STUB
   echo third >"$SERVED/0000000000000003.ltar"
   refuses "an extra file"
 elif [[ $suite == rustup ]]; then
+  # STUB_HOME stands for the developer's own rustup home, which no script may touch.
   export SERVED=$work/served INSTALLED=$work/installed STUB_HOME=$work/rustup-home
+  export EXTRACTED=$work/extracted GENERATED=$pkg/Generated
   mkdir -p "$work/bin" "$SERVED" "$ext/.lake"
-  printf '/bin\n/served\n/installed\n' >>"$work/.git/info/exclude"
+  printf '/bin\n/served\n/installed\n/rustup-home\n/extracted\n' >>"$work/.git/info/exclude"
   cat >"$work/bin/curl" <<'STUB'
 #!/usr/bin/env bash
 while (($# > 1)); do
@@ -194,9 +197,14 @@ cp "$SERVED/${1##*/}" "$out"
 STUB
   cat >"$work/bin/rustup" <<'STUB'
 #!/usr/bin/env bash
+home=${RUSTUP_HOME:-$STUB_HOME}
 case "$1 $2" in
-  'show home') echo "$STUB_HOME" ;;
-  'toolchain install') echo "$RUSTUP_DIST_SERVER" >"$INSTALLED" ;;
+  'show home') echo "$home" ;;
+  'toolchain uninstall') rm -rf "${home:?}/toolchains/$3" ;;
+  'toolchain install')
+    echo "$RUSTUP_DIST_SERVER" >"$INSTALLED"
+    mkdir -p "$home/toolchains/$3-stub"
+    ;;
   *) exit 1 ;;
 esac
 STUB
@@ -221,10 +229,28 @@ STUB
   # A stand-in for the Aeneas release, already downloaded and pinned.
   mkdir "$work/served/aeneas"
   echo "channel = \"$toolchain\"" >"$SERVED/aeneas/rust-toolchain"
+  cat >"$SERVED/aeneas/charon" <<'STUB'
+#!/usr/bin/env bash
+echo "$RUSTUP_HOME $CHARON_CACHE_DIR ${RUSTUP_TOOLCHAIN-unset}" >"$EXTRACTED"
+while (($# > 1)); do
+  [[ $1 != --dest-file ]] || echo llbc >"$2"
+  shift
+done
+STUB
+  cat >"$SERVED/aeneas/aeneas" <<'STUB'
+#!/usr/bin/env bash
+while (($# > 1)); do
+  [[ $1 != -dest ]] || dest=$2
+  shift
+done
+mkdir -p "$dest/Generated"
+cp "$GENERATED"/*.lean "$dest/Generated/"
+STUB
+  chmod +x "$SERVED/aeneas/charon" "$SERVED/aeneas/aeneas"
   tag=$(sed -n 's/^aeneas_tag = "\(.*\)"$/\1/p' "$pkg/tools.toml")
   mkdir -p "$ext/.lake/dl/$tag"
   for platform in linux-x86_64 macos-aarch64; do
-    tar -czf "$ext/.lake/dl/$tag/aeneas-$platform.tar.gz" -C "$SERVED/aeneas" rust-toolchain
+    tar -czf "$ext/.lake/dl/$tag/aeneas-$platform.tar.gz" -C "$SERVED/aeneas" rust-toolchain charon aeneas
   done
 
   if command -v sha256sum >/dev/null; then sha=(sha256sum); else sha=(shasum -a 256); fi
@@ -238,12 +264,43 @@ STUB
   git -C "$work" add -A
   commit pinned
 
+  own=()
+  for host in x86_64-unknown-linux-gnu aarch64-apple-darwin; do
+    own+=("$STUB_HOME/toolchains/$toolchain-$host")
+  done
+  mkdir -p "${own[@]}"
+  private=$ext/.lake/rustup
+
   fetch() {
-    PATH=$work/bin:$PATH bash "$ext/scripts/fetch-tools.sh"
+    PATH=$work/bin:$PATH RUSTUP_HOME=$STUB_HOME bash "$ext/scripts/fetch-tools.sh"
+  }
+
+  extract() {
+    PATH=$work/bin:$PATH RUSTUP_HOME=$STUB_HOME RUSTUP_TOOLCHAIN=stable bash "$ext/scripts/extract.sh"
   }
 
   accepts fetch
   [[ $(cat "$INSTALLED") == "file://$ext/.lake/dl/$toolchain" ]] || die "rustup did not install from the local mirror"
+  for dir in "${own[@]}"; do
+    [[ -d $dir ]] || die "fetch removed the developer's toolchain $dir"
+  done
+  [[ -d $private/toolchains/$toolchain-stub ]] || die "fetch did not install into $private"
+  touch "$private/stale"
+  accepts fetch
+  [[ ! -e $private/stale ]] || die "fetch kept the rustup home of an earlier run"
+
+  accepts extract
+  [[ $(cat "$EXTRACTED") == "$private $ext/.lake/charon-cache unset" ]] ||
+    die "Charon did not run with the private rustup home: $(cat "$EXTRACTED")"
+  touch "$ext/Generated/.DS_Store"
+  accepts extract
+  rm "$ext/Generated/.DS_Store"
+  echo '-- drift' >>"$ext/Generated/Funs.lean"
+  rejects extract "the code and formal/Extracted/Generated differ"
+  rm -rf "${private:?}" "$EXTRACTED"
+  rejects extract "in formal/Extracted/.lake/rustup"
+  [[ ! -e $EXTRACTED ]] || die "Charon ran without the private toolchain"
+
   rm "$INSTALLED"
   # An entry that rustup prefers over the pinned one must not reach it.
   printf 'zst_url = "https://static.rust-lang.org/dist/%s/evil.tar.zst"\n' "$date" >>"$SERVED/channel-rust-nightly.toml"
@@ -272,6 +329,17 @@ else
   }
 
   accepts axioms
+  # override MODULE ATTRIBUTE: the compiled code of a trusted definition no longer is what proofs see.
+  override() {
+    printf '\nnamespace Hdb.Extracted\ndef planted : Nat := 0\ndef plantedImpl : Nat := 1\nattribute [%s] planted\nend Hdb.Extracted\n' \
+      "$2" >>"$ext/$1.lean"
+  }
+  override Generated/Funs 'implemented_by Hdb.Extracted.plantedImpl'
+  rejects axioms "Hdb.Extracted.planted uses implemented_by without an exception"
+  override External/FunsExternal 'extern "lean_nat_succ"'
+  rejects axioms "Hdb.Extracted.planted uses extern without an exception"
+  override Spec/Kernels 'implemented_by Hdb.Extracted.plantedImpl'
+  rejects axioms "Hdb.Extracted.planted uses implemented_by without an exception"
   proofs 'theorem divideHalfEven_refines : True := trivial'
   rejects axioms "the type of Hdb.Extracted.divideHalfEven_refines is not Hdb.Extracted.divideHalfEvenRefines"
   proofs 'theorem divideHalfEven_refines : divideHalfEvenRefines := by sorry'

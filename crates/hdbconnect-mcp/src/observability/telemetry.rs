@@ -79,6 +79,13 @@ pub fn init_telemetry(config: &TelemetryConfig) -> Result<()> {
             "OpenTelemetry initialized with endpoint: {}",
             redacted_endpoint(endpoint)
         );
+        if lacks_scheme(endpoint) {
+            tracing::warn!(
+                "The OTLP endpoint has no scheme, so the exporter connects with TLS unless \
+                 OTEL_EXPORTER_OTLP_TRACES_INSECURE, or if that is unset \
+                 OTEL_EXPORTER_OTLP_INSECURE, is true; write it with http:// or https://"
+            );
+        }
     } else {
         tracing_subscriber::registry()
             .with(filter)
@@ -91,11 +98,48 @@ pub fn init_telemetry(config: &TelemetryConfig) -> Result<()> {
     Ok(())
 }
 
+/// Whether the exporter chooses the transport of `endpoint` itself.
+///
+/// This is the rule of `opentelemetry-otlp`: a scheme is written only if `://` comes before
+/// any path, query or fragment. Parsing as a URL would read `localhost` of `localhost:4317`
+/// as a scheme.
+fn lacks_scheme(endpoint: &str) -> bool {
+    !endpoint.is_empty()
+        && endpoint
+            .split_once("://")
+            .is_none_or(|(scheme, _)| scheme.contains(['/', '?', '#']))
+}
+
 /// Shutdown OpenTelemetry and flush pending traces
 pub fn shutdown_telemetry() {
     if let Some(provider) = TRACER_PROVIDER.get()
         && let Err(e) = provider.shutdown()
     {
         tracing::warn!("Failed to shutdown tracer provider: {e:?}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_scheme_is_judged_as_the_exporter_judges_it() {
+        for endpoint in [
+            "127.0.0.1:4317",
+            "localhost:4317",
+            "collector",
+            "collector:4317/path://x",
+        ] {
+            assert!(lacks_scheme(endpoint), "{endpoint}");
+        }
+        for endpoint in [
+            "http://127.0.0.1:4317",
+            "https://collector",
+            "unix:///tmp/otlp",
+            "",
+        ] {
+            assert!(!lacks_scheme(endpoint), "{endpoint}");
+        }
     }
 }
