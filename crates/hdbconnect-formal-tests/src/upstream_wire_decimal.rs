@@ -18,7 +18,7 @@
 //! instead of a `BigDecimal`; the arithmetic is unchanged.
 
 use bigdecimal::BigDecimal;
-use num_bigint::{BigInt, Sign};
+use bigdecimal::num_bigint::{BigInt, Sign};
 use num_traits::Zero;
 
 /// Lowest exponent of the wire format.

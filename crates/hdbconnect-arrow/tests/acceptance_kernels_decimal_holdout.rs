@@ -6,6 +6,7 @@
 mod kernels_decimal;
 
 use arrow_buffer::i256;
+use bigdecimal::num_bigint::BigInt;
 use hdbconnect_arrow::formal::{
     Inexact, rescale_i128, rescale_to_i128, rescale_to_i256, round_half_even,
 };
@@ -13,7 +14,6 @@ use kernels_decimal::{
     big, i128_bounds, i256_bounds, i256_of, mantissa_strategy, pow10, reference_rescale,
     reference_round_half_even, scale_strategy,
 };
-use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 use proptest::prelude::*;
 

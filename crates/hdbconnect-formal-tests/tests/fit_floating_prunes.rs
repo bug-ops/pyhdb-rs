@@ -10,8 +10,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use bigdecimal::BigDecimal;
+use bigdecimal::num_bigint::BigInt;
 use hdbconnect_arrow::formal::{DecimalBindError, DecimalFit, fit_floating};
-use num_bigint::BigInt;
 
 const DEADLINE: Duration = Duration::from_secs(20);
 

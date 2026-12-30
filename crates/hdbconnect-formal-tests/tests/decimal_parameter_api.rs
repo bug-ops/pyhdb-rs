@@ -7,10 +7,10 @@
 use std::str::FromStr;
 
 use bigdecimal::BigDecimal;
+use bigdecimal::num_bigint::BigInt;
 use hdbconnect_arrow::formal::{DecimalBindError, DecimalFit, fit_floating};
 use hdbconnect_formal_tests::strategy::edge_mantissas;
 use hdbconnect_formal_tests::upstream_wire_decimal::{big_decimal_to_wire_decimal, wire_elements};
-use num_bigint::BigInt;
 
 /// The number the server reads back from what the driver writes for `number`.
 fn arrives(number: &BigDecimal) -> Option<BigDecimal> {

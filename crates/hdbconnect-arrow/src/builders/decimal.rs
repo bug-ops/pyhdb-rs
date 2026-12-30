@@ -13,7 +13,7 @@ use arrow_array::ArrayRef;
 use arrow_array::builder::{ArrayBuilder, Decimal128Builder, Decimal256Builder};
 use arrow_buffer::i256;
 use arrow_schema::DataType;
-use num_bigint::BigInt;
+use bigdecimal::num_bigint::BigInt;
 
 use crate::Result;
 pub(crate) use crate::kernels::decimal::{FLOATING_DECIMAL_PRECISION, FLOATING_DECIMAL_SCALE};

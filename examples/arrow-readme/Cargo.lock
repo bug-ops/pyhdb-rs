@@ -1953,7 +1953,6 @@ dependencies = [
  "arrow-schema",
  "bigdecimal",
  "hdbconnect_async",
- "num-bigint 0.4.8",
  "num-traits",
  "thiserror",
 ]
