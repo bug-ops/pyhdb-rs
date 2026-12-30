@@ -8,19 +8,23 @@ tags:
   - arrow
   - research
 created: 2026-12-30
-status: proposed
+status: in-progress
 related:
   - "[[constitution]]"
   - "[[004-arrow-conversion/spec|004 Arrow conversion]]"
   - "[[005-python-dbapi/spec|005 Python synchronous driver]]"
+  - "[[006-python-async-and-pool/spec|006 Python async and pool]]"
+  - "[[012-typescript-polars-bindings/plan|012 plan]]"
+  - "[[012-typescript-polars-bindings/tasks|012 tasks]]"
   - "[[nfr]]"
 ---
 
 # Feature: HANA results as Polars DataFrames for TypeScript and JavaScript
 
 > [!info] Metadata
-> **Status**: proposed (research; maintainer decision pending)
-> **Type**: research, priority P2
+> **Status**: in progress (accepted by the maintainer on 2026-12-30, section 11)
+> **Type**: feature (#579), priority P2
+> **Plan**: [[012-typescript-polars-bindings/plan|plan]], [[012-typescript-polars-bindings/tasks|tasks]]
 > **Baseline**: commit 5afdc3f; external facts checked 2026-12-30
 > **Evidence labels**: *verified (local trial)* was run locally without HANA; *verified (source read)* was read in the named source; *verified (registry/docs)* was checked against a package registry or vendor documentation; *not verified* has not been run. Nothing in this spec has been run against a real SAP HANA.
 
@@ -52,9 +56,11 @@ The data path is **not zero-copy**: it copies at least when the record batch is 
 - Browser and WebAssembly builds
 - An ORM-like or query-builder API
 - Writing from JavaScript DataFrames to HANA (first release)
+- Publishing to npm (a separate change; `package.json` stays private)
 - Upstream changes to `nodejs-polars`
-- Changes to the Python API or the MCP server
-- Android builds
+- Changes to the behaviour of the Python API or the MCP server (the Python internals are refactored for FR-015)
+- Android and Windows arm64 builds
+- Output values of `OUT` and `INOUT` procedure parameters, as in [[005-python-dbapi/spec|005]]
 
 ## 2. User Stories
 
@@ -108,7 +114,7 @@ THEN a typed error is raised before any batch is encoded
 
 ## 3. Functional Requirements
 
-Requirements describe the recommended direction and apply if the maintainer accepts it.
+Requirements describe the accepted direction. FR-017 to FR-030 and the changes to FR-008 to FR-010 are maintainer decisions of 2026-12-30.
 
 ### FR-001
 
@@ -156,15 +162,13 @@ THE SYSTEM SHALL pass query values to HANA only as bound parameters, never by SQ
 
 ### FR-008
 
-WHEN a parameter value cannot be represented exactly in its target type THE SYSTEM SHALL reject it with a typed error. This includes a JavaScript `number` that is not a safe integer bound to an integer column; `bigint` SHALL be accepted for 64-bit integers. Decimal and floating range checks SHALL be the shared ones in `hdbconnect-arrow`.
+WHEN a parameter value cannot be represented exactly in its target type THE SYSTEM SHALL reject it with a typed error. This includes a JavaScript `number` that is not a safe integer bound to an integer column, and a `Date` that the target type cannot hold exactly (FR-024); `bigint` SHALL be accepted for 64-bit integers. Decimal and floating range checks SHALL be the shared ones in `hdbconnect-arrow`.
 
 **Priority**: must
 
 ### FR-009
 
-THE SYSTEM SHALL NOT emit `Decimal256` on the Polars path. For floating `DECIMAL` and `SMALLDECIMAL` columns it SHALL use an explicit `Decimal128(38, scale)` mapping, or fail with a clear error before encoding. A value that does not fit the chosen scale SHALL fail unless the caller opted into rounding.
-
-Whether the package defaults the scale or requires it is open (OQ-1).
+THE SYSTEM SHALL NOT emit `Decimal256` on the Polars path. For floating `DECIMAL` and `SMALLDECIMAL` columns it SHALL use a `Decimal128(38, scale)` mapping with the caller's `floatingDecimalScale`. There is no default scale: without it THE SYSTEM SHALL fail with a `ProgrammingError` that names the column and the option, before encoding. A value that does not fit the chosen scale SHALL fail unless the caller opted into rounding.
 
 **Priority**: must
 
@@ -206,9 +210,104 @@ THE SYSTEM SHALL use one implementation of connection setup and type mapping, sh
 
 ### FR-016 (phase 0, no new bindings)
 
-THE PROJECT SHALL be able to document a recipe in which a Python process using `pyhdb_rs` writes Arrow IPC, with `floating_decimal_scale` set, and Node reads it with `readIPCStream`. The IPC compatibility is verified (local trial); the end-to-end recipe against HANA is not verified.
+Shipped in #587. THE PROJECT SHALL be able to document a recipe in which a Python process using `pyhdb_rs` writes Arrow IPC, with `floating_decimal_scale` set, and Node reads it with `readIPCStream`. The IPC compatibility is verified (local trial); the end-to-end recipe against HANA is not verified.
 
 **Priority**: should
+
+### FR-017
+
+WHEN `execute` is called THE SYSTEM SHALL run one statement with bound parameters and return the number of affected rows, 0 for DDL. A statement that returns a result set SHALL give a `ProgrammingError` that says the statement ran.
+
+**Priority**: must
+
+### FR-018
+
+WHEN `executeBatch` is called THE SYSTEM SHALL execute the statement for every row and return the total number of affected rows. IF a row is refused by the binding rules THEN nothing SHALL be sent and the error SHALL name the row. With no rows the result is 0 and nothing is sent.
+
+**Priority**: must
+
+### FR-019
+
+THE SYSTEM SHALL provide transactions: autocommit on by default, `commit`, `rollback` and an `autocommit` setting. Calls on one connection SHALL run in the order they were made, whether or not the caller awaited them. An `autocommit` assignment SHALL apply to calls made after it, not to earlier ones.
+
+**Priority**: must
+
+### FR-020
+
+WHEN `call` is used THE SYSTEM SHALL execute a stored procedure with `IN` parameters and return all its result sets in server order. The procedure name (`proc` or `schema.proc`) SHALL be validated as an identifier.
+
+**Priority**: must
+
+### FR-021
+
+THE SYSTEM SHALL provide a connection pool with a maximum size, an acquisition timeout and a status (size, available, maximum), consistent with [[006-python-async-and-pool/spec|006]] FR-004, FR-006, FR-008 and FR-009. A connection whose exchange is abandoned (FR-027) SHALL be detached and not counted in the status. WHILE the number of detached sessions still running equals the maximum size THE SYSTEM SHALL NOT open replacements, so `acquire` ends in its timeout and open sessions never exceed twice the maximum size.
+
+**Priority**: must
+
+### FR-022
+
+WHEN a pooled connection is reused THE SYSTEM SHALL reset it as [[006-python-async-and-pool/spec|006]] FR-005 requires, including the autocommit setting. WHEN a pooled connection is closed or finalized while a transaction may be open THE SYSTEM SHALL roll it back before it returns to the pool, and SHALL detach it if that fails. A transaction may be open from the moment a statement is sent with autocommit off until a successful `commit`, `rollback` or statement with autocommit on; the current value of the `autocommit` setting does not decide it.
+
+**Priority**: must
+
+### FR-023
+
+THE SYSTEM SHALL refuse unknown option keys and numeric options outside their range with a typed error:
+
+| Option | Accepted values |
+|--------|-----------------|
+| `connectTimeoutMs`, `acquireTimeoutMs` | integers from 1 to 4294967295 |
+| `readTimeoutMs` | integers from 0 to 4294967295; unset or 0 means none, as in [[005-python-dbapi/spec|005]] |
+| `fetchSize`, `maxSize` | integers from 1 to 4294967295 |
+| `batchSize`, `maxLobBytes` | positive safe integers |
+| `floatingDecimalScale` | integers accepted by the shared `Decimal128` mapping |
+
+**Priority**: must
+
+### FR-024
+
+THE SYSTEM SHALL accept as parameter values `null`, `boolean`, `number`, `bigint`, `string`, `Uint8Array` and `Date`, and copy them at the time of the call. A safe integer binds as an integer (`-0` as 0), any other `number` as a float. A `bigint` outside 64 bits, `undefined`, an invalid `Date` and an ill-formed string SHALL be refused. A `Date` binds as UTC, and SHALL be refused with a `DataError` that names the string form to use when bound to `DATE` with a time other than UTC midnight, to `TIME` at all, or to `SECONDDATE` with milliseconds other than 0. The error SHALL NOT contain the value.
+
+**Priority**: must
+
+### FR-025
+
+THE SYSTEM SHALL make a result single-pass: a second iteration SHALL throw a `ProgrammingError`.
+
+**Priority**: must
+
+### FR-026
+
+WHEN `query` is used with a statement that has no result set THE SYSTEM SHALL run it and return a result that yields no chunk. A statement with several result sets SHALL give a `ProgrammingError`.
+
+**Priority**: must
+
+### FR-027
+
+THE SYSTEM SHALL NOT cancel a database exchange in progress and reuse its connection ([[006-python-async-and-pool/spec|006]] FR-007 requires such a connection to be discarded).
+
+- WHEN a result is closed, its loop is left early or it is garbage-collected THE SYSTEM SHALL stop producing after the fetch in flight and keep the connection usable.
+- WHEN a connection is closed THE SYSTEM SHALL reject pending reads and calls that have not started, and give a running statement or fetch a grace period of 5 seconds. IF it does not finish in time THEN its promise SHALL reject saying that the outcome is unknown, and the connection SHALL be discarded and never reused.
+
+**Priority**: must
+
+### FR-028
+
+WHEN `connect` is called THE SYSTEM SHALL bound the whole attempt by `connectTimeoutMs`, default 30000, and reject with an `OperationalError` when it passes.
+
+**Priority**: must
+
+### FR-029
+
+WHEN the `tls` option is given THE SYSTEM SHALL let it replace everything the URL says about TLS, including turning TLS on for `hdbsql://`. Without the option the URL decides.
+
+**Priority**: must
+
+### FR-030
+
+THE SYSTEM SHALL reject with a `HanaError` whose `code` is one of `InterfaceError`, `OperationalError`, `ProgrammingError`, `IntegrityError`, `DataError`, `NotSupportedError` or `InternalError`. Its `serverCode` SHALL be SAP HANA's own error number when the error came from a server reply, and `undefined` otherwise.
+
+**Priority**: must
 
 ## 4. Non-Functional Requirements
 
@@ -226,21 +325,22 @@ Credentials SHALL NOT appear in errors, logs, `util.inspect` output, string conv
 
 ### NFR-SEC-003
 
+Applies to publishing, which is not part of the first change.
+
 Releases SHALL be published from CI with npm trusted publishing (OIDC on GitHub-hosted runners), which generates provenance for public repositories. It needs npm CLI 11.5.1 or later and Node 22.14 or later (verified (registry/docs): `docs.npmjs.com/trusted-publishers`). Actions stay pinned to commit SHAs.
 
 ### NFR-PERF-001
 
-The number of copies on the result path SHALL be documented and the package SHALL NOT be described as zero-copy. Throughput and peak memory SHALL be measured before release; no target is set because nothing has been measured.
+The number of copies on the result path SHALL be documented and the package SHALL NOT be described as zero-copy. Throughput and peak memory SHALL be measured before release (with publishing, not in the first change); no target is set because nothing has been measured.
 
 ### NFR-POR-001
 
 | Target | Level |
 |--------|-------|
-| Node.js 24 LTS and 26 LTS | Supported, tested (recommended floor is Node 24, OQ-2) |
+| Node.js 24 LTS and 26 LTS | Supported, tested; Node 24 is the floor |
 | Bun, Deno | Best effort with smoke tests; Deno needs `--allow-ffi` plus read, env and sys permissions |
 | Linux x64 and arm64 (gnu and musl), macOS x64 and arm64, Windows x64 | Prebuilt, matching `nodejs-polars` |
-| Windows arm64 | Optional, useful only with `apache-arrow` (`nodejs-polars` has no such build) |
-| Android, browsers | Not supported |
+| Windows arm64, Android, browsers | Not supported |
 
 The glibc floor SHALL follow the decisions recorded in #460 and #459.
 
@@ -319,7 +419,7 @@ Browsers have no raw TCP sockets, so a browser build cannot speak the HANA proto
 
 ### Codebase impact
 
-- The loop that streams a result set into record batches, and connection setup (session, connect specification, TLS configuration, URL parsing, prepared statements), live in `crates/hdbconnect-py` (`session.rs`, `connect_spec.rs`, `tls.rs`, `reader/wrapper.rs`, `utils/url_parser.rs`), partly free of PyO3. A second binding needs this logic shared (FR-015). Where it moves is a plan decision.
+- The loop that streams a result set into record batches, and connection setup (session, connect specification, TLS configuration, URL parsing, prepared statements), live in `crates/hdbconnect-py` (`session.rs`, `connect_spec.rs`, `tls.rs`, `reader/wrapper.rs`, `utils/url_parser.rs`), partly free of PyO3. A second binding needs this logic shared (FR-015). The plan moves it to a new crate, `hdbconnect-session`.
 - TLS provider features must be declared by the new addon (NFR-SEC-001), as `hdbconnect-py` and `hdbconnect-mcp` already do.
 
 ### Toolchain and runtimes
@@ -393,19 +493,28 @@ Verified (registry/docs).
 - Link a `polars` crate into the addon
 - Add `ring` or a TLS configuration without post-quantum key exchange
 
-## 11. Open Questions
+## 11. Resolved Questions
 
-- [NEEDS CLARIFICATION: OQ-1. Floating decimals: should the package apply a default `Decimal128` scale (convenient; values finer than it fail) or require an explicit scale (no hidden choice; errors on first use)?]
-- [NEEDS CLARIFICATION: OQ-2. Support Node 22 until its end of life on 2027-04-30, or start at Node 24? Recommended: Node 24.]
-- [NEEDS CLARIFICATION: OQ-3. Build the package now, or ship only the phase 0 recipe and wait for demand or an upstream Arrow import API?]
-- [NEEDS CLARIFICATION: OQ-4. First release scope: queries only is assumed; are DML, stored procedures and connection pooling needed?]
-- [NEEDS CLARIFICATION: OQ-5. npm package name and scope, and is Windows arm64 wanted?]
+Maintainer decisions of 2026-12-30.
+
+| ID | Question | Decision |
+|----|----------|----------|
+| OQ-1 | Default `Decimal128` scale for floating decimals? | No default; the caller sets the scale (FR-009) |
+| OQ-2 | Support Node 22? | No; Node 24 is the floor |
+| OQ-3 | Build now, or only the phase 0 recipe? | Build the package now |
+| OQ-4 | First release scope? | Queries, DML, stored procedures, transactions and pooling; writing DataFrames stays out |
+| OQ-5 | Package name, Windows arm64? | `pyhdb-rs`, private until publishing; no Windows arm64 |
+
+Also approved: refusing unknown option keys, the transaction API, `fetchSize` on `connect` and on the pool, `Pool.status`, `HanaError.serverCode`, `connectTimeoutMs`, the edit of the crate table in [[constitution]], and delivery as one pull request.
 
 ## 12. See Also
 
 - [[constitution]]
 - [[004-arrow-conversion/spec|Arrow conversion]]
 - [[005-python-dbapi/spec|Python synchronous driver]]
+- [[006-python-async-and-pool/spec|Python async and pool]]
+- [[012-typescript-polars-bindings/plan|Plan]]
+- [[012-typescript-polars-bindings/tasks|Tasks]]
 - [[011-arrow-timestamp-unit/spec|Arrow timestamp unit]]
 - [[nfr]]
 - [[MOC-specs]]
