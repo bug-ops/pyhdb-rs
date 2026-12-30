@@ -1,0 +1,46 @@
+# The third-party examples of the hdbconnect-arrow README, too heavy for the CI Gate.
+name: README examples
+
+on:
+  schedule:
+    - cron: "0 5 * * 1"
+  workflow_dispatch:
+  # So that Dependabot's updates of the examples are built before they are merged.
+  pull_request:
+    paths:
+      - .github/workflows/readme-examples.yml
+      - crates/hdbconnect-arrow/README.md
+      - examples/arrow-readme/**
+
+permissions:
+  contents: read
+
+env:
+  MISE_TASK_RUN_AUTO_INSTALL: "false"
+
+jobs:
+  check:
+    name: Compile the third-party README examples
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3 # v1.3.0
+        with:
+          channel: stable
+          cache: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/setup-mise
+        with:
+          install-args: python
+      - name: Check against the locked releases
+        run: mise run test:readme-examples
+      # min-publish-age of .cargo/config.toml holds back releases younger than 7 days.
+      - name: Check against the newest compatible releases
+        if: github.event_name != 'pull_request'
+        run: |
+          cargo update --manifest-path examples/arrow-readme/Cargo.toml
+          mise run test:readme-examples

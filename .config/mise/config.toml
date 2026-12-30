@@ -95,9 +95,11 @@ description = "cargo-deny policy check"
 run = "cargo deny check"
 
 [tasks."audit:lockfiles"]
-description = "Audit the lockfiles that cargo deny check does not read: fuzz/Cargo.lock and python/uv.lock"
+description = "Audit the lockfiles that cargo deny check does not read: fuzz, examples/arrow-readme and python/uv.lock"
 run = [
   "cargo deny --manifest-path fuzz/Cargo.toml --all-features check -D yanked advisories sources",
+  # -A wildcard: the path dependency has no version, which would break on every release.
+  "cargo deny --manifest-path examples/arrow-readme/Cargo.toml --all-features check -D yanked -A wildcard advisories bans sources",
   "uv audit --locked --preview-features audit-command",
 ]
 
@@ -139,6 +141,11 @@ run = "uv run --no-sync pytest --benchmark-disable"
 description = "Check type stubs against the installed wheel"
 dir = "{{config_root}}/python"
 run = "uv run --no-sync python -P -m mypy.stubtest pyhdb_rs --allowlist stubtest-allowlist.txt"
+
+[tasks."test:readme-examples"]
+description = "Type-check the third-party examples of the hdbconnect-arrow README (heavy, outside the workspace)"
+# No --locked: a release bump of the workspace changes the lockfile entry of hdbconnect-arrow.
+run = "cargo check --manifest-path examples/arrow-readme/Cargo.toml"
 
 [tasks."build:mcp"]
 description = "Build the MCP server binary used by the end-to-end tests"

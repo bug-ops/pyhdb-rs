@@ -40,4 +40,4 @@ status: moc
 | 010 | Python 3.15 and free-threaded support (shipped in 0.7.0, verified by CI on #446 and #448; the tag-time release workflow has not run yet; thread test runs on 4 of 6 legs) | #438, #430, #431, #432, #433, #424 | 005, 006 | [[010-python-315-free-threaded/spec\|spec]], [[010-python-315-free-threaded/plan\|plan]], [[010-python-315-free-threaded/tasks\|tasks]] |
 | 011 | Opt-in microsecond Arrow timestamps (implemented; live verification pending) | #473 | 004, 005, 006 | [[011-arrow-timestamp-unit/spec\|spec]], [[011-arrow-timestamp-unit/tasks\|tasks]] |
 | 012 | HANA results as Polars DataFrames for TypeScript (proposed; maintainer decision pending) | #579, #580 | 004, 005 | [[012-typescript-polars-bindings/spec\|spec]] |
-| 013 | MCP server image on GitHub Container Registry (proposed) | #589 | 008 | [[013-mcp-image-ghcr/spec\|spec]], [[013-mcp-image-ghcr/plan\|plan]] |
+| 013 | MCP server image on GitHub Container Registry and MCP Registry listing (implemented; first publish pending) | #589, #590 | 008 | [[013-mcp-image-ghcr/spec\|spec]], [[013-mcp-image-ghcr/plan\|plan]] |

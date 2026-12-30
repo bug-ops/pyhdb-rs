@@ -18,6 +18,13 @@ RUN apt-get update && \
     rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /usr/local/bin/hdbconnect-mcp /usr/local/bin/
+COPY LICENSE-APACHE LICENSE-MIT /usr/share/doc/hdbconnect-mcp/
+
+# `source` links the ghcr.io package; the MCP Registry matches the server name with server.json.
+LABEL org.opencontainers.image.source="https://github.com/bug-ops/pyhdb-rs" \
+      org.opencontainers.image.description="MCP server for SAP HANA" \
+      org.opencontainers.image.licenses="Apache-2.0 OR MIT" \
+      io.modelcontextprotocol.server.name="io.github.bug-ops/hdbconnect-mcp"
 
 # Create entrypoint script with security warnings
 RUN printf '#!/bin/sh\n\

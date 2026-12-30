@@ -207,23 +207,71 @@ With the HTTP transport:
 
 ### Docker
 
-The [Dockerfile](Dockerfile) builds the server with the `http`, `telemetry`, `metrics` and `auth` features. Build it from the repository root:
+Releases after 0.7.0 publish `ghcr.io/bug-ops/hdbconnect-mcp` for linux/amd64 and linux/arm64, built from the [Dockerfile](Dockerfile) with the `http`, `telemetry`, `metrics` and `auth` features:
 
 ```bash
-docker build -f crates/hdbconnect-mcp/Dockerfile -t hdbconnect-mcp .
+docker pull ghcr.io/bug-ops/hdbconnect-mcp:X.Y.Z
+```
 
+The examples use `hdbsqls://`, which encrypts the connection to HANA; for your own certificate authority, see [TLS certificates](#tls-certificates).
+
+The tag `X.Y.Z` never moves. `X.Y` follows the newest stable release of its line, `latest` the newest stable release; a pre-release gets its full version only.
+
+To build the image yourself, run `docker build -f crates/hdbconnect-mcp/Dockerfile -t hdbconnect-mcp .` in the repository root.
+
+#### MCP client over stdio
+
+```json
+{
+  "mcpServers": {
+    "hana": {
+      "command": "docker",
+      "args": [
+        "run", "-i", "--rm", "--no-healthcheck",
+        "-e", "MCP_TRANSPORT=stdio",
+        "-e", "HANA_URL",
+        "-e", "HANA_USER",
+        "--mount", "type=bind,src=/absolute/path/to/hana-password,dst=/run/secrets/hana-password,readonly",
+        "-e", "HANA_PASSWORD_FILE=/run/secrets/hana-password",
+        "ghcr.io/bug-ops/hdbconnect-mcp:X.Y.Z"
+      ],
+      "env": {
+        "HANA_URL": "hdbsqls://host:39017",
+        "HANA_USER": "REPORTING"
+      }
+    }
+  }
+}
+```
+
+`hana-password` holds the database password and must be readable by the user of the image, uid 1000. `--no-healthcheck` is needed because the health check of the image probes HTTP and would report the container as `unhealthy`. The [MCP Registry](https://registry.modelcontextprotocol.io) lists the server as `io.github.bug-ops/hdbconnect-mcp` with this configuration.
+
+#### HTTP
+
+```bash
 export MCP_HTTP_BEARER_TOKEN="$(openssl rand -hex 32)"
 docker run -p 127.0.0.1:8080:8080 \
-  -e HANA_URL="hdbsql://host:39017" \
+  -e HANA_URL="hdbsqls://host:39017" \
   -e HANA_USER="REPORTING" \
-  -v "$PWD/hana-password:/run/secrets/hana-password:ro" \
+  --mount "type=bind,src=$PWD/hana-password,dst=/run/secrets/hana-password,readonly" \
   -e HANA_PASSWORD_FILE=/run/secrets/hana-password \
   -e MCP_HTTP_HOST=0.0.0.0 \
   -e MCP_HTTP_BEARER_TOKEN \
-  hdbconnect-mcp
+  ghcr.io/bug-ops/hdbconnect-mcp:X.Y.Z
 ```
 
-The image uses the HTTP transport and binds to `127.0.0.1` inside the container, so set `MCP_HTTP_HOST=0.0.0.0` to reach a published port. `hana-password` holds the database password and must be readable by the `mcp` user of the image. A token that fails the [validation rules](#http) stops the container at startup. `GET /health` reports that the server is up.
+The image uses the HTTP transport and binds to `127.0.0.1` inside the container, so set `MCP_HTTP_HOST=0.0.0.0` to reach a published port. A token that fails the [validation rules](#http) stops the container at startup. `GET /health` reports that the server is up.
+
+#### Verify the image
+
+Each published image carries an SBOM, BuildKit provenance and a GitHub build provenance attestation. To check that the release workflow of this repository built it:
+
+```bash
+gh attestation verify oci://ghcr.io/bug-ops/hdbconnect-mcp:X.Y.Z \
+  --repo bug-ops/pyhdb-rs --signer-workflow bug-ops/pyhdb-rs/.github/workflows/release.yml
+```
+
+See the [security policy](../../SECURITY.md#container-image) for what this does and does not protect against.
 
 ## MCP Tools
 
@@ -648,7 +696,7 @@ hdbconnect-mcp = { version = "0.7", features = ["telemetry"] }
 
 Set `OTEL_EXPORTER_OTLP_ENDPOINT` to an `http://` or `https://` collector address, and `OTEL_SERVICE_NAME` to name the service. Without a scheme, such as in `localhost:4317`, the exporter connects with TLS unless `OTEL_EXPORTER_OTLP_TRACES_INSECURE`, or if that is unset `OTEL_EXPORTER_OTLP_INSECURE`, is `true`, and the server logs a warning.
 
-Every tool call is one trace: a span named after the tool, with its `outcome` (`ok`, `error` or `cancelled`), and child spans for the wait for a pooled connection and for each HANA request (`db.system.name`, `db.operation.name`). Spans carry no SQL, parameters or user names. OTLP exports spans only: log events are not exported and stay on stderr.
+Every tool call is one trace: a span named after the tool, with its `outcome` (`ok`, `error` or `cancelled`), and child spans for the wait for a pooled connection and for each HANA request (`db.system.name`, `db.operation.name`). Spans carry no SQL, parameters or user names. OTLP exports spans only: log events are not exported and stay on stderr. `RUST_LOG`, `log_level` and `--verbose` apply to the log only: the spans of `hdbconnect-mcp` itself at `info` level and above are exported whatever they are set to. Its `debug` spans, such as those of the cache, and the spans of other libraries are not exported.
 
 ## Architecture
 

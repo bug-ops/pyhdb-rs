@@ -9,26 +9,30 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  MCP_IMAGE: ghcr.io/bug-ops/hdbconnect-mcp
 
 permissions:
   contents: read
 
 jobs:
-  # Publishing waits for this: the tag, the crate version and the image that the sample
-  # Deployment names must agree. A dry run publishes nothing and has no tag, so it only warns when
-  # the other two differ, as they do until the version bump.
+  # The tag, crate version, sample Deployment and server.json must agree; a dry run only warns.
   verify-version:
     name: Verify release version
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    outputs:
+      version: ${{ steps.verify.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Compare the versions
+        id: verify
         run: |
           set -euo pipefail
-          version=$(sed -n '/^version/{s/.*version = "\(.*\)".*/\1/p;q;}' Cargo.toml)
+          version=$(.github/scripts/workspace-version.sh)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          image=ghcr.io/bug-ops/hdbconnect-mcp:$version
           mismatch() {
             if [[ "$GITHUB_EVENT_NAME" == push ]]; then
               echo "::error::$1"
@@ -40,8 +44,12 @@ jobs:
             mismatch "tag ${GITHUB_REF#refs/tags/v} does not match Cargo.toml version $version"
           fi
           sample=crates/hdbconnect-mcp/deploy/k8s/deployment.yaml
-          if ! grep -qE "image: hdbconnect-mcp:${version//./\\.}\$" "$sample"; then
-            mismatch "$sample must name the image hdbconnect-mcp:$version"
+          if ! grep -qE "image: ${image//./\\.}\$" "$sample"; then
+            mismatch "$sample must name the image $image"
+          fi
+          if ! jq -e --arg version "$version" --arg image "$image" \
+            '.version == $version and [.packages[].identifier] == [$image]' server.json >/dev/null; then
+            mismatch "server.json must have version $version and name the image $image"
           fi
 
   build-wheels:
@@ -246,6 +254,189 @@ jobs:
             dist/*.tar.gz
             dist/*.zip
 
+  # Native runners, no layer cache; a release pushes by digest only, a dry run pushes nothing.
+  build-mcp-image:
+    name: Build MCP image (${{ matrix.arch }})
+    needs: [verify-version]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            arch: amd64
+          - os: ubuntu-24.04-arm
+            arch: arm64
+    env:
+      ARCH: ${{ matrix.arch }}
+      VERSION: ${{ needs.verify-version.outputs.version }}
+      # A build record would land among the release artifacts.
+      DOCKER_BUILD_RECORD_UPLOAD: "false"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          # Pinned by digest: BuildKit and the SBOM scanner run in the publishing path.
+          driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+      - name: Image labels
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.MCP_IMAGE }}
+          # The defaults for these come from the repository and would override the Dockerfile.
+          labels: |
+            org.opencontainers.image.description=MCP server for SAP HANA
+            org.opencontainers.image.licenses=Apache-2.0 OR MIT
+            org.opencontainers.image.version=${{ env.VERSION }}
+      - name: Build the image to test
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: crates/hdbconnect-mcp/Dockerfile
+          load: true
+          provenance: false
+          tags: hdbconnect-mcp:smoke
+          labels: ${{ steps.meta.outputs.labels }}
+      - name: Smoke test
+        run: .github/scripts/smoke-mcp-image.sh hdbconnect-mcp:smoke "$VERSION" "$ARCH"
+      - name: Log in to ghcr.io
+        if: github.event_name == 'push'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # Same builder, so the pushed layers are the tested ones.
+      - name: Build with attestations, push by digest
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: crates/hdbconnect-mcp/Dockerfile
+          provenance: mode=max
+          sbom: generator=docker/buildkit-syft-scanner:1.13.0@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: ${{ github.event_name == 'push' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.MCP_IMAGE) || format('type=oci,dest={0}/image.tar', runner.temp) }}
+      - name: Save the digest
+        if: github.event_name == 'push'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ $DIGEST == sha256:* ]]
+          echo "$DIGEST" > "$RUNNER_TEMP/$ARCH"
+      - name: Upload the digest
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mcp-image-digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/${{ matrix.arch }}
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
+
+  # Version tags never move; X.Y and latest move only after the attestation exists.
+  publish-mcp-image:
+    name: Publish MCP image
+    if: github.event_name == 'push'
+    needs: [verify-version, verify-crates, build-wheels, build-mcp-binaries, build-mcp-image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Not `release`: an OIDC token of that environment can publish to PyPI and crates.io.
+    environment: mcp-image
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    concurrency:
+      group: publish-mcp-image
+      cancel-in-progress: false
+    env:
+      VERSION: ${{ needs.verify-version.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver: docker # nothing is built here, so no BuildKit image is pulled
+      - name: Log in to ghcr.io
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Download the digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: mcp-image-digest-*
+          path: ${{ runner.temp }}/digests
+          merge-multiple: true
+      - name: Index annotations
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        env:
+          DOCKER_METADATA_ANNOTATIONS_LEVELS: index
+        with:
+          images: ${{ env.MCP_IMAGE }}
+          annotations: |
+            org.opencontainers.image.description=MCP server for SAP HANA
+            org.opencontainers.image.licenses=Apache-2.0 OR MIT
+            org.opencontainers.image.version=${{ env.VERSION }}
+      - name: Create the version tag
+        id: index
+        env:
+          ANNOTATIONS: ${{ steps.meta.outputs.annotations }}
+        run: .github/scripts/publish-mcp-index.sh "$RUNNER_TEMP/digests"
+      - name: Attest the index
+        if: steps.index.outputs.owned == 'true'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.MCP_IMAGE }}
+          subject-digest: ${{ steps.index.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+      - name: Move the floating tags
+        if: steps.index.outputs.owned == 'true'
+        env:
+          DIGEST: ${{ steps.index.outputs.digest }}
+        run: |
+          set -euo pipefail
+          releases=$(git ls-remote --tags --refs "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" 'v*')
+          floating=$(.github/scripts/mcp-image-tags.sh "$VERSION" <<<"$releases")
+          for tag in $floating; do
+            docker buildx imagetools create -t "$MCP_IMAGE:$tag" "$MCP_IMAGE@$DIGEST"
+            actual=$(docker buildx imagetools inspect "$MCP_IMAGE:$tag" --format '{{json .Manifest}}' | jq -r .digest)
+            if [[ $actual != "$DIGEST" ]]; then
+              echo "::error::$tag names $actual, not the attested $DIGEST"
+              exit 1
+            fi
+          done
+      - name: Verify the attestation and anonymous access
+        if: steps.index.outputs.owned == 'true'
+        env:
+          DIGEST: ${{ steps.index.outputs.digest }}
+        run: |
+          set -euo pipefail
+          gh attestation verify "oci://$MCP_IMAGE@$DIGEST" --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml"
+          # A package can start out private; only its owner can make it public.
+          repository=${MCP_IMAGE#ghcr.io/}
+          if ! token=$(curl -sSf "https://ghcr.io/token?scope=repository:$repository:pull" | jq -er .token) ||
+            ! curl -sSf -o /dev/null -H "Authorization: Bearer $token" \
+              -H 'Accept: application/vnd.oci.image.index.v1+json' \
+              "https://ghcr.io/v2/$repository/manifests/$VERSION"; then
+            echo "::warning::$MCP_IMAGE:$VERSION cannot be pulled anonymously; make the package public"
+          fi
+
   publish-pypi:
     name: Publish to PyPI
     if: github.event_name == 'push'
@@ -337,7 +528,7 @@ jobs:
     if: github.event_name == 'push'
     permissions:
       contents: write
-    needs: [publish-pypi, publish-crates, attest-mcp]
+    needs: [publish-pypi, publish-crates, attest-mcp, publish-mcp-image]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -356,6 +547,45 @@ jobs:
             artifacts/**/*.tar.gz
             artifacts/**/*.zip
             artifacts/**/*.sha256
+
+  # A dry run checks the publisher pin and server.json against the registry, without logging in.
+  validate-server-json:
+    name: Validate server.json
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch mcp-publisher
+        run: .github/scripts/fetch-mcp-publisher.sh "$RUNNER_TEMP"
+      - name: Validate
+        run: '"$RUNNER_TEMP/mcp-publisher" validate server.json'
+
+  # ASSUMPTION: pre-releases are not listed; the GitHub release does not wait for the registry.
+  publish-mcp-registry:
+    name: Publish to the MCP Registry
+    if: github.event_name == 'push' && !contains(github.ref_name, '-')
+    needs: [publish-mcp-image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Not `release`: the downloaded publisher must not get a token that can publish packages.
+    environment: mcp-registry
+    permissions:
+      contents: read
+      id-token: write # OIDC login to the registry, no stored secret
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch mcp-publisher
+        run: .github/scripts/fetch-mcp-publisher.sh "$RUNNER_TEMP"
+      - name: Publish server.json
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/mcp-publisher" login github-oidc
+          "$RUNNER_TEMP/mcp-publisher" publish --skip-existing server.json
 
   update-release-notes:
     name: Update Release Notes
@@ -401,6 +631,17 @@ jobs:
             hdbconnect-mcp --version
             ```
 
+            ### Container Image (linux/amd64, linux/arm64)
+
+            ```bash
+            docker pull ghcr.io/bug-ops/hdbconnect-mcp:${{ steps.version.outputs.version }}
+            gh attestation verify oci://ghcr.io/bug-ops/hdbconnect-mcp:${{ steps.version.outputs.version }} \
+              --repo bug-ops/pyhdb-rs --signer-workflow bug-ops/pyhdb-rs/.github/workflows/release.yml
+            ```
+
+            See [Docker](https://github.com/bug-ops/pyhdb-rs/blob/${{ github.ref_name }}/crates/hdbconnect-mcp/README.md#docker)
+            for the MCP client configuration and the HTTP transport.
+
             ### Cargo Installation
 
             ```bash
@@ -409,7 +650,9 @@ jobs:
 
             ### Claude Desktop Integration
 
-            Add to `~/.claude/claude_desktop_config.json`:
+            Add to `claude_desktop_config.json` (macOS:
+            `~/Library/Application Support/Claude/claude_desktop_config.json`, Windows:
+            `%APPDATA%\Claude\claude_desktop_config.json`):
 
             ```json
             {

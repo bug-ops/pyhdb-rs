@@ -298,7 +298,7 @@ pub struct TelemetryConfig {
     pub otlp_endpoint: Option<String>,
     /// Service name reported with traces.
     pub service_name: String,
-    /// Which events are logged.
+    /// Which events are logged. It has no effect on the exported traces.
     pub log_level: LogFilter,
     /// Whether logs are written as JSON.
     pub json_logs: bool,

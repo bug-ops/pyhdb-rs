@@ -32,7 +32,6 @@ Each release tag publishes a verifiable multi-arch image `ghcr.io/bug-ops/hdbcon
 
 ### Out of Scope
 
-- MCP Registry listing (preview; separate follow-up issue)
 - Docker Hub or other mirrors
 - cosign signatures
 - An image for v0.7.0 (no backfill)
@@ -151,15 +150,21 @@ WHEN a pull request changes the code or the Dockerfile THE SYSTEM SHALL build an
 
 **Priority**: should
 
+### FR-013
+
+WHEN a stable release is published to ghcr.io THE SYSTEM SHALL publish `server.json` (name `io.github.bug-ops/hdbconnect-mcp`, one `oci` package naming the version tag, `stdio` transport) to the MCP Registry with a GitHub OIDC login and a publisher binary verified against a pinned checksum. A pre-release is not listed, and a registry failure SHALL NOT block the GitHub release. Release version verification SHALL check the version and image in `server.json`.
+
+**Priority**: should (added for #590)
+
 ## 4. Non-Functional Requirements
 
 ### NFR-SEC-001
 
-Workflow permissions are per job. Build jobs hold `contents: read` and `packages: write`. Only the merge job also holds `id-token: write` and `attestations: write`, and it runs no third-party build code. Actions are pinned by commit SHA.
+Workflow permissions are per job. Image build jobs hold `contents: read` and `packages: write`. The merge job also holds `id-token: write` and `attestations: write`, and runs no third-party build code. The registry publish job holds `id-token: write` and runs the checksum-pinned publisher. Neither uses the `release` environment of the package publishers: they use `mcp-image` and `mcp-registry`. Actions are pinned by commit SHA.
 
 ### NFR-SEC-002
 
-Post-quantum gaps are recorded as open risks, not as resolved: attestations are signed with classical ECDSA only (#538), and ghcr.io offers only classical X25519 key exchange (#588).
+Post-quantum gaps are recorded as open risks, not as resolved: attestations are signed with classical ECDSA only (#538), ghcr.io offers only classical X25519 key exchange (#588), and MCP Registry publishing has no post-quantum signatures and partly classical key exchange (#592).
 
 ### NFR-PERF-001
 

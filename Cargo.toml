@@ -1,6 +1,6 @@
 [workspace]
 members = ["crates/*"]
-exclude = ["fuzz"]
+exclude = ["examples/arrow-readme", "fuzz"]
 resolver = "3"
 
 [workspace.package]

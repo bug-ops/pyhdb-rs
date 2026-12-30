@@ -49,8 +49,7 @@ trap 'rm -rf "${work:?}"' EXIT
 start=()
 for kernel in "${kernels[@]}"; do start+=(--start-from "$kernel"); done
 
-# Caller flags, wrappers and warning levels must not change what Charon sees. Charon takes the
-# toolchain from the private rustup home, and keeps the standard library it builds with it in .lake.
+# Shields Charon from caller flags; its toolchain and std come from the private homes in .lake.
 (
   cd "$root"
   unset RUSTC_WRAPPER CARGO_ENCODED_RUSTFLAGS RUSTUP_TOOLCHAIN

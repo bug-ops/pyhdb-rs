@@ -1,0 +1,66 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.bug-ops/hdbconnect-mcp",
+  "title": "SAP HANA MCP Server",
+  "description": "SAP HANA for AI assistants: schema discovery, read-only SQL by default, opt-in guarded writes",
+  "repository": {
+    "url": "https://github.com/bug-ops/pyhdb-rs",
+    "source": "github",
+    "subfolder": "crates/hdbconnect-mcp"
+  },
+  "version": "0.8.0",
+  "packages": [
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/bug-ops/hdbconnect-mcp:0.8.0",
+      "runtimeHint": "docker",
+      "runtimeArguments": [
+        {
+          "type": "named",
+          "name": "--no-healthcheck",
+          "description": "The health check of the image probes HTTP and reports unhealthy over stdio"
+        },
+        {
+          "type": "named",
+          "name": "--mount",
+          "value": "type=bind,src={password_file},dst=/run/secrets/hana-password,readonly",
+          "description": "Mount the file that holds the database password",
+          "isRequired": true,
+          "variables": {
+            "password_file": {
+              "description": "Absolute path of a file with the database password, readable by uid 1000",
+              "format": "filepath",
+              "isRequired": true
+            }
+          }
+        }
+      ],
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "MCP_TRANSPORT",
+          "description": "The image serves HTTP unless this says stdio",
+          "value": "stdio"
+        },
+        {
+          "name": "HANA_URL",
+          "description": "Connection URL without credentials",
+          "placeholder": "hdbsqls://host:39017",
+          "isRequired": true
+        },
+        {
+          "name": "HANA_USER",
+          "description": "Database user",
+          "isRequired": true
+        },
+        {
+          "name": "HANA_PASSWORD_FILE",
+          "description": "Where the mounted password file is inside the container",
+          "value": "/run/secrets/hana-password"
+        }
+      ]
+    }
+  ]
+}
