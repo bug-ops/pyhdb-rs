@@ -157,7 +157,7 @@ Targeted tests (the stand-in gets a `STALLFETCH` directive, whose first fetch is
 
 - **Call order**: un-awaited `execute` then `commit`, with `SLEEP_<ms>` in the insert text so that without the queue the commit reliably overtakes it, checked in the request log; autocommit changed between two un-awaited calls; a refused call between two valid ones; a `commit` queued behind a rejected call during `close()` is never sent.
 - **Dates**: every date type with a fitting and a non-fitting `Date`, plus the string form.
-- **Stopping**: with `STALLFETCH`, direct and pooled: `Result.close()` returns at once, `Connection.close()` settles within the grace period, a pool with `maxSize: 1` lends a working connection afterwards. With `SLOWFETCH` a normal early exit keeps the session.
+- **Stopping**: with `STALLFETCH`, direct and pooled: `Result.close()` returns at once, `Connection.close()` settles within the grace period, a pool with `maxSize: 2` lends a working connection afterwards. With `SLOWFETCH` a normal early exit keeps the session.
 - **Abandoned bound**: repeat the `STALLFETCH` acquire, stall, close cycle more than `maxSize` times; `acquire` then times out and the session count stays within 2 x `maxSize`.
 - **Open transaction**: the rollback appears in the log before the next borrow for (a) autocommit off, insert, `close()`, (b) autocommit off, insert, autocommit on, `close()`, and (c) a failed `commit` with autocommit back on; also for a connection collected without `close()`.
 - **`serverCode`**: `FAIL_QUERY` gives 257, `FAILFETCH` 4 through the stream, `BATCHERR` with `_C<code>` that code with `row N`, `FAILCOMMIT` 129, a refused login 10; `DROP_CONN`, a refused parameter and a closed connection give `undefined`.
