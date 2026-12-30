@@ -18,7 +18,7 @@ related:
 > [!info] Metadata
 > **Baseline**: version 0.6.0, commit e4f1339
 > **Nature**: requirements state intended behavior. Implementation status is not asserted except where section 7 lists a gap.
-> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA. The backlog sweep delta (`changes/archive/2026-12-07-p0-p3-backlog-sweep.md`) is applied with the same level of evidence, as is the second sweep (`changes/archive/2026-12-08-p1-p4-backlog-sweep.md`) and the third (`changes/archive/2026-12-08-issue-365-backlog-sweep.md`) and the commit outcome delta (`changes/archive/2026-12-08-issue-379-commit-outcomes.md`). The parameter range fixes (`changes/archive/2026-12-08-issue-387-binding-and-mcp-fixes.md`) are applied with the same level of evidence, as is the number refusal (`changes/archive/2026-12-08-issue-392-numbers-and-pqc.md`).
+> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA. The backlog sweep delta (`changes/archive/2026-12-07-p0-p3-backlog-sweep.md`) is applied with the same level of evidence, as is the second sweep (`changes/archive/2026-12-08-p1-p4-backlog-sweep.md`) and the third (`changes/archive/2026-12-08-issue-365-backlog-sweep.md`) and the commit outcome delta (`changes/archive/2026-12-08-issue-379-commit-outcomes.md`). The parameter range fixes (`changes/archive/2026-12-08-issue-387-binding-and-mcp-fixes.md`) are applied with the same level of evidence, as is the number refusal (`changes/archive/2026-12-08-issue-392-numbers-and-pqc.md`). The guard rail hardening of FR-002, FR-003, FR-005 and FR-006 is verified by unit tests and the stand-in.
 
 ## 1. Overview
 
@@ -60,13 +60,15 @@ THE SYSTEM SHALL provide the tools listed in section 5 with typed input schemas,
 
 ### FR-002
 
-WHILE read-only mode is on (default) THE SYSTEM SHALL execute only operations positively established not to change database state, permissions or server resources. Only query statements are accepted.
+WHILE read-only mode is on (default) THE SYSTEM SHALL execute only operations positively established not to change database state, permissions or server resources.
+
+`execute_sql` SHALL accept only query statements in every mode. A query that names the sequence pseudo column `NEXTVAL`, quoted or not, or takes a share lock with `FOR SHARE LOCK` changes database state and is refused. The check reads statement text, so the privileges of the database user bound what the text does not show.
 
 **Priority**: must
 
 ### FR-003
 
-THE SYSTEM SHALL enable DML and stored procedure execution only through separate operator opt-in, both disabled by default.
+THE SYSTEM SHALL enable DML and stored procedure execution only through separate operator opt-in, both disabled by default. WHILE read-only mode is on THE SYSTEM SHALL refuse `execute_dml` and `call_procedure` whatever is opted in.
 
 **Priority**: must
 
@@ -78,13 +80,13 @@ WHEN DML is enabled THE SYSTEM SHALL enforce the allowed operation set, the WHER
 
 ### FR-005
 
-WHEN confirmation is required (default) THE SYSTEM SHALL execute only after explicit user approval.
+WHEN confirmation is required (default) THE SYSTEM SHALL execute only after explicit user approval. IF the client cannot be asked THEN THE SYSTEM SHALL refuse the call with an error that names the setting. No tool argument waives a confirmation.
 
 **Priority**: must
 
 ### FR-006
 
-THE SYSTEM SHALL apply the schema access policy to all data and metadata access performed through any tool.
+THE SYSTEM SHALL apply the schema access policy to all data and metadata access performed through any tool. WHILE a schema filter is configured THE SYSTEM SHALL refuse `execute_sql` and `execute_dml`, as their statement text is not checked against it.
 
 **Priority**: must
 
@@ -149,12 +151,12 @@ WHEN a request is cancelled or times out during a database exchange THE SYSTEM S
 | `list_tables` | schema? | `tables` (tables and views with `kind`), `truncated` |
 | `describe_table` | table, schema? | columns |
 | `execute_sql` | sql, limit? | columns, rows, row_count, truncated |
-| `execute_dml` | sql, schema?, force? | operation, affected rows, status |
+| `execute_dml` | sql, schema? | operation, affected rows, status |
 | `list_procedures` | schema?, name_pattern? | `procedures`, `truncated` |
 | `describe_procedure` | procedure, schema? | parameters |
-| `call_procedure` | procedure, parameters?, schema?, explicit_transaction?, force? | result sets, output parameters |
+| `call_procedure` | procedure, parameters?, schema?, explicit_transaction? | result sets, output parameters |
 
-`force` never overrides an operator setting. Missing `schema` may be elicited from the user, otherwise the current schema applies.
+No tool argument overrides an operator setting. Missing `schema` may be elicited from the user, otherwise the current schema applies.
 
 ## 6. Edge Cases and Error Handling
 
@@ -165,6 +167,7 @@ WHEN a request is cancelled or times out during a database exchange THE SYSTEM S
 | Several statements in one request | Rejected |
 | Keywords inside literals or comments | Do not change classification |
 | `execute_dml` with `schema` | The statement runs in that schema; the session is not reused |
+| Statement tool while a schema filter is configured | Refused before anything is sent |
 
 ## 7. Current Gaps
 
@@ -190,10 +193,6 @@ WHEN a request is cancelled or times out during a database exchange THE SYSTEM S
 ### Never
 - Relax a default
 - Log credentials or parameter values
-
-## 10. Open Questions
-
-- [NEEDS CLARIFICATION: is `execute_sql` limited to queries when read-only mode is off]
 
 ## 11. See Also
 

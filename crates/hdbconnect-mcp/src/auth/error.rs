@@ -48,6 +48,10 @@ pub enum AuthError {
     #[error("missing tenant claim")]
     MissingTenantClaim,
 
+    /// The tenant lookup table does not list the tenant of the token.
+    #[error("unknown tenant")]
+    UnknownTenant,
+
     /// The user lacks the required permission.
     #[error("insufficient permissions")]
     InsufficientPermissions,
@@ -131,7 +135,7 @@ impl From<AuthError> for rmcp::ErrorData {
                 Self::invalid_params(format!("Authorization failed: {err}"), None)
             }
 
-            AuthError::MissingTenantClaim => {
+            AuthError::MissingTenantClaim | AuthError::UnknownTenant => {
                 Self::invalid_params(format!("Tenant resolution failed: {err}"), None)
             }
 
@@ -209,8 +213,10 @@ mod tests {
 
     #[test]
     fn test_missing_tenant_claim_error() {
-        let err: rmcp::ErrorData = AuthError::MissingTenantClaim.into();
-        assert!(err.message.contains("Tenant resolution failed"));
+        for error in [AuthError::MissingTenantClaim, AuthError::UnknownTenant] {
+            let err: rmcp::ErrorData = error.into();
+            assert!(err.message.contains("Tenant resolution failed"));
+        }
     }
 
     #[test]

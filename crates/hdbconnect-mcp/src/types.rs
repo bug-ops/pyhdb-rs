@@ -178,9 +178,9 @@ pub struct DescribeTableParams {
 /// Parameters for SQL query execution
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ExecuteSqlParams {
-    /// SQL query to execute (SELECT only in read-only mode)
+    /// SQL query to execute
     #[schemars(
-        description = "SQL query to execute. In read-only mode, only SELECT, WITH and EXPLAIN are allowed"
+        description = "SQL query to execute. Only SELECT, WITH and EXPLAIN PLAN queries that change no database state are accepted"
     )]
     pub sql: String,
     /// Optional row limit (overrides server default)
@@ -200,13 +200,6 @@ pub struct ExecuteDmlParams {
     #[serde(default)]
     #[schemars(description = "Schema name. Leave empty to use CURRENT_SCHEMA")]
     pub schema: Option<SchemaName>,
-
-    /// Force execution without confirmation (requires elevated permissions).
-    #[serde(default)]
-    #[schemars(
-        description = "Skip confirmation prompt (use with caution). Ignored when the server authenticates its callers"
-    )]
-    pub force: bool,
 }
 
 /// Outcome of an executed DML statement.
@@ -384,12 +377,6 @@ pub struct CallProcedureParams {
         description = "Use explicit transaction control. Without it a call that is reported to fail may nevertheless have been committed. With it, a procedure that commits itself or runs DDL may still leave changes behind a failed call"
     )]
     pub explicit_transaction: bool,
-    /// Skip confirmation prompt
-    #[serde(default)]
-    #[schemars(
-        description = "Skip confirmation prompt (use with caution). Ignored when the server authenticates its callers"
-    )]
-    pub force: bool,
 }
 
 /// Single result set from procedure
@@ -508,19 +495,17 @@ mod tests {
         assert_eq!(params.sql, "INSERT INTO users VALUES (1, 'test')");
         assert!(params.schema.is_some());
         assert_eq!(params.schema.unwrap().name, "APP");
-        assert!(!params.force);
     }
 
     #[test]
-    fn test_execute_dml_params_with_force() {
-        let json = r#"{
-            "sql": "DELETE FROM logs WHERE created_at < '2024-01-01'",
-            "force": true
-        }"#;
-
-        let params: ExecuteDmlParams = serde_json::from_str(json).unwrap();
-        assert!(params.force);
-        assert!(params.schema.is_none());
+    fn no_tool_argument_waives_a_confirmation() {
+        for schema in [
+            schemars::schema_for!(ExecuteDmlParams),
+            schemars::schema_for!(CallProcedureParams),
+        ] {
+            let schema = serde_json::to_value(schema).unwrap();
+            assert!(schema["properties"].get("force").is_none(), "{schema}");
+        }
     }
 
     // Procedure type tests
@@ -632,7 +617,6 @@ mod tests {
         assert_eq!(params_map.get("USER_ID").unwrap(), &serde_json::json!(123));
         assert_eq!(params.schema.unwrap().name, "APP");
         assert!(!params.explicit_transaction);
-        assert!(!params.force);
     }
 
     #[test]

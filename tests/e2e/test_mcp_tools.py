@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 
 pytestmark = pytest.mark.skipif(BINARY is None, reason="HDB_MCP_BIN is not set")
 
-PROCEDURE_FLAGS = ("--allow-procedures", "--no-procedure-confirm")
+PROCEDURE_FLAGS = ("--no-read-only", "--allow-procedures", "--no-procedure-confirm")
 
 
 def error_message(reply: dict[str, Any]) -> str:

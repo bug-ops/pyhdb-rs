@@ -34,7 +34,7 @@ from pyhdb_rs import ConnectionBuilder
 import polars as pl
 
 # Connect and extract — data flows directly to Polars without copies
-conn = ConnectionBuilder.from_url("hdbsql://user:pass@hana:30015").build()
+conn = ConnectionBuilder.from_url("hdbsqls://user:pass@hana:30015").build()
 df = pl.DataFrame(conn.execute_arrow("""
     SELECT material, plant, SUM(quantity) as total
     FROM sapabap1.mard
@@ -76,7 +76,7 @@ Add to Claude Desktop config:
   "mcpServers": {
     "hana": {
       "command": "hdbconnect-mcp",
-      "args": ["--url", "hdbsql://hana:30015"],
+      "args": ["--url", "hdbsqls://hana:30015?use_mozillas_root_certificates"],
       "env": {
         "HANA_USER": "REPORTING",
         "HANA_PASSWORD_FILE": "/home/me/.config/hdbconnect-mcp/password"
@@ -85,6 +85,8 @@ Add to Claude Desktop config:
   }
 }
 ```
+
+`hdbsqls://` encrypts the connection; for your own certificate authority, see [TLS certificates](crates/hdbconnect-mcp/README.md#tls-certificates).
 
 Now ask Claude: *"Show me the top 10 customers by revenue from VBAK/VBAP"* — it queries HANA directly.
 
@@ -109,7 +111,7 @@ import asyncio
 from pyhdb_rs.aio import ConnectionPoolBuilder
 import polars as pl
 
-pool = ConnectionPoolBuilder().url("hdbsql://user:pass@hana:30015").max_size(10).build()
+pool = ConnectionPoolBuilder().url("hdbsqls://user:pass@hana:30015").max_size(10).build()
 
 async def extract_sales(region: str) -> pl.DataFrame:
     async with pool.acquire() as conn:

@@ -253,6 +253,8 @@ async def main():
 asyncio.run(main())
 ```
 
+> **Note:** Cancelling an awaitable, or letting it time out, while its statement, commit or rollback is waiting for the server closes that connection. Later calls on it raise `OperationalError`, its readers fail, and a pool opens a new connection in its place.
+
 ## Query parameters
 
 `execute_arrow` binds the `?` placeholders from `parameters=`, in the sync and the async API:

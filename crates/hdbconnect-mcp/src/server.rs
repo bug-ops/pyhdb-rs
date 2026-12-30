@@ -154,7 +154,7 @@ impl ServerHandler {
             return Ok(());
         };
         let tool = Tool::named(&request.name).ok_or(Error::AccessDenied("unknown tool"))?;
-        caller.authorize(tool, request.arguments.as_ref())
+        caller.authorize(tool)
     }
 
     /// Key of an entry that reads the same for everyone who is served alike.
@@ -181,27 +181,23 @@ impl ServerHandler {
         CacheKey::new(caller.map_or_else(user, Caller::cache_scope), entry)
     }
 
-    /// Whether to ask for a confirmation. An authenticated caller cannot waive it.
-    fn asks(&self, context: &RequestContext<RoleServer>, force: bool) -> bool {
-        match self.access {
-            AccessMode::Open => !force && !context.peer.supported_elicitation_modes().is_empty(),
-            AccessMode::PerCaller => true,
+    /// Refuse the tools that write while the server is read-only.
+    fn require_writable(&self) -> crate::Result<()> {
+        if self.config.read_only {
+            return Err(Error::read_only_violation(
+                "execute_dml and call_procedure need read-only mode to be off".into(),
+            ));
         }
+        Ok(())
     }
 
-    /// Go on only with a confirmation; `refused` is the error of a user who says no.
-    fn require_given(
-        &self,
-        confirmation: Confirmation,
-        setting: &'static str,
-        refused: Error,
-    ) -> crate::Result<()> {
-        match confirmation {
-            Confirmation::Given => Ok(()),
-            Confirmation::Unavailable if self.access == AccessMode::PerCaller => {
-                Err(Error::ConfirmationUnavailable(setting))
-            }
-            Confirmation::Refused | Confirmation::Unavailable => Err(refused),
+    /// Refuse statements of the caller under a schema filter, as their text is not checked
+    /// against it.
+    fn require_no_schema_filter(&self) -> crate::Result<()> {
+        if self.config.schema_filter.allows_all() {
+            Ok(())
+        } else {
+            Err(Error::StatementsUnderSchemaFilter)
         }
     }
 
@@ -304,14 +300,7 @@ impl ServerHandler {
     }
 
     async fn fetch_query(&self, sql: &str, max_rows: usize) -> crate::Result<QueryResult> {
-        let mut conn = get_connection(&self.pool, Tool::ExecuteSql).await?;
-        // Anything but a proven query can leave state on the session, such as its schema.
-        if Script::parse(sql)
-            .and_then(|script| script.require_read_only())
-            .is_err()
-        {
-            conn.discard_on_return();
-        }
+        let conn = get_connection(&self.pool, Tool::ExecuteSql).await?;
         conn.limit_fetch(max_rows.saturating_add(1).min(FIRST_FETCH_ROWS))
             .await;
         let result_set = conn
@@ -343,6 +332,8 @@ impl ServerHandler {
         if !dml_config.allow_dml {
             return Err(Error::DmlDisabled);
         }
+        self.require_writable()?;
+        self.require_no_schema_filter()?;
 
         let script = Script::parse(&params.sql)?;
         let operation = script.dml_operation()?;
@@ -360,25 +351,22 @@ impl ServerHandler {
             .as_ref()
             .map(|schema| Identifier::try_from(schema.name.clone()))
             .transpose()?;
-        if let Some(ref schema) = schema {
-            self.query_guard.validate_schema(schema.as_str())?;
-        }
 
         Ok(CheckedDml { operation, schema })
     }
 
-    /// Ask for the confirmation the configuration requires, unless the call may waive it.
+    /// Ask for the confirmation the configuration requires.
     async fn confirm_dml(
         &self,
         context: &RequestContext<RoleServer>,
         params: &ExecuteDmlParams,
     ) -> crate::Result<()> {
-        if !self.config.dml.require_confirmation || !self.asks(context, params.force) {
+        if !self.config.dml.require_confirmation {
             return Ok(());
         }
         let message = ELICIT_DML_CONFIRMATION.replace(DML_SQL_PLACEHOLDER, &params.sql);
         let answer = context.peer.elicit::<DmlConfirmation>(message).await;
-        self.require_given(
+        require_given(
             confirmation(answer, |answer| answer.confirm),
             DML_CONFIRMATION_SETTING,
             Error::DmlCancelled,
@@ -738,6 +726,20 @@ fn confirmation<T>(
     }
 }
 
+/// Go on only with a confirmation; `refused` is the error of a user who says no. A client
+/// that cannot be asked gets an error that names `setting`.
+fn require_given(
+    confirmation: Confirmation,
+    setting: &'static str,
+    refused: Error,
+) -> crate::Result<()> {
+    match confirmation {
+        Confirmation::Given => Ok(()),
+        Confirmation::Unavailable => Err(Error::ConfirmationUnavailable(setting)),
+        Confirmation::Refused => Err(refused),
+    }
+}
+
 /// Ask the user for a schema if none was given and the client can ask.
 ///
 /// `None` stands for the caller's own schema, which a tenant is not asked about. A user who
@@ -886,7 +888,8 @@ impl ServerHandler {
         Ok(Json(table))
     }
 
-    // ASSUMPTION: not marked read-only, because with --no-read-only it can write.
+    // ASSUMPTION: not marked read-only, so that clients keep asking: the check reads only the
+    // statement text.
     #[tool(
         description = "Execute a SQL SELECT query",
         annotations(destructive_hint = true, open_world_hint = false)
@@ -896,9 +899,8 @@ impl ServerHandler {
         context: RequestContext<RoleServer>,
         Parameters(params): Parameters<ExecuteSqlParams>,
     ) -> Result<Json<QueryResult>, ErrorData> {
-        if self.config.read_only {
-            Script::parse(&params.sql)?.require_read_only()?;
-        }
+        self.require_no_schema_filter()?;
+        Script::parse(&params.sql)?.require_read_only()?;
         let max_rows = self.effective_limit(params.limit);
         let started = Instant::now();
         let mut cached = false;
@@ -1025,6 +1027,7 @@ impl ServerHandler {
         if !proc_config.allow_procedures {
             return Err(ErrorData::from(Error::ProcedureDisabled));
         }
+        self.require_writable()?;
 
         let qualified = params.procedure.schema_argument();
         let caller = self.caller(&context)?;
@@ -1032,7 +1035,7 @@ impl ServerHandler {
         let schema =
             self.requested_schema(qualified.as_ref().or(params.schema.as_ref()), tenant)?;
 
-        if proc_config.require_confirmation && self.asks(&context, params.force) {
+        if proc_config.require_confirmation {
             let params_json = params.parameters.as_ref().map_or_else(
                 || "{}".to_string(),
                 |p| serde_json::to_string(p).unwrap_or_else(|_| "{}".to_string()),
@@ -1041,7 +1044,7 @@ impl ServerHandler {
                 .replace(PROCEDURE_NAME_PLACEHOLDER, &params.procedure.to_string())
                 .replace(PROCEDURE_PARAMS_PLACEHOLDER, &params_json);
             let answer = context.peer.elicit::<ProcedureConfirmation>(message).await;
-            self.require_given(
+            require_given(
                 confirmation(answer, ProcedureConfirmation::is_confirmed),
                 PROCEDURE_CONFIRMATION_SETTING,
                 Error::ProcedureCancelled,
@@ -1219,8 +1222,12 @@ mod tests {
         }
     }
 
-    /// What `handler` answers a client that calls `ping`.
     async fn reply_to_ping(handler: ServerHandler) -> String {
+        reply_to(handler, "ping", json!({})).await
+    }
+
+    /// What `handler` answers a client without elicitation that calls `tool`.
+    async fn reply_to(handler: ServerHandler, tool: &str, arguments: serde_json::Value) -> String {
         let (client, server) = tokio::io::duplex(64 * 1024);
         tokio::spawn(async move { handler.serve(server).await.unwrap().waiting().await });
         let (replies, mut requests) = tokio::io::split(client);
@@ -1230,7 +1237,7 @@ mod tests {
                 "clientInfo": {"name": "test", "version": "0"}}}),
             json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
             json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                "params": {"name": "ping", "arguments": {}}}),
+                "params": {"name": tool, "arguments": arguments}}),
         ] {
             requests
                 .write_all(format!("{message}\n").as_bytes())
@@ -1309,6 +1316,77 @@ mod tests {
         }
     }
 
+    fn handler(builder: ConfigBuilder) -> ServerHandler {
+        let url = "hdbsql://user:password@127.0.0.1:1";
+        let config = builder
+            .connection_url(url.parse().unwrap())
+            .build()
+            .unwrap();
+        let pool = create_pool(url, config.pool_size).unwrap();
+        ServerHandler::new(pool, config)
+    }
+
+    #[tokio::test]
+    async fn read_only_mode_refuses_the_tools_that_write() {
+        let builder = || ConfigBuilder::new().allow_dml(true).allow_procedures(true);
+        for (tool, arguments) in [
+            ("execute_dml", json!({"sql": "INSERT INTO T VALUES (1)"})),
+            ("call_procedure", json!({"procedure": "P"})),
+        ] {
+            let reply = reply_to(handler(builder()), tool, arguments).await;
+            assert!(
+                reply.contains("read-only mode to be off"),
+                "{tool}: {reply}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_sql_accepts_only_queries_with_read_only_off() {
+        let server = handler(ConfigBuilder::new().read_only(false));
+        let arguments = json!({"sql": "DELETE FROM T"});
+        let reply = reply_to(server, "execute_sql", arguments).await;
+        assert!(reply.contains("only queries"), "{reply}");
+    }
+
+    #[tokio::test]
+    async fn a_schema_filter_refuses_statements_of_the_caller() {
+        let builder = || {
+            ConfigBuilder::new()
+                .read_only(false)
+                .allow_dml(true)
+                .schema_filter_mode("blacklist".to_string())
+                .schema_filter_schemas(["SYS"])
+        };
+        for (tool, arguments) in [
+            ("execute_sql", json!({"sql": "SELECT 1 FROM DUMMY"})),
+            ("execute_dml", json!({"sql": "INSERT INTO T VALUES (1)"})),
+        ] {
+            let reply = reply_to(handler(builder()), tool, arguments).await;
+            assert!(reply.contains("schema filter"), "{tool}: {reply}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_that_cannot_be_asked_does_not_write() {
+        let builder = || {
+            ConfigBuilder::new()
+                .read_only(false)
+                .allow_dml(true)
+                .allow_procedures(true)
+        };
+        for (tool, arguments) in [
+            (
+                "execute_dml",
+                json!({"sql": "INSERT INTO T VALUES (1)", "force": true}),
+            ),
+            ("call_procedure", json!({"procedure": "P", "force": true})),
+        ] {
+            let reply = reply_to(handler(builder()), tool, arguments).await;
+            assert!(reply.contains("cannot be asked"), "{tool}: {reply}");
+        }
+    }
+
     #[tokio::test]
     async fn a_call_without_an_admitted_caller_is_refused() {
         let url = "hdbsql://user:password@127.0.0.1:1";
@@ -1326,6 +1404,15 @@ mod tests {
 
     #[test]
     fn only_a_yes_confirms_and_only_a_no_refuses() {
+        assert!(require_given(Confirmation::Given, "s", Error::DmlCancelled).is_ok());
+        assert!(matches!(
+            require_given(Confirmation::Refused, "s", Error::DmlCancelled),
+            Err(Error::DmlCancelled)
+        ));
+        assert!(matches!(
+            require_given(Confirmation::Unavailable, "s", Error::DmlCancelled),
+            Err(Error::ConfirmationUnavailable("s"))
+        ));
         let answered = |answer| confirmation(answer, |confirmed: &bool| *confirmed);
         assert_eq!(answered(Ok(Some(true))), Confirmation::Given);
         for refusal in [

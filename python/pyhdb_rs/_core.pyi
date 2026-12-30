@@ -1896,7 +1896,11 @@ ASYNC_AVAILABLE: bool
 
 @final
 class AsyncConnection:
-    """Async SAP HANA database connection."""
+    """Async SAP HANA database connection.
+
+    Cancelling an awaitable, or letting it time out, while its request is waiting for the
+    server closes the connection.
+    """
 
     @property
     def autocommit(self) -> bool: ...
@@ -2245,7 +2249,11 @@ class ConnectionPoolBuilder:
 
 @final
 class PooledConnection:
-    """A connection borrowed from the pool."""
+    """A connection borrowed from the pool.
+
+    Cancelling an awaitable, or letting it time out, while its request is waiting for the
+    server closes the connection, and the pool replaces it.
+    """
 
     @property
     def fetch_size(self) -> Awaitable[int]: ...

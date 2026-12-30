@@ -10,11 +10,8 @@
 use std::sync::Arc;
 
 use arrow_array::ArrayRef;
-use arrow_array::builder::{
-    ArrayBuilder, BinaryBuilder, FixedSizeBinaryBuilder, GenericByteBuilder, LargeBinaryBuilder,
-    LargeStringBuilder, StringBuilder,
-};
-use arrow_array::types::ByteArrayType;
+use arrow_array::builder::{ArrayBuilder, FixedSizeBinaryBuilder, GenericByteBuilder};
+use arrow_array::types::{BinaryType, ByteArrayType, LargeBinaryType, LargeUtf8Type, Utf8Type};
 use arrow_schema::DataType;
 
 use crate::Result;
@@ -56,11 +53,67 @@ fn unsupported_value(
 /// Upper bound of the data buffer sized from the previous batch.
 const MAX_DATA_CAPACITY: usize = 256 * 1024 * 1024;
 
-/// Finishes the array and sizes the next buffers from what this batch used.
-fn finish_sized<T: ByteArrayType>(builder: &mut GenericByteBuilder<T>) -> ArrayRef {
-    let rows = ArrayBuilder::len(builder);
-    let bytes = builder.values_slice().len().min(MAX_DATA_CAPACITY);
-    Arc::new(std::mem::replace(builder, GenericByteBuilder::with_capacity(rows, bytes)).finish())
+/// Buffer sizes for the next batch, taken from what the finished one used.
+#[derive(Debug, Clone, Copy)]
+struct BatchSize {
+    rows: usize,
+    bytes: usize,
+}
+
+/// Byte array builder that sizes its next buffers from the last batch.
+///
+/// They are allocated on the next append: allocating them in `finish` would keep them alive next
+/// to the finished array, and after the last batch they are never filled.
+struct SizedByteBuilder<T: ByteArrayType> {
+    builder: GenericByteBuilder<T>,
+    next: Option<BatchSize>,
+}
+
+// Not derived: the Arrow byte types are not `Debug`.
+impl<T: ByteArrayType> std::fmt::Debug for SizedByteBuilder<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SizedByteBuilder")
+            .field("builder", &self.builder)
+            .field("next", &self.next)
+            .finish()
+    }
+}
+
+impl<T: ByteArrayType> SizedByteBuilder<T> {
+    fn new(capacity: usize, data_capacity: usize) -> Self {
+        Self {
+            builder: GenericByteBuilder::with_capacity(capacity, data_capacity),
+            next: None,
+        }
+    }
+
+    /// The builder to append to.
+    #[inline]
+    fn open(&mut self) -> &mut GenericByteBuilder<T> {
+        if let Some(size) = self.next {
+            self.allocate(size);
+        }
+        &mut self.builder
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn allocate(&mut self, size: BatchSize) {
+        self.builder = GenericByteBuilder::with_capacity(size.rows, size.bytes);
+        self.next = None;
+    }
+
+    fn finish(&mut self) -> ArrayRef {
+        self.next = Some(BatchSize {
+            rows: self.len(),
+            bytes: self.builder.values_slice().len().min(MAX_DATA_CAPACITY),
+        });
+        Arc::new(self.builder.finish())
+    }
+
+    fn len(&self) -> usize {
+        ArrayBuilder::len(&self.builder)
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -72,7 +125,7 @@ fn finish_sized<T: ByteArrayType>(builder: &mut GenericByteBuilder<T>) -> ArrayR
 /// Accepts `STRING` values only; any other value is a conversion error.
 #[derive(Debug)]
 pub struct StringBuilderWrapper {
-    builder: StringBuilder,
+    builder: SizedByteBuilder<Utf8Type>,
 }
 
 impl StringBuilderWrapper {
@@ -85,7 +138,7 @@ impl StringBuilderWrapper {
     #[must_use]
     pub fn new(capacity: usize, data_capacity: usize) -> Self {
         Self {
-            builder: StringBuilder::with_capacity(capacity, data_capacity),
+            builder: SizedByteBuilder::new(capacity, data_capacity),
         }
     }
 
@@ -104,7 +157,7 @@ impl HanaCompatibleBuilder for StringBuilderWrapper {
 
         match value {
             HdbValue::STRING(s) => {
-                self.builder.append_value(s);
+                self.builder.open().append_value(s);
             }
             other => return Err(unsupported_value(other, "Utf8")),
         }
@@ -112,15 +165,15 @@ impl HanaCompatibleBuilder for StringBuilderWrapper {
     }
 
     fn append_null(&mut self) {
-        self.builder.append_null();
+        self.builder.open().append_null();
     }
 
     fn finish(&mut self) -> ArrayRef {
-        finish_sized(&mut self.builder)
+        self.builder.finish()
     }
 
     fn len(&self) -> usize {
-        ArrayBuilder::len(&self.builder)
+        self.builder.len()
     }
 
     fn capacity(&self) -> Option<usize> {
@@ -136,7 +189,7 @@ impl HanaCompatibleBuilder for StringBuilderWrapper {
 /// because reading them needs the connection.
 #[derive(Debug)]
 pub struct LargeStringBuilderWrapper {
-    builder: LargeStringBuilder,
+    builder: SizedByteBuilder<LargeUtf8Type>,
     max_lob_bytes: Option<usize>,
 }
 
@@ -145,7 +198,7 @@ impl LargeStringBuilderWrapper {
     #[must_use]
     pub fn new(capacity: usize, data_capacity: usize) -> Self {
         Self {
-            builder: LargeStringBuilder::with_capacity(capacity, data_capacity),
+            builder: SizedByteBuilder::new(capacity, data_capacity),
             max_lob_bytes: None,
         }
     }
@@ -175,7 +228,7 @@ impl HanaCompatibleBuilder for LargeStringBuilderWrapper {
         match value {
             HdbValue::STRING(s) => {
                 check_lob_size(s.len() as u64, self.max_lob_bytes)?;
-                self.builder.append_value(s);
+                self.builder.open().append_value(s);
             }
             other => return Err(unsupported_value(other, "LargeUtf8")),
         }
@@ -183,15 +236,15 @@ impl HanaCompatibleBuilder for LargeStringBuilderWrapper {
     }
 
     fn append_null(&mut self) {
-        self.builder.append_null();
+        self.builder.open().append_null();
     }
 
     fn finish(&mut self) -> ArrayRef {
-        finish_sized(&mut self.builder)
+        self.builder.finish()
     }
 
     fn len(&self) -> usize {
-        ArrayBuilder::len(&self.builder)
+        self.builder.len()
     }
 
     fn capacity(&self) -> Option<usize> {
@@ -206,7 +259,7 @@ impl HanaCompatibleBuilder for LargeStringBuilderWrapper {
 /// Builder for Arrow Binary arrays (BINARY).
 #[derive(Debug)]
 pub struct BinaryBuilderWrapper {
-    builder: BinaryBuilder,
+    builder: SizedByteBuilder<BinaryType>,
 }
 
 impl BinaryBuilderWrapper {
@@ -214,7 +267,7 @@ impl BinaryBuilderWrapper {
     #[must_use]
     pub fn new(capacity: usize, data_capacity: usize) -> Self {
         Self {
-            builder: BinaryBuilder::with_capacity(capacity, data_capacity),
+            builder: SizedByteBuilder::new(capacity, data_capacity),
         }
     }
 
@@ -234,7 +287,7 @@ impl HanaCompatibleBuilder for BinaryBuilderWrapper {
         match value {
             // Binary and spatial types as WKB
             HdbValue::BINARY(bytes) | HdbValue::GEOMETRY(bytes) | HdbValue::POINT(bytes) => {
-                self.builder.append_value(bytes);
+                self.builder.open().append_value(bytes);
             }
             other => {
                 return Err(unsupported_value(other, "Binary"));
@@ -244,15 +297,15 @@ impl HanaCompatibleBuilder for BinaryBuilderWrapper {
     }
 
     fn append_null(&mut self) {
-        self.builder.append_null();
+        self.builder.open().append_null();
     }
 
     fn finish(&mut self) -> ArrayRef {
-        finish_sized(&mut self.builder)
+        self.builder.finish()
     }
 
     fn len(&self) -> usize {
-        ArrayBuilder::len(&self.builder)
+        self.builder.len()
     }
 
     fn capacity(&self) -> Option<usize> {
@@ -267,7 +320,7 @@ impl HanaCompatibleBuilder for BinaryBuilderWrapper {
 /// because reading them needs the connection.
 #[derive(Debug)]
 pub struct LargeBinaryBuilderWrapper {
-    builder: LargeBinaryBuilder,
+    builder: SizedByteBuilder<LargeBinaryType>,
     max_lob_bytes: Option<usize>,
 }
 
@@ -276,7 +329,7 @@ impl LargeBinaryBuilderWrapper {
     #[must_use]
     pub fn new(capacity: usize, data_capacity: usize) -> Self {
         Self {
-            builder: LargeBinaryBuilder::with_capacity(capacity, data_capacity),
+            builder: SizedByteBuilder::new(capacity, data_capacity),
             max_lob_bytes: None,
         }
     }
@@ -306,7 +359,7 @@ impl HanaCompatibleBuilder for LargeBinaryBuilderWrapper {
         match value {
             HdbValue::BINARY(bytes) => {
                 check_lob_size(bytes.len() as u64, self.max_lob_bytes)?;
-                self.builder.append_value(bytes);
+                self.builder.open().append_value(bytes);
             }
             other => return Err(unsupported_value(other, "LargeBinary")),
         }
@@ -314,15 +367,15 @@ impl HanaCompatibleBuilder for LargeBinaryBuilderWrapper {
     }
 
     fn append_null(&mut self) {
-        self.builder.append_null();
+        self.builder.open().append_null();
     }
 
     fn finish(&mut self) -> ArrayRef {
-        finish_sized(&mut self.builder)
+        self.builder.finish()
     }
 
     fn len(&self) -> usize {
-        ArrayBuilder::len(&self.builder)
+        self.builder.len()
     }
 
     fn capacity(&self) -> Option<usize> {
@@ -452,8 +505,30 @@ mod tests {
             .unwrap();
         assert!(builder.finish().get_array_memory_size() >= 1 << 20);
 
+        builder
+            .append_hana_value(&HdbValue::STRING("x".to_string()))
+            .unwrap();
         let next = builder.finish().get_array_memory_size();
         assert!((1000..1 << 16).contains(&next), "{next}");
+    }
+
+    #[test]
+    fn test_byte_builders_allocate_no_data_buffer_until_the_next_value() {
+        let text = HdbValue::STRING("x".repeat(1000));
+        let bytes = HdbValue::BINARY(vec![0; 1000]);
+        let cases: [(Box<dyn HanaCompatibleBuilder>, &HdbValue); 4] = [
+            (Box::new(StringBuilderWrapper::new(1, 16)), &text),
+            (Box::new(LargeStringBuilderWrapper::new(1, 16)), &text),
+            (Box::new(BinaryBuilderWrapper::new(1, 16)), &bytes),
+            (Box::new(LargeBinaryBuilderWrapper::new(1, 16)), &bytes),
+        ];
+        for (mut builder, value) in cases {
+            builder.append_hana_value(value).unwrap();
+            assert!(builder.finish().get_array_memory_size() >= 1000);
+
+            let empty = builder.finish().get_array_memory_size();
+            assert!(empty < 1000, "{empty}");
+        }
     }
 
     #[test]

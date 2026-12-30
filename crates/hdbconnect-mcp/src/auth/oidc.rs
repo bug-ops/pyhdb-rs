@@ -39,6 +39,14 @@ impl openidconnect::AdditionalClaims for TenantClaims {}
 pub type IdTokenClaims =
     openidconnect::IdTokenClaims<TenantClaims, openidconnect::core::CoreGenderClaim>;
 
+/// Which `aud` claims the tokens of an [`OidcConfig`] may carry.
+#[derive(Debug, Clone)]
+enum Audience {
+    ClientId,
+    Listed(Vec<String>),
+    Unchecked,
+}
+
 /// OIDC client configuration
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -49,17 +57,28 @@ pub struct OidcConfig {
     pub client_id: ClientId,
     /// `OAuth2` client secret (optional for public clients)
     pub client_secret: Option<ClientSecret>,
-    /// Expected audience(s)
-    pub audience: Vec<String>,
+    audience: Audience,
     /// Clock skew tolerance
     pub clock_skew: Duration,
-    /// Nonce verification mode
-    pub verify_nonce: bool,
     signature_policy: SignaturePolicy,
 }
 
 impl OidcConfig {
     /// Settings for the provider at `issuer`.
+    ///
+    /// A token is accepted only if its `aud` claim names `client_id`; see
+    /// [`with_audience`](Self::with_audience) and
+    /// [`without_audience_check`](Self::without_audience_check).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hdbconnect_mcp::OidcConfig;
+    ///
+    /// let config = OidcConfig::new("https://idp.example.com", "client")?;
+    /// assert_eq!(config.to_jwt_config().audience, ["client"]);
+    /// # Ok::<(), hdbconnect_mcp::AuthError>(())
+    /// ```
     pub fn new(issuer: &str, client_id: &str) -> Result<Self> {
         let issuer_url =
             IssuerUrl::new(issuer.to_string()).map_err(|e| AuthError::InvalidSetting {
@@ -71,9 +90,8 @@ impl OidcConfig {
             issuer_url,
             client_id: ClientId::new(client_id.to_string()),
             client_secret: None,
-            audience: vec![],
+            audience: Audience::ClientId,
             clock_skew: Duration::from_mins(1),
-            verify_nonce: false,
             signature_policy: SignaturePolicy::AnySupported,
         })
     }
@@ -85,17 +103,27 @@ impl OidcConfig {
         self
     }
 
-    /// Accept tokens for these audiences.
+    /// Accept tokens for these audiences instead of the client ID.
+    ///
+    /// An empty list does not switch the check off: the client ID stays the audience.
     #[must_use]
     pub fn with_audience(mut self, audience: Vec<String>) -> Self {
-        self.audience = audience;
+        // ASSUMPTION: an empty list is a missing setting, not a request to accept any audience.
+        self.audience = if audience.is_empty() {
+            Audience::ClientId
+        } else {
+            Audience::Listed(audience)
+        };
         self
     }
 
-    /// Require or skip the nonce check of ID tokens.
+    /// Accept tokens whatever their `aud` claim says, and tokens without one.
+    ///
+    /// Tokens the provider issued to other applications are then accepted too. Use this only if
+    /// the provider serves no other application or something else checks the audience.
     #[must_use]
-    pub const fn with_nonce_verification(mut self, verify: bool) -> Self {
-        self.verify_nonce = verify;
+    pub fn without_audience_check(mut self) -> Self {
+        self.audience = Audience::Unchecked;
         self
     }
 
@@ -129,7 +157,11 @@ impl OidcConfig {
     pub fn to_jwt_config(&self) -> JwtConfig {
         JwtConfig {
             issuer: Issuer::from_issuer_url(&self.issuer_url),
-            audience: self.audience.clone(),
+            audience: match &self.audience {
+                Audience::ClientId => vec![self.client_id.as_str().to_owned()],
+                Audience::Listed(audience) => audience.clone(),
+                Audience::Unchecked => vec![],
+            },
             jwks_uri: None,
             clock_skew: self.clock_skew,
             hs_secret: None,
@@ -346,6 +378,7 @@ impl From<&IdTokenClaims> for AuthenticatedUser {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -422,7 +455,7 @@ mod tests {
         let config = OidcConfig::new("https://auth.example.com", "my-client-id").unwrap();
         assert_eq!(config.issuer_url.as_str(), "https://auth.example.com");
         assert!(config.client_secret.is_none());
-        assert_eq!(config.audience, [] as [String; 0]);
+        assert_eq!(config.to_jwt_config().audience, ["my-client-id"]);
     }
 
     #[test]
@@ -438,7 +471,55 @@ mod tests {
         let config = OidcConfig::new("https://auth.example.com", "my-client-id")
             .unwrap()
             .with_audience(vec!["api".to_string(), "web".to_string()]);
-        assert_eq!(config.audience, vec!["api", "web"]);
+        assert_eq!(config.to_jwt_config().audience, ["api", "web"]);
+    }
+
+    #[test]
+    fn the_audience_check_is_off_only_on_request() {
+        let config = OidcConfig::new("https://auth.example.com", "my-client-id").unwrap();
+
+        let emptied = config.clone().with_audience(vec![]);
+        assert_eq!(emptied.to_jwt_config().audience, ["my-client-id"]);
+
+        let unchecked = config.without_audience_check();
+        assert_eq!(unchecked.to_jwt_config().audience, [] as [String; 0]);
+    }
+
+    #[tokio::test]
+    async fn tokens_for_another_client_are_refused_by_default() {
+        let secret = "test-secret-key-at-least-32-bytes-long";
+        let config = OidcConfig::new("https://auth.example.com", "my-client-id").unwrap();
+        let validator =
+            JwtValidator::new(config.to_jwt_config().with_hs_secret(secret.into()), None).unwrap();
+        let sign = |audience: Option<&str>| {
+            let mut claims = serde_json::json!({
+                "sub": "u",
+                "iss": "https://auth.example.com",
+                "exp": jsonwebtoken::get_current_timestamp() + 600,
+            });
+            if let Some(audience) = audience {
+                claims["aud"] = audience.into();
+            }
+            jsonwebtoken::encode(
+                &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+                &claims,
+                &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()).unwrap(),
+            )
+            .unwrap()
+        };
+
+        assert!(
+            validator
+                .validate(&sign(Some("my-client-id")))
+                .await
+                .is_ok()
+        );
+        for token in [sign(Some("other-app")), sign(None)] {
+            assert_matches!(
+                validator.validate(&token).await,
+                Err(AuthError::InvalidAudience)
+            );
+        }
     }
 
     #[test]

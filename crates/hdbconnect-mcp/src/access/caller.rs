@@ -2,13 +2,9 @@
 
 use std::sync::Arc;
 
-use rmcp::model::JsonObject;
-use serde_json::Value;
-
 use crate::cache::CacheScope;
 use crate::identifier::{CatalogName, Identifier};
 use crate::security::QueryGuard;
-use crate::sql::Script;
 use crate::{Error, Result};
 
 /// What a caller may do; each level includes the ones before it.
@@ -39,6 +35,10 @@ pub enum AccessMode {
     /// Whoever reaches the transport may use every enabled tool.
     Open,
     /// Every call needs a [`Caller`].
+    #[cfg_attr(
+        not(any(test, feature = "http")),
+        expect(dead_code, reason = "only the HTTP transport tells callers apart")
+    )]
     PerCaller,
 }
 
@@ -107,8 +107,8 @@ impl Caller {
         }
     }
 
-    /// Whether this caller may call `tool` with `arguments`.
-    pub fn authorize(&self, tool: Tool, arguments: Option<&JsonObject>) -> Result<()> {
+    /// Whether this caller may call `tool`.
+    pub fn authorize(&self, tool: Tool) -> Result<()> {
         // A statement of the caller can name any schema, so tenants get none.
         let (needed, open_to_tenants) = match tool {
             Tool::Ping
@@ -117,8 +117,9 @@ impl Caller {
             | Tool::DescribeTable
             | Tool::ListProcedures
             | Tool::DescribeProcedure => (AccessLevel::Read, true),
-            Tool::ExecuteSql if reads_only(arguments) => (AccessLevel::Read, false),
-            Tool::ExecuteSql | Tool::ExecuteDml => (AccessLevel::Write, false),
+            // The tool itself accepts nothing but queries.
+            Tool::ExecuteSql => (AccessLevel::Read, false),
+            Tool::ExecuteDml => (AccessLevel::Write, false),
             Tool::CallProcedure => (AccessLevel::Execute, true),
         };
         if self.access < needed {
@@ -133,17 +134,6 @@ impl Caller {
         }
         Ok(())
     }
-}
-
-fn reads_only(arguments: Option<&JsonObject>) -> bool {
-    arguments
-        .and_then(|arguments| arguments.get("sql"))
-        .and_then(Value::as_str)
-        .is_some_and(|sql| {
-            Script::parse(sql)
-                .and_then(|script| script.require_read_only())
-                .is_ok()
-        })
 }
 
 /// The tools, as permissions are granted for them.
@@ -233,8 +223,6 @@ impl SchemaScope<'_> {
 mod tests {
     use std::time::Duration;
 
-    use serde_json::json;
-
     use super::*;
     use crate::security::SchemaFilter;
 
@@ -244,34 +232,31 @@ mod tests {
         Caller::new("alice".into(), access, tenant)
     }
 
-    fn allowed(caller: &Caller, sql: &str) -> Vec<Tool> {
-        let arguments = json!({ "sql": sql });
+    fn allowed(caller: &Caller) -> Vec<Tool> {
         Tool::ALL
             .into_iter()
-            .filter(|&tool| caller.authorize(tool, arguments.as_object()).is_ok())
+            .filter(|&tool| caller.authorize(tool).is_ok())
             .collect()
     }
 
     #[test]
     fn each_level_adds_tools() {
-        let read = allowed(&caller(AccessLevel::Read, None), "SELECT 1 FROM DUMMY");
+        let read = allowed(&caller(AccessLevel::Read, None));
         assert_eq!(read.len(), 7, "{read:?}");
+        assert!(read.contains(&Tool::ExecuteSql));
         assert!(!read.contains(&Tool::ExecuteDml) && !read.contains(&Tool::CallProcedure));
 
-        let execute = allowed(&caller(AccessLevel::Execute, None), "DELETE FROM T");
+        let execute = allowed(&caller(AccessLevel::Execute, None));
         assert!(execute.contains(&Tool::CallProcedure));
-        assert!(!execute.contains(&Tool::ExecuteDml) && !execute.contains(&Tool::ExecuteSql));
+        assert!(!execute.contains(&Tool::ExecuteDml));
 
-        let write = allowed(&caller(AccessLevel::Write, None), "DELETE FROM T");
+        let write = allowed(&caller(AccessLevel::Write, None));
         assert_eq!(write, Tool::ALL);
     }
 
     #[test]
     fn a_tenant_gets_no_statements() {
-        let tools = allowed(
-            &caller(AccessLevel::Write, Some("APP")),
-            "SELECT 1 FROM DUMMY",
-        );
+        let tools = allowed(&caller(AccessLevel::Write, Some("APP")));
         assert!(!tools.contains(&Tool::ExecuteSql) && !tools.contains(&Tool::ExecuteDml));
         assert_eq!(tools.len(), 7, "{tools:?}");
     }

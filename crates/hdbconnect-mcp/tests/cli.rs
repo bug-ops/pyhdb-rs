@@ -227,6 +227,33 @@ fn partial_schema_filter_stops_startup() {
 }
 
 const URL: &str = "hdbsql://u:p@127.0.0.1:1";
+const IGNORED: &str = "./hdbconnect-mcp.toml is ignored";
+
+#[test]
+fn a_config_file_in_the_working_directory_is_not_read() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("hdbconnect-mcp.toml"), FILE_CONFIG).unwrap();
+    let log = startup_log(server(home.path()).env("HANA_URL", URL));
+
+    assert_logged(&log, &[IGNORED, "Read-only mode: true", "Row limit: 10000"]);
+    assert!(!log.contains("Loaded configuration"), "{log}");
+
+    // Also when the start fails for want of what the file holds.
+    let stderr = startup_failure(&mut server(home.path()));
+    assert_logged(&stderr, &[IGNORED, "connection_url"]);
+}
+
+#[test]
+fn a_working_directory_without_a_config_file_or_a_named_file_warns_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let log = startup_log(server(home.path()).env("HANA_URL", URL));
+    assert!(!log.contains(IGNORED), "{log}");
+
+    std::fs::write(home.path().join("hdbconnect-mcp.toml"), FILE_CONFIG).unwrap();
+    let log = startup_log(server(home.path()).args(["--config", "hdbconnect-mcp.toml"]));
+    assert_logged(&log, &["Loaded configuration"]);
+    assert!(!log.contains(IGNORED), "{log}");
+}
 
 fn startup_failure(command: &mut Command) -> String {
     let output = command.stdin(Stdio::null()).output().unwrap();
@@ -280,6 +307,19 @@ fn an_unusable_bearer_token_stops_http_startup_without_leaking_it() {
             "{stderr}"
         );
     }
+}
+
+#[cfg(feature = "http")]
+#[test]
+fn unauthenticated_http_on_a_network_address_stops_startup() {
+    let home = tempfile::tempdir().unwrap();
+    let stderr = startup_failure(
+        server(home.path())
+            .env("HANA_URL", URL)
+            .env("MCP_HTTP_PORT", "0")
+            .args(["--transport", "http", "--http-host", "0.0.0.0"]),
+    );
+    assert!(stderr.contains("MCP_HTTP_BEARER_TOKEN"), "{stderr}");
 }
 
 #[test]

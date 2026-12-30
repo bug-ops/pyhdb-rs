@@ -190,13 +190,12 @@ ghcr.io storage and bandwidth are currently free.
 | PQC: MCP Registry publishing has no post-quantum signatures and partly classical key exchange | A future quantum attacker could forge a listing | Not solved; tracked in #592 |
 | First publish leaves the package private | Sample manifest and docs point to an unpullable image | Owner actions above |
 | `GITHUB_TOKEN` with `packages: write` in the build job, which also runs on dry runs | A compromised action could push images | Third-party build scripts run inside BuildKit and do not receive the token; actions pinned by SHA; only the merge job creates release tags |
-| BuildKit and SBOM scanner images are pulled by mutable tags by default | Unpinned code in the publishing path | Pin both by digest; see open question |
+| BuildKit and SBOM scanner images are pulled by mutable tags by default | Unpinned code in the publishing path | Pin both by digest; the weekly tool drift report (`tool-drift.py`) fails when a newer release is eligible, and tag and digest are bumped by hand (#593) |
 | Image is not rebuilt between releases | Base image fixes reach users only with a release | Dependabot bumps plus releases; see open question |
 | Image publish blocks the GitHub release while crates and wheels are already published | Release appears late | Re-run failed jobs |
 
 ### Open Questions
 
-- [NEEDS CLARIFICATION: who updates digest pins of the BuildKit and SBOM scanner images, which Dependabot's docker ecosystem does not see in workflow inputs]
 - [NEEDS CLARIFICATION: is a scheduled rebuild for base image security fixes wanted; it would conflict with the immutable `X.Y.Z` tag and need a revision tag scheme]
 - [NEEDS CLARIFICATION: must the image ship license notices of the statically linked Rust dependencies, beyond the two project license files]
 

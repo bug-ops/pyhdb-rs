@@ -3,7 +3,8 @@
 #
 # Files the unit reads, all owned by root with mode 0600 (systemd hands the service a copy):
 #   /etc/hdbconnect-mcp/env            settings without secrets, for example
-#                                      HANA_URL=hdbsql://user@hana-host:39017
+#                                      HANA_URL=hdbsqls://user@hana-host:39017?use_mozillas_root_certificates
+#                                      (own certificate authority: see "TLS certificates" in the README)
 #   /etc/hdbconnect-mcp/hana-password  the HANA password
 #   /etc/hdbconnect-mcp/bearer-token   the token HTTP clients must send
 [Unit]

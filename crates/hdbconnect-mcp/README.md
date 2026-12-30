@@ -41,10 +41,17 @@ cargo install --path .
 
 ## Upgrading to 0.8
 
-- An unknown key in the config file stops the server, and a file in the working directory [may not set some keys](#configuration-file).
+- An unknown key in the config file stops the server.
+- `./hdbconnect-mcp.toml` in the working directory is no longer read: name the file with [`--config`](#configuration). The server warns when it finds one it does not read.
+- [`execute_sql`](#execute_sql) accepts only queries, also with `--no-read-only`, and refuses `NEXTVAL` and `FOR SHARE LOCK`.
+- `execute_dml` and `call_procedure` need `--no-read-only`, which `--allow-dml` and `--allow-procedures` alone did not require.
+- `execute_dml` and `call_procedure` no longer take `force`. A client that cannot be asked for a confirmation gets an error unless the confirmation is switched off.
+- With a schema filter, `execute_sql` and `execute_dml` are refused.
+- The HTTP transport refuses to start on a non-loopback address without [authentication](#http).
 - A limit of `0` and a CORS origin that no browser would send are rejected.
 - Library users: the error enums, `CacheNamespace` and the configuration structs are `#[non_exhaustive]`. Add a wildcard arm to a `match`, and build a configuration from `new()`, `default()` or `ConfigBuilder` and then set its fields.
 - Library users: `Error::RelationNotFound` holds `name` as a `CatalogName`, spelled as the caller wrote it.
+- Library users of [`auth`](#auth): `OidcConfig::new` expects the client ID as audience unless you call `without_audience_check`, the nonce setting is removed, tenant resolution refuses a request for which it finds no schema, and `TenantResolver::create_schema_filter` is removed.
 - In a build with `auth` and `http`, an `[auth]` table or any `MCP_AUTH_*` variable now turns on [JWT authentication](#jwt-authentication), and incomplete settings stop the server.
 
 ## Upgrading to 0.7
@@ -61,14 +68,14 @@ cargo install --path .
 export HANA_USER="REPORTING"
 export HANA_PASSWORD_FILE="$HOME/.config/hdbconnect-mcp/password"
 hdbconnect-mcp \
-  --url "hdbsql://host:39017" \
+  --url "hdbsqls://host:39017?use_mozillas_root_certificates" \
   --row-limit 10000 \
   --pool-size 4
 ```
 
-Do not put a password into `--url`: every local user can read the arguments of a process.
+Do not put a password into `--url`: every local user can read the arguments of a process. `hdbsqls://` encrypts the connection to HANA, which `hdbsql://` does not; it needs an option that says what to trust, see [TLS certificates](#tls-certificates).
 
-Read-only mode is the default: `execute_sql` accepts only query statements until you explicitly opt in to writes (see [Configuration](#configuration)).
+`execute_sql` accepts only query statements in every mode. Read-only mode is the default; writes through `execute_dml` and calls through `call_procedure` need you to opt in (see [Configuration](#configuration)).
 
 ### Claude Desktop Integration
 
@@ -80,7 +87,7 @@ Add to `claude_desktop_config.json`:
     "hana": {
       "command": "hdbconnect-mcp",
       "args": [
-        "--url", "hdbsql://host:39017",
+        "--url", "hdbsqls://host:39017?use_mozillas_root_certificates",
         "--row-limit", "10000"
       ],
       "env": {
@@ -96,7 +103,7 @@ Add to `claude_desktop_config.json`:
 
 Precedence (highest to lowest): **CLI flags** > **environment variables** > **config file** > defaults. See [`config::env`](src/config/env.rs) for the variable names.
 
-The config file is the one passed with `--config`, otherwise the first of `./hdbconnect-mcp.toml`, `~/.config/hdbconnect-mcp/config.toml` and `/etc/hdbconnect-mcp/config.toml`. An invalid option value in a flag, variable or file stops the server at startup.
+The config file is the one passed with `--config`, otherwise the first of `~/.config/hdbconnect-mcp/config.toml` and `/etc/hdbconnect-mcp/config.toml`. The working directory is not searched; name a file there with `--config`, or the server warns that `./hdbconnect-mcp.toml` is ignored. The server logs which file it loaded. An invalid option value in a flag, variable or file stops the server at startup.
 
 ### Configuration file
 
@@ -121,10 +128,6 @@ cors_origin = "https://app.example.com"
 allowed_hosts = ["mcp.example.com"]
 ```
 
-`./hdbconnect-mcp.toml` comes from whoever controls the working directory, so it may not contain `[auth]`, `[dml]`, `[procedure]`, `[http]`, `transport.mode` or `transport.http_host`. Put these into a file named with `--config`, the user file or the file in `/etc`. The server logs which file it loaded.
-
-If `./hdbconnect-mcp.toml` would be loaded while the user file or the file in `/etc` has an `[auth]` table, or cannot be read as TOML, the server stops: name the file to load with `--config`.
-
 Layers also combine for the schema filter: the mode and the schema list can come from different sources. A `whitelist` or `blacklist` filter without schemas stops the server at startup.
 
 ```toml
@@ -140,7 +143,7 @@ schemas = ["SALES", "HR"]
 ```bash
 export HANA_USER="REPORTING"
 export HANA_PASSWORD="..."
-hdbconnect-mcp --url "hdbsql://host:39017"
+hdbconnect-mcp --url "hdbsqls://host:39017?use_mozillas_root_certificates"
 ```
 
 `HANA_PASSWORD_FILE` names a file that holds the password instead; one trailing newline is removed. Setting both variables is an error.
@@ -149,24 +152,24 @@ HANA shows the sessions of the server as application `hdbconnect-mcp`, with its 
 
 ### TLS certificates
 
-Use an `hdbsqls://` URL. To trust your own certificate authority, add `tls_certificate_dir=<directory>` (PEM or DER files with the extension `.pem`, `.crt` or `.cer`) or `tls_certificate_env=<variable>` (a variable holding PEM text).
+Use an `hdbsqls://` URL and say what to trust, without which no connection is made. For a certificate signed by a public authority add `use_mozillas_root_certificates`; to trust your own certificate authority, add `tls_certificate_dir=<directory>` (PEM or DER files with the extension `.pem`, `.crt` or `.cer`) or `tls_certificate_env=<variable>` (a variable holding PEM text).
 
 ### Connection & Query
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--url` / `-u` | required | HANA connection URL (`hdbsql://host:port`); give the credentials with [`HANA_USER` and `HANA_PASSWORD_FILE`](#credentials) |
+| `--url` / `-u` | required | HANA connection URL (`hdbsqls://host:port`, see [TLS certificates](#tls-certificates)); give the credentials with [`HANA_USER` and `HANA_PASSWORD_FILE`](#credentials) |
 | `--row-limit` / `-l` | `10000` | Maximum rows per result; a tool call can lower it but not raise it |
 | `--pool-size` / `-p` | `4` | Database connection pool size |
 | `--query-timeout` | `30` | Query timeout in seconds |
-| `--schema-filter-mode` | `none` | Schema visibility: `none`, `whitelist`, or `blacklist` |
+| `--schema-filter-mode` | `none` | Schema visibility: `none`, `whitelist`, or `blacklist`. A filter refuses `execute_sql` and `execute_dml`, whose statement text is not checked against it |
 | `--schema-filter-schemas` | — | Comma-separated schema names for the filter mode above |
 
 ### Safety
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--no-read-only` | off (read-only) | Disable read-only mode — required before `execute_dml`/`call_procedure` can run |
+| `--no-read-only` | off (read-only) | Disable read-only mode — required before `execute_dml`/`call_procedure` can run. `execute_sql` only reads in every mode |
 | `--allow-dml` | `false` | Enable `execute_dml` (INSERT/UPDATE/DELETE) |
 | `--no-dml-confirm` | `false` | Skip the interactive confirmation prompt before DML runs |
 | `--dml-max-rows` | `1000` | Maximum rows a single DML statement may affect |
@@ -178,14 +181,14 @@ Use an `hdbsqls://` URL. To trust your own certificate authority, add `tls_certi
 | `--procedure-max-rows` | `1000` | Maximum rows per procedure result set |
 
 > [!WARNING]
-> `--no-read-only` alone does nothing — DML and procedure calls stay disabled until you also pass `--allow-dml` / `--allow-procedures`. Only combine these on trusted, scoped deployments.
+> DML needs both `--no-read-only` and `--allow-dml`, procedure calls both `--no-read-only` and `--allow-procedures`; one without the other enables nothing. Only combine these on trusted, scoped deployments.
 
 ### Transport & Logging
 
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--transport` | `stdio` | `stdio` or `http` |
-| `--http-host` | `127.0.0.1` | HTTP bind address (`transport=http`, requires the `http` feature) |
+| `--http-host` | `127.0.0.1` | HTTP bind address (`transport=http`, requires the `http` feature); any but a loopback address needs [authentication](#http) |
 | `--http-port` | `8080` | HTTP bind port |
 | `--config` / `-c` | — | Load configuration from a file (see [`config::file`](src/config/file.rs)) |
 | `--verbose` / `-v` | `false` | Enable debug logging; takes precedence over `RUST_LOG` |
@@ -213,7 +216,7 @@ Releases after 0.7.0 publish `ghcr.io/bug-ops/hdbconnect-mcp` for linux/amd64 an
 docker pull ghcr.io/bug-ops/hdbconnect-mcp:X.Y.Z
 ```
 
-The examples use `hdbsqls://`, which encrypts the connection to HANA; for your own certificate authority, see [TLS certificates](#tls-certificates).
+The examples use `hdbsqls://`, which encrypts the connection to HANA, and trust the public certificate authorities; for your own certificate authority, see [TLS certificates](#tls-certificates).
 
 The tag `X.Y.Z` never moves. `X.Y` follows the newest stable release of its line, `latest` the newest stable release; a pre-release gets its full version only.
 
@@ -236,7 +239,7 @@ To build the image yourself, run `docker build -f crates/hdbconnect-mcp/Dockerfi
         "ghcr.io/bug-ops/hdbconnect-mcp:X.Y.Z"
       ],
       "env": {
-        "HANA_URL": "hdbsqls://host:39017",
+        "HANA_URL": "hdbsqls://host:39017?use_mozillas_root_certificates",
         "HANA_USER": "REPORTING"
       }
     }
@@ -251,7 +254,7 @@ To build the image yourself, run `docker build -f crates/hdbconnect-mcp/Dockerfi
 ```bash
 export MCP_HTTP_BEARER_TOKEN="$(openssl rand -hex 32)"
 docker run -p 127.0.0.1:8080:8080 \
-  -e HANA_URL="hdbsqls://host:39017" \
+  -e HANA_URL="hdbsqls://host:39017?use_mozillas_root_certificates" \
   -e HANA_USER="REPORTING" \
   --mount "type=bind,src=$PWD/hana-password,dst=/run/secrets/hana-password,readonly" \
   -e HANA_PASSWORD_FILE=/run/secrets/hana-password \
@@ -348,7 +351,7 @@ Get the column definitions of a table or view. A name that matches no table or v
 
 ### `execute_sql`
 
-Execute SQL queries with configurable row limits.
+Execute SQL queries with configurable row limits. The tool only reads, also with `--no-read-only`, and is refused while a [schema filter](#safety) is configured.
 
 **Parameters:**
 - `sql` (required) — SQL query
@@ -385,20 +388,19 @@ This trades the memory of one fetch against round trips: columns declared wide a
 The declared widths do not cover LOB content that the server sends ahead with a row, or the items of an array, and the server alone sizes the first batch of a procedure result set. The result's `truncated` field is `true` when rows are omitted because of this limit or the row limit. Value conversion, including LOB reads, must finish within `--query-timeout`.
 
 > [!CAUTION]
-> In read-only mode (default), each statement must be one of:
+> In every mode, each statement must be one of:
 > - `SELECT`, optionally parenthesized or preceded by a `WITH` list
 > - `EXPLAIN PLAN [SET STATEMENT_NAME = '...'] FOR` such a query
 >
-> Everything else is rejected, including `CALL`, `SELECT ... INTO` and `SELECT ... FOR UPDATE`. Empty SQL, including text that holds only comments, is rejected too.
+> Everything else is rejected, including `CALL`, `SELECT ... INTO`, `SELECT ... FOR UPDATE`, `SELECT ... FOR SHARE LOCK` and any query that names `NEXTVAL`, which advances a sequence. The check reads the statement text only, so also give the server a database user with no more than the rights it needs. Empty SQL, including text that holds only comments, is rejected too.
 
 ### `execute_dml`
 
-Execute `INSERT`, `UPDATE`, or `DELETE` with safety checks. Disabled by default — requires `--no-read-only --allow-dml`.
+Execute `INSERT`, `UPDATE`, or `DELETE` with safety checks. Disabled by default — requires `--no-read-only --allow-dml`. Refused while a [schema filter](#safety) is configured, as statement text is not checked against it.
 
 **Parameters:**
 - `sql` (required) — DML statement
 - `schema` (optional) — `{ "name": "SALES" }`, schema context (defaults to `CURRENT_SCHEMA`)
-- `force` (optional) — Skip the interactive confirmation prompt; ignored with [JWT authentication](#jwt-authentication)
 
 **Unknown outcome:** the commit must finish within `--query-timeout`. If it fails or times out, the error says that the statement may or may not have been committed. Check the data before you retry.
 
@@ -412,7 +414,7 @@ Execute `INSERT`, `UPDATE`, or `DELETE` with safety checks. Disabled by default 
 ```
 
 > [!CAUTION]
-> `UPDATE`/`DELETE` require a `WHERE` clause unless `--no-where-clause` is set. Statements are rejected outright if the operation isn't in `--dml-ops`, and a client that supports MCP elicitation is asked to confirm before anything runs (unless `--no-dml-confirm` or `force: true`). With [JWT authentication](#jwt-authentication) only `--no-dml-confirm` skips the question, and a client that cannot be asked gets an error.
+> `UPDATE`/`DELETE` require a `WHERE` clause unless `--no-where-clause` is set. Statements are rejected outright if the operation isn't in `--dml-ops`, and the user is asked through MCP elicitation to confirm before anything runs. Only `--no-dml-confirm` skips the question; a client that cannot be asked gets an error.
 
 ### `list_procedures`
 
@@ -467,7 +469,6 @@ The database session is closed after each call that is sent to HANA, whether it 
 - `parameters` (optional) — Input values as a JSON object keyed by parameter name, e.g. `{ "CUSTOMER_ID": 42 }`. `IN` parameters you leave out keep their default. Every `INOUT` parameter needs a value, which can be `null`
 - `schema` (optional) — `{ "name": "SALES" }`, schema context if not part of `procedure`
 - `explicit_transaction` (optional) — Disable auto-commit for this call
-- `force` (optional) — Skip the interactive confirmation prompt; ignored with [JWT authentication](#jwt-authentication)
 
 **Number limits:** pass `DECIMAL` values and large integers as JSON strings, e.g. `{ "AMOUNT": "12345678901234567890.12" }` (see [Numbers in requests](#numbers-in-requests)). A number out of range for a `REAL`, `DOUBLE` or `DECIMAL` parameter is refused. A `DECIMAL` declared without precision and scale cannot receive every 34 or 35 digit number intact: such a number is refused if it would otherwise be sent exactly, and a longer one, which is cut off anyway, may lose one more digit.
 
@@ -490,7 +491,7 @@ The database session is closed after each call that is sent to HANA, whether it 
 Output parameters count toward the same 8 MiB response limit as result set rows. A value that does not fit is left out of `output_parameters`, the call still succeeds, and the result's `message` field says that values were omitted.
 
 > [!CAUTION]
-> A client that supports MCP elicitation is asked to confirm before the procedure runs (unless `--no-procedure-confirm` or `force: true`). With [JWT authentication](#jwt-authentication) only `--no-procedure-confirm` skips the question, and a client that cannot be asked gets an error. Result sets are capped by `--procedure-max-result-sets`, `--procedure-max-rows` and `--row-limit`.
+> The user is asked through MCP elicitation to confirm before the procedure runs. Only `--no-procedure-confirm` skips the question; a client that cannot be asked gets an error. Result sets are capped by `--procedure-max-result-sets`, `--procedure-max-rows` and `--row-limit`.
 
 ## Features
 
@@ -507,7 +508,7 @@ Enable HTTP transport for remote MCP access.
 hdbconnect-mcp = { version = "0.7", features = ["http"] }
 ```
 
-Run with `--transport http --http-host 0.0.0.0 --http-port 8080`. To require authentication, set `MCP_HTTP_BEARER_TOKEN`, or `MCP_HTTP_BEARER_TOKEN_FILE` to a file that holds the token: every HTTP request except `GET /health` must then send `Authorization: Bearer <token>` with that exact value (compared in constant time). The token must be printable ASCII (`0x20` to `0x7E`, interior spaces allowed) with no leading or trailing whitespace; an empty, blank, non-ASCII, control-character or non-Unicode value stops startup with a configuration error that names `MCP_HTTP_BEARER_TOKEN` and never prints the value. An unset variable still means no bearer authentication. With the [`auth`](#auth) feature the server can validate JWTs instead, see [JWT authentication](#jwt-authentication); a static token and JWT settings together stop it. See [`deploy/`](deploy/) for a sample systemd unit and Kubernetes manifests.
+Run with `--transport http --http-port 8080`; it listens on `127.0.0.1` unless `--http-host` says otherwise. To require authentication, set `MCP_HTTP_BEARER_TOKEN`, or `MCP_HTTP_BEARER_TOKEN_FILE` to a file that holds the token: every HTTP request except `GET /health` must then send `Authorization: Bearer <token>` with that exact value (compared in constant time). The token must be printable ASCII (`0x20` to `0x7E`, interior spaces allowed) with no leading or trailing whitespace; an empty, blank, non-ASCII, control-character or non-Unicode value stops startup with a configuration error that names `MCP_HTTP_BEARER_TOKEN` and never prints the value. An unset variable means no bearer authentication, and then the server starts only on a loopback address unless [JWT authentication](#jwt-authentication) is configured. The server speaks plain HTTP, so the token travels in clear text: beyond loopback put a TLS terminating proxy in front of it, preferably one that negotiates the post-quantum group `X25519MLKEM768`. With the [`auth`](#auth) feature the server can validate JWTs instead, see [JWT authentication](#jwt-authentication); a static token and JWT settings together stop it. See [`deploy/`](deploy/) for a sample systemd unit and Kubernetes manifests.
 
 ### `cache`
 
@@ -587,15 +588,15 @@ As soon as an `[auth]` table or any variable whose name starts with `MCP_AUTH_` 
 
 | Level | Tools |
 |-------|-------|
-| read | `ping`, `list_*`, `describe_*`, `execute_sql` with a plain query |
+| read | `ping`, `list_*`, `describe_*`, `execute_sql` |
 | execute | `call_procedure` |
-| write | `execute_dml`, and any other `execute_sql` when read-only mode is off |
+| write | `execute_dml` |
 
 The tool settings of the server still apply: a role does not enable a disabled tool. All callers share the database user of the server, so grant that user no more than the most privileged caller needs.
 
 **Tenants.** With `tenant_claim`, a caller sees one schema, which the [schema filter](#safety) must allow as well. `execute_sql` and `execute_dml` are refused, and `call_procedure` runs only procedures of that schema, synonym targets included; what such a procedure reads is up to the procedure and the database privileges. `tenant_claim` needs a prefix, a suffix, `[auth.tenants]` or a schema whitelist, and your identity provider must control the claim, so that users cannot choose it.
 
-**Confirmations.** A configured confirmation is always asked, and `force` does not replace it. A client that cannot be asked, which includes every client on protocol version 2026-07-28, can write or call procedures only if you switch the confirmation off.
+**Confirmations.** A client that cannot be asked, which includes every client on protocol version 2026-07-28, can write or call procedures only if you switch the confirmation off.
 
 **Replies.**
 
@@ -631,6 +632,17 @@ hdbconnect-mcp = { version = "0.7", features = ["auth", "http", "cache"] }
 **Token requirements** (`JwtValidator`):
 - When an audience is configured, a token must carry an `aud` claim that matches it
 - A token whose `nbf` (not before) time is further ahead than the allowed clock skew (60 seconds by default) is rejected
+
+**Audience:** `OidcConfig::new` expects the client ID in the `aud` claim. `with_audience` names other audiences, and only `without_audience_check` switches the check off. `JwtConfig::new` has no client ID: set `with_audience`, or every audience is accepted.
+
+**Tenant resolution** (`TenantResolver` with `TenantConfig`):
+- The tenant is read from the claim named by `tenant_claim`, `tenant_id` by default
+- A token without that claim gets `default_schema`, used as written; without a default schema it is refused
+- A claim that is not a non-empty string is refused, and so is a tenant that a `SchemaMappingStrategy::Lookup` table does not list
+- `AuthState::new` builds the resolver when `AuthConfig::tenant` is enabled
+- `jwt_auth_middleware` answers `403` to a refused token
+- With tenancy enabled, `jwt_auth_middleware` serves no request without a tenant schema: outside JWT mode, or without an enabled resolver, it answers `500`
+- `effective_schema_filter` allows a tenant its own schema only if the server filter allows it as well
 
 **Issuer:** `JwtConfig::new` takes an `Issuer`, not a `Url`. The `iss` claim must equal the configured text exactly, byte for byte. A trailing slash is significant: `https://idp.example.com` and `https://idp.example.com/` are different issuers. Configure the exact string your identity provider puts in its tokens (OIDC discovery keeps the text it publishes).
 

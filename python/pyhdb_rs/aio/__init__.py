@@ -7,6 +7,10 @@ Requires the package to be built with the 'async' feature.
 reader is consumed, with a few batches buffered, so memory use depends on the
 batch size and not on the number of rows.
 
+Cancelling an awaitable, or letting it time out, while its statement, commit or
+rollback is waiting for the server closes the connection: later calls on it raise
+``OperationalError``, its readers fail, and a pool replaces it.
+
 Basic async usage (builder-first API)::
 
     import asyncio
