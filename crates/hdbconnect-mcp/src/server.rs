@@ -1248,6 +1248,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_tool_call_is_traced_with_its_outcome_and_pool_wait() {
+        // While only one dispatcher is registered, a span first hit by another test is cached
+        // as disabled for every thread; a second one makes tracing ask all of them.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         let log = Captured::default();
         let writer = log.clone();
         let subscriber = tracing_subscriber::fmt()
