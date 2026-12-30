@@ -54,8 +54,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`pyhdb-rs`**: `Cursor.rowcounts` and `AsyncCursor.rowcounts` report the affected rows of each `executemany` parameter row (#578)
 - **Formal**: three scalar kernels of `hdbconnect-arrow` are extracted with Aeneas and proved to refine their Lean models (#578)
 - **CI**: doc tests run in CI and in `mise run ci` (#578)
-- **`pyhdb_rs`**: README recipe for loading HANA results into `nodejs-polars` through an Arrow IPC stream (#580)
-- **`hdbconnect-mcp`**: warning about an OTLP endpoint without a scheme (#574)
+- **`pyhdb_rs`**: README recipe for loading HANA results into `nodejs-polars` through an Arrow IPC stream (#587)
+- **`hdbconnect-mcp`**: warning about an OTLP endpoint without a scheme (#587)
 
 ### Changed
 
@@ -65,11 +65,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **CI**: the tool drift report covers the release build pins; the Safety Review Audit workflow is removed (#568)
 - **Build**: Lean 4.36.0 instead of 4.37.1, the release Aeneas supports (#578)
 - **`pyhdb-rs`**: binding timezone-aware datetimes uses less CPU (#578)
-- **`hdbconnect-mcp`**: one fetch is limited to about 32 MiB of declared column width, so wide columns are read in smaller batches with more round trips; `GEOMETRY` results are read 32 rows at a time (#569)
-- **Docs**: docs.rs documents every feature of `hdbconnect-arrow` and `hdbconnect-mcp` and marks gated items (#577)
-- **Docs**: the README examples of both crates are compiled as doc tests, except the `hdbconnect-arrow` ones that need third-party crates (#572)
-- **Formal**: the lean-verify gate checks the trusted modules in the Lean kernel and rejects compiler overrides (#573)
-- **Formal**: extraction uses a private rustup home and leaves the developer's toolchains alone (#575)
+- **`hdbconnect-mcp`**: one fetch is limited to about 32 MiB of declared column width, so wide columns are read in smaller batches with more round trips; `GEOMETRY` results are read 32 rows at a time (#587)
+- **Docs**: docs.rs documents every feature of `hdbconnect-arrow` and `hdbconnect-mcp` and marks gated items (#587)
+- **Docs**: the README examples of both crates are compiled as doc tests, except the `hdbconnect-arrow` ones that need third-party crates (#587)
+- **Formal**: the lean-verify gate checks the trusted modules in the Lean kernel and rejects compiler overrides (#587)
+- **Formal**: extraction uses a private rustup home and leaves the developer's toolchains alone (#587)
 
 ### Fixed
 
@@ -92,9 +92,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - HANA sessions report which tool uses them as the application source (#578)
   - A CORS origin written with its default port is accepted (#578)
   - Clearer messages for a rejected exporter endpoint and a `describe_table` name that is not found (#578)
-- **`hdbconnect-arrow`**: restored the earlier `INT` and `BIGINT` column conversion speed (#570)
-- **Docs**: wrong DuckDB, Polars and PyO3 examples of `hdbconnect-arrow` are corrected (#572)
-- **Formal**: the extraction drift check ignores `.DS_Store` (#576)
+- **`hdbconnect-arrow`**: restored the earlier `INT` and `BIGINT` column conversion speed (#587)
+- **Docs**: wrong DuckDB, Polars and PyO3 examples of `hdbconnect-arrow` are corrected (#587)
+- **Formal**: the extraction drift check ignores `.DS_Store` (#587)
 
 ## [0.7.0] - 2026-12-21
 
