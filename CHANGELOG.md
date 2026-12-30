@@ -56,8 +56,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **CI**: doc tests run in CI and in `mise run ci` (#578)
 - **`pyhdb_rs`**: README recipe for loading HANA results into `nodejs-polars` through an Arrow IPC stream (#587)
 - **`hdbconnect-mcp`**: warning about an OTLP endpoint without a scheme (#587)
-- **`hdbconnect-mcp`**: releases publish the container image `ghcr.io/bug-ops/hdbconnect-mcp` for linux/amd64 and linux/arm64 with SBOM, provenance and attestation; the Kubernetes sample names it (#PR)
-- **`hdbconnect-mcp`**: stable releases are listed in the MCP Registry as `io.github.bug-ops/hdbconnect-mcp` (#PR)
+- **`hdbconnect-mcp`**: releases publish the container image `ghcr.io/bug-ops/hdbconnect-mcp` for linux/amd64 and linux/arm64 with SBOM, provenance and attestation; the Kubernetes sample names it (#598)
+- **`hdbconnect-mcp`**: stable releases are listed in the MCP Registry as `io.github.bug-ops/hdbconnect-mcp` (#598)
 
 ### Changed
 
@@ -72,7 +72,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Docs**: the README examples of both crates are compiled as doc tests, except the `hdbconnect-arrow` ones that need third-party crates (#587)
 - **Formal**: the lean-verify gate checks the trusted modules in the Lean kernel and rejects compiler overrides (#587)
 - **Formal**: extraction uses a private rustup home and leaves the developer's toolchains alone (#587)
-- **Docs**: the DataFusion, DuckDB, Polars, Parquet and PyO3 examples of the `hdbconnect-arrow` README are compiled weekly, and the Polars one no longer needs `parquet` (and `ring`) (#PR)
+- **Docs**: the DataFusion, DuckDB, Polars, Parquet and PyO3 examples of the `hdbconnect-arrow` README are compiled weekly, and the Polars one no longer needs `parquet` (and `ring`) (#598)
 
 ### Fixed
 
@@ -98,7 +98,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`hdbconnect-arrow`**: restored the earlier `INT` and `BIGINT` column conversion speed (#587)
 - **Docs**: wrong DuckDB, Polars and PyO3 examples of `hdbconnect-arrow` are corrected (#587)
 - **Formal**: the extraction drift check ignores `.DS_Store` (#587)
-- **`hdbconnect-mcp`**: a log level above `info` no longer stops trace export; the log level applies to the log only, and only the server's own spans at `info` and above are exported (#PR)
+- **`hdbconnect-mcp`**: a log level above `info` no longer stops trace export; the log level applies to the log only, and only the server's own spans at `info` and above are exported (#598)
 
 ## [0.7.0] - 2026-12-21
 
