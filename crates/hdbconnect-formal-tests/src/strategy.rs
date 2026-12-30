@@ -5,7 +5,7 @@
 //! Every strategy therefore mixes a fixed set of edge values with random values, and the
 //! offline tests of this module check that each edge set is reachable.
 
-use num_bigint::{BigInt, Sign};
+use bigdecimal::num_bigint::{BigInt, Sign};
 use proptest::prelude::*;
 use proptest::sample::select;
 

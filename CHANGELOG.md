@@ -61,6 +61,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`hdbconnect-arrow`**: `BigInt` comes from the `bigdecimal::num_bigint` re-export; the direct `num-bigint` dependency is removed (#599)
 - **Build**: updated tools, hardened systemd and Kubernetes samples (#550)
 - **`hdbconnect-mcp`**: HANA sessions report the application name and version; `rmcp` is built without default features; the README states what happens to running calls when stdio input closes (#568)
 - **Release**: crates are verified in a job without a publishing token; Linux MCP binaries are built with a pinned, checksum-verified rustup and Rust version (#568)

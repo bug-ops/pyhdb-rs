@@ -8,6 +8,7 @@ use std::str::FromStr;
 
 use arrow_array::{Array, Decimal128Array, Decimal256Array};
 use bigdecimal::BigDecimal;
+use bigdecimal::num_bigint::BigInt;
 use hdbconnect_arrow::builders::{
     Decimal128BuilderWrapper, Decimal256BuilderWrapper, DecimalConfig,
 };
@@ -18,7 +19,6 @@ use hdbconnect_arrow::formal::{
 };
 use hdbconnect_arrow::{ArrowConversionError, DecimalRounding, HanaCompatibleBuilder};
 use hdbconnect_async::HdbValue;
-use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 
 use crate::upstream_wire_decimal::big_decimal_to_wire_decimal;

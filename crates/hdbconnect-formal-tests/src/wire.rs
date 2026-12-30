@@ -7,7 +7,7 @@
 
 use std::fmt;
 
-use num_bigint::BigInt;
+use bigdecimal::num_bigint::BigInt;
 use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize, Serializer};
 

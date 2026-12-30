@@ -65,7 +65,6 @@ jsonwebtoken = { version = "12.0.0", features = ["rust_crypto"] }
 lru = "0.19.0"
 metrics = "0.25"
 metrics-exporter-prometheus = "0.19"
-num-bigint = "0.5.1"
 num-traits = "0.2"
 openidconnect = { version = "4.0.1", default-features = false }
 opentelemetry = "0.33"

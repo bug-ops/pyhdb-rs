@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 
 use arrow_buffer::i256;
-use num_bigint::{BigInt, Sign};
+use bigdecimal::num_bigint::{BigInt, Sign};
 use num_traits::{ToPrimitive, Zero};
 
 use crate::types::hana::DecimalRounding;

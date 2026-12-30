@@ -2,8 +2,8 @@
 //! strategies.
 
 use arrow_buffer::i256;
+use bigdecimal::num_bigint::{BigInt, BigUint, Sign};
 use hdbconnect_arrow::formal::Inexact;
-use num_bigint::{BigInt, BigUint, Sign};
 use num_traits::Zero;
 use proptest::prelude::*;
 
