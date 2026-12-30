@@ -81,6 +81,23 @@ cursor.execute("SELECT * FROM users WHERE id = ?", [user_id])
 cursor.execute(f"SELECT * FROM users WHERE id = {user_id}")
 ```
 
+## Container Image
+
+The release workflow publishes `ghcr.io/bug-ops/hdbconnect-mcp` and attests each image. Verify the origin of an image before you run it:
+
+```bash
+gh attestation verify oci://ghcr.io/bug-ops/hdbconnect-mcp:X.Y.Z \
+  --repo bug-ops/pyhdb-rs --signer-workflow bug-ops/pyhdb-rs/.github/workflows/release.yml
+```
+
+Deploy by the verified digest (`ghcr.io/bug-ops/hdbconnect-mcp@sha256:...`) rather than by tag: a tag is a name in the registry, and `X.Y` and `latest` move with releases.
+
+Three post-quantum gaps remain open:
+
+- The attestation is signed with classical ECDSA only ([#538](https://github.com/bug-ops/pyhdb-rs/issues/538)). The BuildKit provenance and the SBOM are not signed.
+- `ghcr.io` offers only the classical X25519 key exchange ([#588](https://github.com/bug-ops/pyhdb-rs/issues/588)), so pushing and pulling the image has no post-quantum confidentiality.
+- The MCP Registry listing that names the image is published without post-quantum signatures and partly over classical key exchange ([#592](https://github.com/bug-ops/pyhdb-rs/issues/592)).
+
 ## Dependencies
 
 We regularly audit our dependencies for known vulnerabilities using:

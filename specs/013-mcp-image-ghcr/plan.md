@@ -187,6 +187,7 @@ ghcr.io storage and bandwidth are currently free.
 |------|--------|------------|
 | PQC: attestations are signed with classical ECDSA only; cosign ML-DSA is experimental work (sigstore/cosign issue 5269) and Fulcio 1.10.1 experimental ML-DSA certificates have no client support. BuildKit provenance and SBOM are unsigned in-toto statements | A future quantum attacker could forge attestations | Not solved; tracked in #538 |
 | PQC: ghcr.io offers only classical X25519 key exchange | Push and pull traffic lacks post-quantum confidentiality | Not solved; tracked in #588 |
+| PQC: MCP Registry publishing has no post-quantum signatures and partly classical key exchange | A future quantum attacker could forge a listing | Not solved; tracked in #592 |
 | First publish leaves the package private | Sample manifest and docs point to an unpullable image | Owner actions above |
 | `GITHUB_TOKEN` with `packages: write` in the build job, which also runs on dry runs | A compromised action could push images | Third-party build scripts run inside BuildKit and do not receive the token; actions pinned by SHA; only the merge job creates release tags |
 | BuildKit and SBOM scanner images are pulled by mutable tags by default | Unpinned code in the publishing path | Pin both by digest; see open question |
@@ -203,9 +204,22 @@ ghcr.io storage and bandwidth are currently free.
 
 | Principle | Status | Notes |
 |-----------|--------|-------|
-| V. Security (safe defaults, PQC) | partial | Loopback default kept; PQC gaps tracked in #538 and #588 |
+| V. Security (safe defaults, PQC) | partial | Loopback default kept; PQC gaps tracked in #538, #588 and #592 |
 | VI. Testing | ok | Both platforms smoke tested; no real HANA claim |
 | VII. Documentation | ok | README, SECURITY.md, CHANGELOG |
+
+## 10. Implementation Status
+
+Implemented with #589 and #590 in one change. Verified locally on arm64: image build, the smoke script (including its failure on a wrong version or architecture), an attested build with the pinned BuildKit and SBOM scanner images, `server.json` against the registry schema, the tag script against fixed tag lists, the index script against a stubbed registry, `actionlint` and `zizmor`. Not yet verified: any run of the changed workflows (both CI platforms, the `workflow_dispatch` dry run) and everything that needs a tag push (SC-001 to SC-004, attestation, registry publish).
+
+Deviations from the sections above:
+
+- Scripts next to `smoke-mcp-image.sh`: `mcp-image-tags.sh` (FR-004), `publish-mcp-index.sh` (FR-005), `fetch-mcp-publisher.sh` (FR-013) and `workspace-version.sh` (shared by CI and the release).
+- The merge job sets up Buildx with `driver: docker`, so it pulls no BuildKit image.
+- An existing `X.Y.Z` from another build is accepted only if its attestation also matches the release workflow and the tag ref.
+- Review fixes: the merge job runs in environment `mcp-image` and the registry job in `mcp-registry`, not `release`; the merge job also waits for the builds and checks that `publish-crates` waits for; the attested digest comes from `imagetools create --metadata-file`; the re-run check also matches the commit; `publish` uses `--skip-existing`; `test-mcp-release-scripts.sh` runs in CI.
+- MCP Registry (#590): `validate-server-json` runs on dry runs without `id-token`; `publish-mcp-registry` runs on stable tags after `publish-mcp-image`.
+- `server.json` and the Kubernetes sample name 0.8.0, the first release with an image; a push of any other version fails verification until both are bumped.
 
 ## See Also
 

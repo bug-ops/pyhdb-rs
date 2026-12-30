@@ -7,6 +7,7 @@ rules:
       - codspeed.yml
       - fuzz.yml
       - formal.yml
+      - readme-examples.yml
       - release.yml
       - security.yml
       - tool-drift.yml

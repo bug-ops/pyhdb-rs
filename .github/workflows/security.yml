@@ -30,7 +30,7 @@ jobs:
         run: cargo deny check
 
   lockfile-audit:
-    name: Audit fuzz and Python lockfiles
+    name: Audit fuzz, examples/arrow-readme and Python lockfiles
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -40,7 +40,7 @@ jobs:
       - uses: ./.github/actions/setup-mise
         with:
           install-args: cargo-deny python uv
-      - name: Audit fuzz/Cargo.lock and python/uv.lock
+      - name: Audit fuzz/Cargo.lock, examples/arrow-readme/Cargo.lock and python/uv.lock
         run: mise run audit:lockfiles
         env:
           MISE_TASK_RUN_AUTO_INSTALL: "false"

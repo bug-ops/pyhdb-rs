@@ -119,8 +119,7 @@ impl SchemaProfile {
 /// one dispatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RowLoop {
-    // `Int32` and `Int64` lead: the order shapes the compare tree, and these rows are the
-    // cheapest to convert (#570).
+    // Cheapest rows lead: the variant order shapes the compare tree (#570).
     Int32,
     Int64,
     Decimal128,

@@ -16,8 +16,8 @@ pub use metrics::{
 #[cfg(feature = "telemetry")]
 #[cfg_attr(docsrs, doc(cfg(feature = "telemetry")))]
 pub use telemetry::init_telemetry;
-use tracing_subscriber::Layer;
 use tracing_subscriber::registry::LookupSpan;
+use tracing_subscriber::{EnvFilter, Layer};
 
 use crate::Result;
 use crate::config::TelemetryConfig;
@@ -45,31 +45,30 @@ pub fn init_observability(config: &TelemetryConfig) -> Result<()> {
 /// Initialize basic logging without OpenTelemetry
 #[cfg(not(feature = "telemetry"))]
 fn init_basic_logging(config: &TelemetryConfig) {
-    use tracing_subscriber::EnvFilter;
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
 
-    // `log_level` already reflects `RUST_LOG` and the command line, in that order.
-    let filter = EnvFilter::new(config.log_level.as_str());
-
     tracing_subscriber::registry()
-        .with(filter)
         .with(fmt_layer(config))
         .init();
 }
 
 /// The log output, on stderr so that it does not mix with JSON-RPC on stdout.
+///
+/// The log filter belongs to this layer alone: it must not decide which spans are exported.
 fn fmt_layer<S>(config: &TelemetryConfig) -> Box<dyn Layer<S> + Send + Sync>
 where
     S: tracing::Subscriber + for<'span> LookupSpan<'span>,
 {
+    // `log_level` already reflects `RUST_LOG` and the command line, in that order.
+    let filter = EnvFilter::new(config.log_level.as_str());
     let layer = tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)
         .with_target(true);
     if config.json_logs {
-        layer.json().boxed()
+        layer.json().with_filter(filter).boxed()
     } else {
-        layer.boxed()
+        layer.with_filter(filter).boxed()
     }
 }
 

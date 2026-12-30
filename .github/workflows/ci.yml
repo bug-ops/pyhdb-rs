@@ -105,6 +105,9 @@ jobs:
           install-args: zizmor actionlint python uv
       - name: Audit workflows and Dependabot config, check formal-verify isolation
         run: mise run lint:workflows
+      # A release tag is the first real run of these scripts.
+      - name: Test the image release scripts
+        run: .github/scripts/test-mcp-release-scripts.sh
 
   lint-rust-fmt:
     name: Lint Rust (fmt)
@@ -685,42 +688,33 @@ jobs:
           SCCACHE_GHA_ENABLED: "true"
 
   docker-mcp:
-    name: MCP Docker image
+    name: MCP Docker image (${{ matrix.arch }})
     needs: [lint-rust-fmt, lint-rust-clippy, lint-python]
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            arch: amd64
+          - os: ubuntu-24.04-arm
+            arch: arm64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Build image
-        run: docker build -f crates/hdbconnect-mcp/Dockerfile -t hdbconnect-mcp:ci .
-      # With a token configured: the image's own health check must still pass, and the image
-      # must serve /metrics, but only to a caller with the token.
-      - name: Check the health check and the metrics endpoint with a token
-        shell: bash
+      # The same smoke test as release.yml runs before it publishes the image.
+      - name: Build and smoke test the image
         env:
-          TOKEN: ci-docker-check
+          ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          docker run -d --name mcp --health-interval=1s -e HANA_URL=hdbsql://user:pw@127.0.0.1:1 \
-            -e MCP_HTTP_BEARER_TOKEN="$TOKEN" hdbconnect-mcp:ci
-          status=starting
-          for _ in $(seq 60); do
-            status=$(docker inspect -f '{{.State.Health.Status}}' mcp)
-            [[ $status == starting ]] || break
-            sleep 1
-          done
-          metrics() {
-            docker exec mcp curl -sS -o /dev/null -w '%{http_code}' "$@" http://localhost:8080/metrics
-          }
-          if [[ $status != healthy ]] ||
-            [[ $(metrics) != 401 ]] ||
-            [[ $(metrics -H "Authorization: Bearer $TOKEN") != 200 ]]; then
-            echo "::error::health is $status, or /metrics does not require and accept the token"
-            docker logs mcp
-            exit 1
-          fi
+          version=$(.github/scripts/workspace-version.sh)
+          docker build -f crates/hdbconnect-mcp/Dockerfile -t hdbconnect-mcp:ci \
+            --label org.opencontainers.image.version="$version" \
+            --label org.opencontainers.image.revision="$GITHUB_SHA" .
+          .github/scripts/smoke-mcp-image.sh hdbconnect-mcp:ci "$version" "$ARCH"
 
   coverage-rust:
     name: Coverage Rust

@@ -30,6 +30,10 @@ fn server(home: &Path) -> Command {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // Windows cannot open a socket without it (os error 10106).
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        command.env("SystemRoot", root);
+    }
     command
 }
 
@@ -288,6 +292,59 @@ fn verbose_wins_over_rust_log() {
             .arg("--verbose"),
     );
     assert_logged(&log, &["DEBUG", "Log filter: debug"]);
+}
+
+/// Plays an OTLP/gRPC collector until the request of one exporter holds `needle`.
+#[cfg(feature = "telemetry")]
+fn collect_until(listener: &TcpListener, needle: &[u8]) -> std::io::Result<()> {
+    let (mut stream, _) = listener.accept()?;
+    // An empty HTTP/2 SETTINGS frame, the preface of a server.
+    stream.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0])?;
+    let mut received = Vec::new();
+    let mut chunk = [0; 4096];
+    while !received.windows(needle.len()).any(|bytes| bytes == needle) {
+        let read = stream.read(&mut chunk)?;
+        if read == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        received.extend_from_slice(&chunk[..read]);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "telemetry")]
+#[test]
+fn a_quiet_log_does_not_stop_the_trace_export() {
+    let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || sender.send(collect_until(&listener, b"tool.name")));
+
+    let mut child = server(home.path())
+        .env("HANA_URL", URL)
+        .env("RUST_LOG", "warn")
+        .env("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint)
+        .spawn()
+        .unwrap();
+    // Closing stdin ends the server, which flushes the spans.
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(PING_SESSION.as_bytes())
+        .unwrap();
+
+    let exported = receiver.recv_timeout(Duration::from_secs(30));
+    child.kill().ok();
+    let output = child.wait_with_output().unwrap();
+    let log = String::from_utf8_lossy(&output.stderr);
+
+    assert!(
+        matches!(exported, Ok(Ok(()))),
+        "no tool call span: {exported:?}\n{log}"
+    );
+    assert!(!log.contains("INFO"), "{log}");
 }
 
 #[test]

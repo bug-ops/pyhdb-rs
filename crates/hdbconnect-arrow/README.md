@@ -209,7 +209,7 @@ cargo run --profile release-with-debug -p hdbconnect-arrow --example heap_profil
 
 Query HANA data with SQL using [Apache DataFusion](https://datafusion.apache.org/):
 
-<!-- `ignore`: DataFusion is not a dev-dependency. Built and run against datafusion 56. -->
+<!-- `ignore`: not a dev-dependency; compiled by `examples/arrow-readme`. -->
 ```rust,ignore
 use arrow_array::RecordBatch;
 use datafusion::error::Result;
@@ -231,7 +231,7 @@ async fn query(batch: RecordBatch) -> Result<()> {
 
 Query Arrow data in [DuckDB](https://duckdb.org/) through its `arrow` table function (the `vtab-arrow` feature of `duckdb`):
 
-<!-- `ignore`: DuckDB is not a dev-dependency. Built and run against duckdb 1.20001 (DuckDB 1.5). -->
+<!-- `ignore`: not a dev-dependency; compiled by `examples/arrow-readme`. -->
 ```rust,ignore
 use duckdb::arrow::record_batch::RecordBatch;
 use duckdb::vtab::arrow::{ArrowBatchRegistration, ArrowVTab};
@@ -252,9 +252,9 @@ fn totals(batch: RecordBatch) -> Result<Vec<RecordBatch>> {
 <details>
 <summary><strong>Polars</strong> — DataFrame through Arrow IPC</summary>
 
-[Polars](https://pola.rs/) has its own Arrow implementation, so a batch is handed over as an Arrow IPC stream, which copies it (the `lazy`, `ipc_streaming` and `dtype-decimal` features of `polars`; `polars` 0.55.2 builds these only together with `parquet`):
+[Polars](https://pola.rs/) has its own Arrow implementation, so a batch is handed over as an Arrow IPC stream, which copies it (`polars` with `default-features = false` and the `lazy`, `ipc_streaming` and `dtype-decimal` features; with its default features `polars` 0.55.2 builds these only together with `parquet`, which brings in `ring`, a library without post-quantum support):
 
-<!-- `ignore`: Polars is not a dev-dependency. Built and run against polars 0.55. -->
+<!-- `ignore`: not a dev-dependency; compiled by `examples/arrow-readme`. -->
 ```rust,ignore
 use std::io::Cursor;
 
@@ -286,7 +286,7 @@ fn totals(batch: &RecordBatch) -> Result<DataFrame, Box<dyn std::error::Error>> 
 
 Serialize Arrow data for storage or network transfer:
 
-<!-- `ignore`: arrow-ipc and parquet are not dev-dependencies. Built and run against version 60. -->
+<!-- `ignore`: not a dev-dependency; compiled by `examples/arrow-readme`. -->
 ```rust,ignore
 use std::fs::File;
 
@@ -315,16 +315,19 @@ fn save(batch: &RecordBatch) -> Result<(), Box<dyn std::error::Error>> {
 
 Export Arrow data to Python without copying, through the Arrow PyCapsule interface (requires `pyo3` and `pyo3-arrow`):
 
-<!-- `ignore`: pyo3 and pyo3-arrow are not dev-dependencies. Built against pyo3 0.30 and pyo3-arrow 0.21. -->
+<!-- `ignore`: not a dev-dependency; compiled by `examples/arrow-readme`. -->
 ```rust,ignore
 use arrow_array::RecordBatch;
 use pyo3::prelude::*;
 use pyo3_arrow::PyRecordBatch;
 
+fn fetch_from_hana() -> PyResult<RecordBatch> {
+    todo!("convert your result set, see Usage")
+}
+
 #[pyfunction]
 fn get_hana_data() -> PyResult<PyRecordBatch> {
-    let batch: RecordBatch = fetch_from_hana()?; // your conversion
-    Ok(PyRecordBatch::new(batch))
+    Ok(PyRecordBatch::new(fetch_from_hana()?))
 }
 
 // Python: batch = pyarrow.record_batch(get_hana_data())

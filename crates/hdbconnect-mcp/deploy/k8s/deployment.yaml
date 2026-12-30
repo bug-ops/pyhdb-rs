@@ -27,8 +27,8 @@ spec:
     spec:
       containers:
       - name: mcp
-        # Must name the release version; release.yml checks it before anything is published.
-        image: hdbconnect-mcp:0.8.0
+        # Must name the release version, as server.json must; release.yml checks both before publishing.
+        image: ghcr.io/bug-ops/hdbconnect-mcp:0.8.0
         ports:
         - containerPort: 8080
           name: http

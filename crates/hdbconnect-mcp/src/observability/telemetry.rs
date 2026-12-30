@@ -5,10 +5,11 @@ use opentelemetry::trace::TracerProvider;
 use opentelemetry_otlp::WithExportConfig;
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::trace::SdkTracerProvider;
-use tracing_subscriber::filter::filter_fn;
+use tracing::{Level, Metadata};
+use tracing_subscriber::Layer;
+use tracing_subscriber::filter::{LevelFilter, filter_fn};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
-use tracing_subscriber::{EnvFilter, Layer};
 
 use super::fmt_layer;
 use crate::Result;
@@ -18,9 +19,6 @@ static TRACER_PROVIDER: std::sync::OnceLock<SdkTracerProvider> = std::sync::Once
 
 /// Initialize OpenTelemetry tracing
 pub fn init_telemetry(config: &TelemetryConfig) -> Result<()> {
-    // `log_level` already reflects `RUST_LOG` and the command line, in that order.
-    let filter = EnvFilter::new(config.log_level.as_str());
-
     // Build subscriber with optional OTLP layer
     if let Some(ref endpoint) = config.otlp_endpoint {
         let resource = Resource::builder()
@@ -59,18 +57,11 @@ pub fn init_telemetry(config: &TelemetryConfig) -> Result<()> {
         // Store provider for shutdown
         let _ = TRACER_PROVIDER.set(provider);
 
-        // Log messages may quote SQL or a database error, so only spans leave the process.
-        #[expect(
-            clippy::redundant_closure_for_method_calls,
-            reason = "the method path is not general over the metadata lifetime"
-        )]
-        let only_spans = filter_fn(|metadata| metadata.is_span());
         let otel_layer = tracing_opentelemetry::layer()
             .with_tracer(tracer)
-            .with_filter(only_spans);
+            .with_filter(filter_fn(is_exported).with_max_level_hint(LevelFilter::INFO));
 
         tracing_subscriber::registry()
-            .with(filter)
             .with(fmt_layer(config))
             .with(otel_layer)
             .init();
@@ -88,7 +79,6 @@ pub fn init_telemetry(config: &TelemetryConfig) -> Result<()> {
         }
     } else {
         tracing_subscriber::registry()
-            .with(filter)
             .with(fmt_layer(config))
             .init();
 
@@ -96,6 +86,16 @@ pub fn init_telemetry(config: &TelemetryConfig) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Whether `metadata` leaves the process.
+///
+/// Log messages may quote SQL or a database error, and a dependency's span can carry a session id.
+// ASSUMPTION: the log verbosity neither drops exported spans nor adds debug ones.
+fn is_exported(metadata: &Metadata<'_>) -> bool {
+    metadata.is_span()
+        && *metadata.level() <= Level::INFO
+        && metadata.target().split("::").next() == Some(env!("CARGO_CRATE_NAME"))
 }
 
 /// Whether the exporter chooses the transport of `endpoint` itself.
@@ -121,7 +121,44 @@ pub fn shutdown_telemetry() {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use tracing::span::{Attributes, Id};
+    use tracing::{Event, Subscriber};
+    use tracing_subscriber::layer::Context;
+
     use super::*;
+
+    /// Collects the names of the spans and events that reach it.
+    #[derive(Clone, Default)]
+    struct Seen(Arc<Mutex<Vec<&'static str>>>);
+
+    impl<S: Subscriber> Layer<S> for Seen {
+        fn on_new_span(&self, attributes: &Attributes<'_>, _: &Id, _: Context<'_, S>) {
+            self.0.lock().unwrap().push(attributes.metadata().name());
+        }
+
+        fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
+            self.0.lock().unwrap().push(event.metadata().name());
+        }
+    }
+
+    #[test]
+    fn only_the_spans_of_this_crate_at_info_and_above_are_exported() {
+        let seen = Seen::default();
+        let layer = seen.clone().with_filter(filter_fn(is_exported));
+
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
+            tracing::info_span!("info");
+            tracing::error_span!("error");
+            tracing::debug_span!("debug");
+            tracing::info_span!(target: "rmcp::transport", "streamable_http_session");
+            tracing::info_span!(target: "hdbconnect_mcp_other", "lookalike");
+            tracing::error!("event");
+        });
+
+        assert_eq!(*seen.0.lock().unwrap(), ["info", "error"]);
+    }
 
     #[test]
     fn a_scheme_is_judged_as_the_exporter_judges_it() {

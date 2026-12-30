@@ -72,8 +72,7 @@ for package in rustc cargo rust-std rustc-dev llvm-tools-preview miri-preview ru
   [[ -f $mirror/${url#"$upstream/"} ]] || download "$url" "$mirror/${url#"$upstream/"}"
 done
 
-# A rustup home of its own leaves the developer's toolchains alone. It is rebuilt on every run, so
-# that no toolchain of unknown origin is kept.
+# Private rustup home, rebuilt every run so that no toolchain of unknown origin is kept.
 export RUSTUP_HOME=$pkg/.lake/rustup
 rm -rf "${RUSTUP_HOME:?}"
 RUSTUP_DIST_SERVER=file://$mirror rustup toolchain install "$toolchain" --profile minimal \
