@@ -81,3 +81,9 @@ pub const CACHE_SYSTEM_USER: &str = "_system";
 pub const MAX_VALUE_BYTES: usize = 1 << 20;
 // ASSUMPTION: 8 MiB of row data per response.
 pub const MAX_RESPONSE_BYTES: usize = 8 << 20;
+
+/// Row bytes one fetch may hold at the widths the columns declare.
+///
+/// Larger than [`MAX_RESPONSE_BYTES`] because declared widths overstate most values, and a
+/// smaller fetch spends more round trips, which count against the query timeout.
+pub const MAX_FETCH_BYTES: usize = 32 << 20;

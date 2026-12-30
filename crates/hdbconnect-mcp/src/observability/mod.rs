@@ -7,12 +7,14 @@ mod metrics;
 mod telemetry;
 
 #[cfg(feature = "metrics")]
+#[cfg_attr(docsrs, doc(cfg(feature = "metrics")))]
 pub use metrics::{
     init_metrics, record_cache_eviction, record_cache_hit, record_cache_miss, record_pool_error,
     record_pool_wait_time, record_query, record_query_error, record_request, render_metrics,
     set_cache_size, set_pool_stats,
 };
 #[cfg(feature = "telemetry")]
+#[cfg_attr(docsrs, doc(cfg(feature = "telemetry")))]
 pub use telemetry::init_telemetry;
 use tracing_subscriber::Layer;
 use tracing_subscriber::registry::LookupSpan;

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Downloads the Aeneas release pinned in tools.toml, checks its digest before unpacking it into
-# .lake/aeneas, and installs the Rust nightly that its Charon needs from a manifest pinned there.
+# .lake/aeneas, and installs the Rust nightly that its Charon needs, from a manifest pinned there,
+# into the private rustup home .lake/rustup.
 # An archive already in .lake/dl is reused; it is digest-checked like a download.
 set -euo pipefail
 
@@ -71,9 +72,9 @@ for package in rustc cargo rust-std rustc-dev llvm-tools-preview miri-preview ru
   [[ -f $mirror/${url#"$upstream/"} ]] || download "$url" "$mirror/${url#"$upstream/"}"
 done
 
-# An installed toolchain is replaced, because nothing shows where it came from.
-if [[ -d $(rustup show home)/toolchains/$toolchain-$host ]]; then
-  rustup toolchain uninstall "$toolchain-$host"
-fi
+# A rustup home of its own leaves the developer's toolchains alone. It is rebuilt on every run, so
+# that no toolchain of unknown origin is kept.
+export RUSTUP_HOME=$pkg/.lake/rustup
+rm -rf "${RUSTUP_HOME:?}"
 RUSTUP_DIST_SERVER=file://$mirror rustup toolchain install "$toolchain" --profile minimal \
   --component rustc-dev,llvm-tools,rust-src,miri --no-self-update

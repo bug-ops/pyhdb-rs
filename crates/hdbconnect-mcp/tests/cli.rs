@@ -407,3 +407,19 @@ fn https_otlp_endpoint_is_accepted() {
     );
     assert_logged(&log, &["Procedures enabled:"]);
 }
+
+#[cfg(feature = "telemetry")]
+#[test]
+fn an_otlp_endpoint_without_a_scheme_is_named_without_its_value() {
+    let home = tempfile::tempdir().unwrap();
+    let log = startup_log(
+        server(home.path())
+            .env("HANA_URL", URL)
+            .env("OTEL_EXPORTER_OTLP_ENDPOINT", "collector.invalid:4317"),
+    );
+    assert_logged(
+        &log,
+        &["The OTLP endpoint has no scheme", "Procedures enabled:"],
+    );
+    assert!(!log.contains("collector.invalid"), "{log}");
+}

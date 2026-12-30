@@ -330,7 +330,11 @@ Execute SQL queries with configurable row limits.
 
 A LOB or binary value larger than 1 MiB is cut and returned as `{ "truncated": true, "total_bytes": 5242880, "data": "..." }`.
 
-Row data in one response is limited to 8 MiB, and rows are fetched in batches sized to what is left of that limit, judged by the average size of the rows read so far. A batch also at most doubles what was read, up to 1024 rows. Rows that are much wider than the ones before them are therefore held back early in a result only: after about a thousand narrow rows, a single batch can still hold 1024 wide ones in memory, which is about 200 MB at 200 kB a row. The result's `truncated` field is `true` when rows are omitted because of this limit or the row limit. Value conversion, including LOB reads, must finish within `--query-timeout`.
+Row data in one response is limited to 8 MiB, and rows are fetched in batches sized to what is left of that limit, judged by the average size of the rows read so far. A batch also at most doubles what was read, up to 1024 rows, and holds no more rows than fit into 32 MiB at the widths the columns declare (3 bytes a character), though never fewer than 32, so rows declared wider than 1 MiB can take more. A result set with a `GEOMETRY` column, whose values the declared width does not bound, is read 32 rows at a time.
+
+This trades the memory of one fetch against round trips: columns declared wide are read in smaller batches even if their values are short, and every round trip counts against `--query-timeout`. With 20 `NVARCHAR(5000)` columns, 10,000 rows take about 90 round trips instead of about 15, and with a `GEOMETRY` column about 310. On a slow link, raise the timeout, select fewer columns or lower the row limit if such a query times out.
+
+The declared widths do not cover LOB content that the server sends ahead with a row, or the items of an array, and the server alone sizes the first batch of a procedure result set. The result's `truncated` field is `true` when rows are omitted because of this limit or the row limit. Value conversion, including LOB reads, must finish within `--query-timeout`.
 
 > [!CAUTION]
 > In read-only mode (default), each statement must be one of:
@@ -582,28 +586,35 @@ hdbconnect-mcp = { version = "0.7", features = ["auth", "http", "cache"] }
 
 **Issuer:** `JwtConfig::new` takes an `Issuer`, not a `Url`. The `iss` claim must equal the configured text exactly, byte for byte. A trailing slash is significant: `https://idp.example.com` and `https://idp.example.com/` are different issuers. Configure the exact string your identity provider puts in its tokens (OIDC discovery keeps the text it publishes).
 
-```rust,ignore
+```rust,no_run
 use hdbconnect_mcp::auth::{Issuer, JwtConfig};
 
-let issuer: Issuer = "https://idp.example.com/".parse()?; // must be a valid URL
-let config = JwtConfig::new(issuer);
+fn jwt_config() -> Result<JwtConfig, Box<dyn std::error::Error>> {
+    let issuer: Issuer = "https://idp.example.com/".parse()?; // must be a valid URL
+    Ok(JwtConfig::new(issuer))
+}
 ```
 
 **Signature policy:** `SignaturePolicy` controls which algorithms a token may use. The default, `AnySupported`, accepts every supported algorithm. `QuantumResistantOnly` accepts ML-DSA and the HMAC algorithms (HS256, HS384, HS512) and rejects RSA, RSA-PSS, ECDSA and EdDSA tokens with `AuthError::AlgorithmNotAllowed`, before any JWKS lookup.
 
-```rust,ignore
-use hdbconnect_mcp::auth::SignaturePolicy;
+```rust,no_run
+use hdbconnect_mcp::auth::{JwtConfig, SignaturePolicy};
 
-let config = config.with_signature_policy(SignaturePolicy::QuantumResistantOnly);
+fn quantum_resistant(config: JwtConfig) -> JwtConfig {
+    config.with_signature_policy(SignaturePolicy::QuantumResistantOnly)
+}
 ```
 
 **Note:** By default, tokens signed with classical algorithms (RSA, ECDSA, EdDSA) are accepted, because `AnySupported` is the default. These signatures are not post-quantum safe. To accept only quantum-resistant signatures when you use OIDC, set the policy on `OidcConfig`; every validator built from it (`OidcClient`, `CachedOidcClient`) then enforces it:
 
-```rust,ignore
+```rust,no_run
 use hdbconnect_mcp::{OidcConfig, SignaturePolicy};
 
-let config = OidcConfig::new("https://idp.example.com", "client-id")?
-    .with_signature_policy(SignaturePolicy::QuantumResistantOnly);
+fn oidc_config() -> Result<OidcConfig, Box<dyn std::error::Error>> {
+    let config = OidcConfig::new("https://idp.example.com", "client-id")?
+        .with_signature_policy(SignaturePolicy::QuantumResistantOnly);
+    Ok(config)
+}
 ```
 
 Check that your identity provider signs with ML-DSA before you switch: most providers still use RSA or ECDSA, and their tokens are rejected under `QuantumResistantOnly`.
@@ -635,13 +646,13 @@ Export distributed traces over OTLP using `opentelemetry`/`tracing-opentelemetry
 hdbconnect-mcp = { version = "0.7", features = ["telemetry"] }
 ```
 
-Set `OTEL_EXPORTER_OTLP_ENDPOINT` to an `http://` or `https://` collector address, and `OTEL_SERVICE_NAME` to name the service.
+Set `OTEL_EXPORTER_OTLP_ENDPOINT` to an `http://` or `https://` collector address, and `OTEL_SERVICE_NAME` to name the service. Without a scheme, such as in `localhost:4317`, the exporter connects with TLS unless `OTEL_EXPORTER_OTLP_TRACES_INSECURE`, or if that is unset `OTEL_EXPORTER_OTLP_INSECURE`, is `true`, and the server logs a warning.
 
 Every tool call is one trace: a span named after the tool, with its `outcome` (`ok`, `error` or `cancelled`), and child spans for the wait for a pooled connection and for each HANA request (`db.system.name`, `db.operation.name`). Spans carry no SQL, parameters or user names. OTLP exports spans only: log events are not exported and stay on stderr.
 
 ## Architecture
 
-```
+```text
 ┌────────────────────┐
 │   MCP Client       │  (Claude Desktop, Cline, etc.)
 └─────────┬──────────┘

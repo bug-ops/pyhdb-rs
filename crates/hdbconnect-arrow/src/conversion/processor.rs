@@ -59,15 +59,6 @@ macro_rules! specialize_homogeneous_loop {
     }};
 }
 
-/// Whether the builders still hold whole rows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProcessorState {
-    /// The column count lives here so that a row is admitted by one `match`.
-    Open { columns: usize },
-    /// A row or a batch failed: the columns may differ in length.
-    Failed,
-}
-
 /// Schema profile for processor optimization.
 ///
 /// Classifies schemas as homogeneous (all columns same type) or mixed
@@ -124,6 +115,39 @@ impl SchemaProfile {
     }
 }
 
+/// What the next row goes through: picked from the [`SchemaProfile`] once, so that a row costs
+/// one dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowLoop {
+    // `Int32` and `Int64` lead: the order shapes the compare tree, and these rows are the
+    // cheapest to convert (#570).
+    Int32,
+    Int64,
+    Decimal128,
+    Utf8,
+    Float64,
+    /// Enum dispatch per column.
+    Mixed,
+    /// A row or a batch failed: the columns may differ in length.
+    Failed,
+}
+
+impl RowLoop {
+    const fn for_profile(profile: &SchemaProfile) -> Self {
+        let SchemaProfile::Homogeneous { kind, .. } = profile else {
+            return Self::Mixed;
+        };
+        match kind {
+            BuilderKind::Int64 => Self::Int64,
+            BuilderKind::Decimal128 => Self::Decimal128,
+            BuilderKind::Utf8 => Self::Utf8,
+            BuilderKind::Int32 => Self::Int32,
+            BuilderKind::Float64 => Self::Float64,
+            _ => Self::Mixed,
+        }
+    }
+}
+
 /// Processor that converts HANA rows into Arrow `RecordBatch`es.
 ///
 /// Buffers rows until `batch_size` is reached, then emits a `RecordBatch`.
@@ -165,7 +189,8 @@ pub struct HanaBatchProcessor {
     builders: Vec<BuilderEnum>,
     profile: SchemaProfile,
     row_count: usize,
-    state: ProcessorState,
+    columns: usize,
+    row_loop: RowLoop,
 }
 
 impl std::fmt::Debug for HanaBatchProcessor {
@@ -176,7 +201,8 @@ impl std::fmt::Debug for HanaBatchProcessor {
             .field("builders", &format!("[{} builders]", self.builders.len()))
             .field("profile", &self.profile)
             .field("row_count", &self.row_count)
-            .field("state", &self.state)
+            .field("columns", &self.columns)
+            .field("row_loop", &self.row_loop)
             .finish()
     }
 }
@@ -215,6 +241,7 @@ impl HanaBatchProcessor {
         let profile = SchemaProfile::from_kinds(builders.iter().map(BuilderEnum::kind));
 
         let columns = builders.len();
+        let row_loop = RowLoop::for_profile(&profile);
 
         Ok(Self {
             schema,
@@ -222,7 +249,8 @@ impl HanaBatchProcessor {
             builders,
             profile,
             row_count: 0,
-            state: ProcessorState::Open { columns },
+            columns,
+            row_loop,
         })
     }
 
@@ -288,6 +316,7 @@ impl HanaBatchProcessor {
             return self.process_row_generic(&row);
         }
         self.accept(RowLike::len(&row))?;
+        self.ensure_open()?;
         let loaded = load_lobs(row, self.schema.fields(), self.config.max_lob_bytes).await;
         let values = self.fail_on_error(loaded)?;
         self.process_row_generic(&values)
@@ -328,10 +357,7 @@ impl HanaBatchProcessor {
     pub fn process_row_generic<R: RowLike>(&mut self, row: &R) -> Result<Option<RecordBatch>> {
         self.accept(row.len())?;
 
-        let appended = match &self.profile {
-            SchemaProfile::Homogeneous { kind, .. } => self.process_row_homogeneous(row, *kind),
-            SchemaProfile::Mixed => self.process_row_mixed(row),
-        };
+        let appended = self.append_row(row);
         self.fail_on_error(appended)?;
 
         self.row_count += 1;
@@ -343,64 +369,66 @@ impl HanaBatchProcessor {
         Ok(None)
     }
 
-    /// Refuses a row before anything of it is appended.
+    /// Refuses a row of the wrong width before anything of it is appended.
+    ///
+    /// A failed processor is left to [`append_row`](Self::append_row), so that an open one admits
+    /// a row by one comparison.
     const fn accept(&self, columns: usize) -> Result<()> {
-        match self.state {
-            ProcessorState::Open { columns: expected } if expected == columns => Ok(()),
-            _ => Err(self.refusal(columns)),
+        if columns == self.columns {
+            Ok(())
+        } else {
+            Err(self.refusal(columns))
         }
     }
 
     #[cold]
     #[inline(never)]
     const fn refusal(&self, columns: usize) -> crate::ArrowConversionError {
-        match self.state {
-            ProcessorState::Open { columns: expected } => {
-                crate::ArrowConversionError::schema_mismatch(expected, columns)
-            }
-            ProcessorState::Failed => crate::ArrowConversionError::processor_failed(),
+        if matches!(self.row_loop, RowLoop::Failed) {
+            crate::ArrowConversionError::processor_failed()
+        } else {
+            crate::ArrowConversionError::schema_mismatch(self.columns, columns)
         }
     }
 
     const fn ensure_open(&self) -> Result<()> {
-        match self.state {
-            ProcessorState::Open { .. } => Ok(()),
-            ProcessorState::Failed => Err(crate::ArrowConversionError::processor_failed()),
+        if matches!(self.row_loop, RowLoop::Failed) {
+            Err(crate::ArrowConversionError::processor_failed())
+        } else {
+            Ok(())
         }
     }
 
     const fn fail_on_error<T>(&mut self, result: Result<T>) -> Result<T> {
         if result.is_err() {
-            self.state = ProcessorState::Failed;
+            self.row_loop = RowLoop::Failed;
         }
         result
     }
 
-    /// Process row for homogeneous schemas with specialized dispatch.
+    /// Appends a row of the right width, unless the processor has failed.
     ///
-    /// Hoists type match outside the column loop, creating monomorphized
-    /// inner loops with zero enum dispatch overhead. Specialized for the
-    /// top 5 most common HANA types (Int64, Decimal128, Utf8, Int32, Float64).
-    ///
-    /// Other types fall back to generic enum dispatch path.
-    fn process_row_homogeneous<R: RowLike>(&mut self, row: &R, kind: BuilderKind) -> Result<()> {
-        match kind {
-            BuilderKind::Int64 => {
+    /// The five most common HANA types have a loop with the concrete builder type hoisted out of
+    /// the enum dispatch.
+    fn append_row<R: RowLike>(&mut self, row: &R) -> Result<()> {
+        match self.row_loop {
+            RowLoop::Int64 => {
                 specialize_homogeneous_loop!(self, row, Int64, b => b)
             }
-            BuilderKind::Decimal128 => {
+            RowLoop::Decimal128 => {
                 specialize_homogeneous_loop!(self, row, Decimal128, b => b.as_mut())
             }
-            BuilderKind::Utf8 => {
+            RowLoop::Utf8 => {
                 specialize_homogeneous_loop!(self, row, Utf8, b => b.as_mut())
             }
-            BuilderKind::Int32 => {
+            RowLoop::Int32 => {
                 specialize_homogeneous_loop!(self, row, Int32, b => b)
             }
-            BuilderKind::Float64 => {
+            RowLoop::Float64 => {
                 specialize_homogeneous_loop!(self, row, Float64, b => b)
             }
-            _ => self.process_row_mixed(row),
+            RowLoop::Mixed => self.process_row_mixed(row),
+            RowLoop::Failed => Err(crate::ArrowConversionError::processor_failed()),
         }
     }
 
@@ -1510,6 +1538,30 @@ mod tests {
             error.to_string(),
             "value conversion failed for column 'b': expected BIGINT, got STRING"
         );
+    }
+
+    #[test]
+    fn test_failed_processor_refuses_rows_of_any_width() {
+        use crate::traits::row::MockRowBuilder;
+
+        for data_type in [DataType::Int64, DataType::Boolean] {
+            let schema = Arc::new(Schema::new(vec![Field::new("a", data_type, false)]));
+            let mut processor = HanaBatchProcessor::with_defaults(schema).unwrap();
+            processor
+                .process_row_generic(&MockRowBuilder::new().string("x").build())
+                .unwrap_err();
+
+            for row in [
+                MockRowBuilder::new().null().build(),
+                MockRowBuilder::new().null().null().build(),
+                MockRowBuilder::new().build(),
+            ] {
+                let error = processor.process_row_generic(&row).unwrap_err();
+                assert!(error.is_processor_failed(), "{error}");
+            }
+            assert_eq!(processor.buffered_rows(), 0);
+            assert!(processor.flush().unwrap_err().is_processor_failed());
+        }
     }
 
     #[test]

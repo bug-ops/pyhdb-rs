@@ -11,6 +11,10 @@ categories = ["database", "command-line-utilities"]
 authors.workspace = true
 readme = "README.md"
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 [lib]
 name = "hdbconnect_mcp"
 path = "src/lib.rs"

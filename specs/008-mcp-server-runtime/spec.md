@@ -115,7 +115,7 @@ WHERE feature `telemetry` is enabled THE SYSTEM SHALL export traces over OTLP to
 
 ### FR-011
 
-THE SYSTEM SHALL write logs to stderr, optionally as JSON, keeping stdout for the stdio protocol and omitting credentials. Of the OTLP endpoint only scheme, host and port are shown, and nothing of it if an `@` follows the authority or it is not a URL. The exporter's reason for refusing an endpoint is shown only when nothing of the endpoint is hidden; for an endpoint that is not a URL, the parse error is shown instead.
+THE SYSTEM SHALL write logs to stderr, optionally as JSON, keeping stdout for the stdio protocol and omitting credentials. Of the OTLP endpoint only scheme, host and port are shown, and nothing of it if an `@` follows the authority or it is not a URL. The exporter's reason for refusing an endpoint is shown only when nothing of the endpoint is hidden; for an endpoint that is not a URL, the parse error is shown instead. An endpoint without a scheme, judged as `opentelemetry-otlp` judges it, is named in a warning that does not repeat its value.
 
 **Priority**: must
 
@@ -159,7 +159,7 @@ WHERE feature `auth` is enabled THE SYSTEM SHALL let a library user restrict tok
 
 ### FR-018
 
-WHEN tool results are read THE SYSTEM SHALL fetch and convert rows one by one and keep the retained JSON of a response within 8 MiB, procedure result sets included, marking a stopped read `truncated`. A fetch asks for about as many rows as the budget still holds, judged by the average row read so far, and, after the first 32 rows, for at most the largest power of two among the rows read, up to 1024. This bounds rows that turn out much wider than the earlier ones only early in a result: after about a thousand narrow rows, one fetch can still buffer 1024 wide ones (about 200 MB at 200 kB a row).
+WHEN tool results are read THE SYSTEM SHALL fetch and convert rows one by one and keep the retained JSON of a response within 8 MiB, procedure result sets included, marking a stopped read `truncated`. A fetch asks for about as many rows as the budget still holds, judged by the average row read so far, and, after the first 32 rows, for at most the largest power of two among the rows read, up to 1024. A fetch also asks for at most as many rows as fit into 32 MiB at the widths the result set metadata declares (3 bytes a character, LOB and array content not counted), but not for fewer than 32; a result set with a `GEOMETRY` column, whose values the declared width does not bound, is fetched 32 rows at a time. This fetch budget is separate from the 8 MiB of the response and trades the memory of one fetch against round trips, which count against the query timeout: a smaller budget can time out a query on wide-declared columns with short values. The first batch of a procedure result set is sized by the server.
 
 **Priority**: must
 

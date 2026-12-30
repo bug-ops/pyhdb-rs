@@ -191,6 +191,7 @@ impl MockRowBuilder {
     /// Panics if the string cannot be parsed as a decimal.
     #[must_use]
     #[cfg(feature = "test-utils")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "test-utils")))]
     #[expect(
         clippy::expect_used,
         reason = "test helper with a documented precondition"

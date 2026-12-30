@@ -60,12 +60,13 @@ cargo add hdbconnect-arrow
 
 ### Basic batch processing
 
-```rust,ignore
-use hdbconnect_arrow::{HanaBatchProcessor, BatchConfig, Result};
-use arrow_schema::{Schema, Field, DataType};
+```rust,no_run
 use std::sync::Arc;
 
-fn process_results(result_set: hdbconnect::ResultSet) -> Result<()> {
+use arrow_schema::{DataType, Field, Schema};
+use hdbconnect_arrow::{BatchConfig, HanaBatchProcessor, Result};
+
+async fn process_results(mut result_set: hdbconnect_async::ResultSet) -> Result<()> {
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new("name", DataType::Utf8, true),
@@ -74,8 +75,9 @@ fn process_results(result_set: hdbconnect::ResultSet) -> Result<()> {
     let config = BatchConfig::default();
     let mut processor = HanaBatchProcessor::new(Arc::clone(&schema), config)?;
 
-    for row in result_set {
-        if let Some(batch) = processor.process_row(&row?)? {
+    while let Some(row) = result_set.next_row().await? {
+        // For CLOB, NCLOB and BLOB columns use `process_row_async` instead.
+        if let Some(batch) = processor.process_row(&row)? {
             println!("Batch with {} rows", batch.num_rows());
         }
     }
@@ -95,21 +97,24 @@ An error names the column that failed, never the value. A row that cannot be con
 
 Schema functions return a `Result`: a column type with no Arrow mapping is refused when the schema is built. `BLOCATOR` is refused this way (`ArrowConversionError`, unsupported type 31).
 
-```rust,ignore
-use hdbconnect_arrow::{ArrowTypeOptions, SchemaMapper, hana_type_to_arrow};
-use hdbconnect::TypeId;
+```rust,no_run
+use arrow_schema::{DataType, Schema};
+use hdbconnect_arrow::{ArrowTypeOptions, Result, SchemaMapper, hana_type_to_arrow};
+use hdbconnect_async::{ResultSet, TypeId};
 
-// Convert individual types
-let arrow_type = hana_type_to_arrow(
-    TypeId::DECIMAL,
-    Some(18),
-    Some(2),
-    ArrowTypeOptions::default(),
-)?;
-// Returns: DataType::Decimal128(18, 2)
+fn map_schema(result_set: &ResultSet) -> Result<Schema> {
+    // Convert individual types
+    let arrow_type = hana_type_to_arrow(
+        TypeId::DECIMAL,
+        Some(18),
+        Some(2),
+        ArrowTypeOptions::default(),
+    )?;
+    assert_eq!(arrow_type, DataType::Decimal128(18, 2));
 
-// Map a whole result set
-let schema = SchemaMapper::from_result_set(&result_set, ArrowTypeOptions::default())?;
+    // Map a whole result set
+    SchemaMapper::from_result_set(result_set, ArrowTypeOptions::default())
+}
 ```
 
 `hana_field_to_arrow`, `FieldMetadataExt::{to_arrow_field, arrow_data_type}` and the `SchemaMapper` constructors take the same `ArrowTypeOptions`.
@@ -118,32 +123,41 @@ let schema = SchemaMapper::from_result_set(&result_set, ArrowTypeOptions::defaul
 
 Floating `DECIMAL` columns map to `Decimal256(76,38)` by default. To get `Decimal128(38,s)`, select it in the `ArrowTypeOptions` of the schema mapping. To round values finer than the column scale instead of failing, set `DecimalRounding::HalfEven` on the `BatchConfig`:
 
-```rust,ignore
+```rust,no_run
+use arrow_schema::SchemaRef;
 use hdbconnect_arrow::{
-    ArrowTypeOptions, BatchConfig, DecimalRounding, FloatingDecimalType, SchemaMapper,
+    ArrowTypeOptions, BatchConfig, DecimalRounding, FloatingDecimalType, Result, SchemaMapper,
 };
+use hdbconnect_async::ResultSet;
 
-let options = ArrowTypeOptions::default().with_floating(FloatingDecimalType::decimal128(6)?);
-let schema = SchemaMapper::schema_ref_from_result_set(&result_set, options)?;
-let config = BatchConfig::default().decimal_rounding(DecimalRounding::HalfEven);
+fn decimal_setup(result_set: &ResultSet) -> Result<(SchemaRef, BatchConfig)> {
+    let options = ArrowTypeOptions::default().with_floating(FloatingDecimalType::decimal128(6)?);
+    let schema = SchemaMapper::schema_ref_from_result_set(result_set, options)?;
+    let config = BatchConfig::default().decimal_rounding(DecimalRounding::HalfEven);
+    Ok((schema, config))
+}
 ```
 
 ### Timestamp unit
 
 `SECONDDATE` and `LONGDATE` columns map to `Timestamp(Nanosecond)`, which covers 1677-09-21 to 2262-04-11; a value outside that range is an error. Select `TimestampUnit::Microsecond` to hold every day from year 1 to 9999, such as `9999-12-31`:
 
-```rust,ignore
-use hdbconnect_arrow::{ArrowTypeOptions, SchemaMapper, TimestampUnit};
+```rust,no_run
+use arrow_schema::SchemaRef;
+use hdbconnect_arrow::{ArrowTypeOptions, Result, SchemaMapper, TimestampUnit};
+use hdbconnect_async::ResultSet;
 
-let options = ArrowTypeOptions::default().with_timestamp_unit(TimestampUnit::Microsecond);
-let schema = SchemaMapper::schema_ref_from_result_set(&result_set, options)?;
+fn microsecond_schema(result_set: &ResultSet) -> Result<SchemaRef> {
+    let options = ArrowTypeOptions::default().with_timestamp_unit(TimestampUnit::Microsecond);
+    SchemaMapper::schema_ref_from_result_set(result_set, options)
+}
 ```
 
 The microsecond unit drops the seventh fraction digit of a `LONGDATE`, toward the earlier instant, and reads dates before 1582-10-15 on the Julian calendar, as for `DAYDATE`.
 
 ### Custom batch size
 
-```rust,ignore
+```rust
 use hdbconnect_arrow::BatchConfig;
 
 let config = BatchConfig::with_batch_size(10_000); // panics on 0; see try_with_batch_size
@@ -153,14 +167,14 @@ let config = BatchConfig::with_batch_size(10_000); // panics on 0; see try_with_
 
 If you bind parameters yourself, check numbers before the driver sees them. The driver can break the connection or send a different number for values it cannot encode.
 
-```rust,ignore
-use hdbconnect_arrow::{DecimalParameter, float_text_overflows};
+```rust
+use hdbconnect_arrow::{DecimalFit, DecimalParameter, float_text_overflows};
 use hdbconnect_async::TypeId;
 
-if let Some(parameter) = DecimalParameter::new(TypeId::FIXED8, 2) {
-    // `Err` refuses the value; a replacement, if any, is the text to bind instead.
-    let replacement = parameter.check("12.50")?.replacement();
-}
+let parameter = DecimalParameter::new(TypeId::FIXED8, 2).expect("a DECIMAL type");
+// `Err` refuses the value; a replacement, if any, is the text to bind instead.
+assert_eq!(parameter.check("12.50"), Ok(DecimalFit::AsIs));
+assert!(parameter.check("1e30").is_err());
 
 assert!(float_text_overflows(TypeId::REAL, "1e39"));
 ```
@@ -195,15 +209,19 @@ cargo run --profile release-with-debug -p hdbconnect-arrow --example heap_profil
 
 Query HANA data with SQL using [Apache DataFusion](https://datafusion.apache.org/):
 
+<!-- `ignore`: DataFusion is not a dev-dependency. Built and run against datafusion 56. -->
 ```rust,ignore
-use datafusion::prelude::*;
+use arrow_array::RecordBatch;
+use datafusion::error::Result;
+use datafusion::prelude::SessionContext;
 
-let batches = collect_batches_from_hana(result_set)?;
-let ctx = SessionContext::new();
-ctx.register_batch("hana_data", batches[0].clone())?;
+async fn query(batch: RecordBatch) -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.register_batch("hana_data", batch)?;
 
-let df = ctx.sql("SELECT * FROM hana_data WHERE amount > 1000").await?;
-df.show().await?;
+    let df = ctx.sql("SELECT * FROM hana_data WHERE amount > 1000").await?;
+    df.show().await
+}
 ```
 
 </details>
@@ -211,36 +229,54 @@ df.show().await?;
 <details>
 <summary><strong>DuckDB</strong> — analytical queries</summary>
 
-Load Arrow data directly into [DuckDB](https://duckdb.org/):
+Query Arrow data in [DuckDB](https://duckdb.org/) through its `arrow` table function (the `vtab-arrow` feature of `duckdb`):
 
+<!-- `ignore`: DuckDB is not a dev-dependency. Built and run against duckdb 1.20001 (DuckDB 1.5). -->
 ```rust,ignore
-use duckdb::{Connection, arrow::record_batch_to_duckdb};
+use duckdb::arrow::record_batch::RecordBatch;
+use duckdb::vtab::arrow::{ArrowBatchRegistration, ArrowVTab};
+use duckdb::{Connection, Result};
 
-let conn = Connection::open_in_memory()?;
-conn.register_arrow("sales", batches)?;
+fn totals(batch: RecordBatch) -> Result<Vec<RecordBatch>> {
+    let conn = Connection::open_in_memory()?;
+    conn.register_table_function::<ArrowVTab>("arrow")?;
+    let sales = ArrowBatchRegistration::new(batch);
 
-let mut stmt = conn.prepare("SELECT region, SUM(amount) FROM sales GROUP BY region")?;
-let result = stmt.query_arrow([])?;
+    let mut stmt = conn.prepare("SELECT region, SUM(amount) FROM arrow(?) GROUP BY region")?;
+    Ok(stmt.query_arrow([&sales])?.collect())
+}
 ```
 
 </details>
 
 <details>
-<summary><strong>Polars</strong> — zero-copy DataFrame</summary>
+<summary><strong>Polars</strong> — DataFrame through Arrow IPC</summary>
 
-Convert to [Polars](https://pola.rs/) DataFrame:
+[Polars](https://pola.rs/) has its own Arrow implementation, so a batch is handed over as an Arrow IPC stream, which copies it (the `lazy`, `ipc_streaming` and `dtype-decimal` features of `polars`; `polars` 0.55.2 builds these only together with `parquet`):
 
+<!-- `ignore`: Polars is not a dev-dependency. Built and run against polars 0.55. -->
 ```rust,ignore
+use std::io::Cursor;
+
+use arrow_array::RecordBatch;
+use arrow_ipc::writer::StreamWriter;
 use polars::prelude::*;
 
-let batch = processor.flush()?.unwrap();
-let df = DataFrame::try_from(batch)?;
+fn totals(batch: &RecordBatch) -> Result<DataFrame, Box<dyn std::error::Error>> {
+    let mut stream = Vec::new();
+    let mut writer = StreamWriter::try_new(&mut stream, &batch.schema())?;
+    writer.write(batch)?;
+    writer.finish()?;
+    let df = IpcStreamReader::new(Cursor::new(stream)).finish()?;
 
-let result = df.lazy()
-    .filter(col("status").eq(lit("active")))
-    .group_by([col("region")])
-    .agg([col("amount").sum()])
-    .collect()?;
+    let totals = df
+        .lazy()
+        .filter(col("status").eq(lit("active")))
+        .group_by([col("region")])
+        .agg([col("amount").sum()])
+        .collect()?;
+    Ok(totals)
+}
 ```
 
 </details>
@@ -250,22 +286,26 @@ let result = df.lazy()
 
 Serialize Arrow data for storage or network transfer:
 
+<!-- `ignore`: arrow-ipc and parquet are not dev-dependencies. Built and run against version 60. -->
 ```rust,ignore
-use arrow_ipc::writer::FileWriter;
-use parquet::arrow::ArrowWriter;
 use std::fs::File;
 
-// Arrow IPC (Feather) format
-let file = File::create("data.arrow")?;
-let mut writer = FileWriter::try_new(file, &schema)?;
-writer.write(&batch)?;
-writer.finish()?;
+use arrow_array::RecordBatch;
+use arrow_ipc::writer::FileWriter;
+use parquet::arrow::ArrowWriter;
 
-// Parquet format
-let file = File::create("data.parquet")?;
-let mut writer = ArrowWriter::try_new(file, schema.clone(), None)?;
-writer.write(&batch)?;
-writer.close()?;
+fn save(batch: &RecordBatch) -> Result<(), Box<dyn std::error::Error>> {
+    // Arrow IPC (Feather) format
+    let mut ipc = FileWriter::try_new(File::create("data.arrow")?, &batch.schema())?;
+    ipc.write(batch)?;
+    ipc.finish()?;
+
+    // Parquet format
+    let mut parquet = ArrowWriter::try_new(File::create("data.parquet")?, batch.schema(), None)?;
+    parquet.write(batch)?;
+    parquet.close()?;
+    Ok(())
+}
 ```
 
 </details>
@@ -273,19 +313,21 @@ writer.close()?;
 <details>
 <summary><strong>Python interop</strong> — PyCapsule zero-copy</summary>
 
-Export Arrow data to Python without copying (requires `pyo3`):
+Export Arrow data to Python without copying, through the Arrow PyCapsule interface (requires `pyo3` and `pyo3-arrow`):
 
+<!-- `ignore`: pyo3 and pyo3-arrow are not dev-dependencies. Built against pyo3 0.30 and pyo3-arrow 0.21. -->
 ```rust,ignore
-use pyo3_arrow::PyArrowType;
+use arrow_array::RecordBatch;
 use pyo3::prelude::*;
+use pyo3_arrow::PyRecordBatch;
 
 #[pyfunction]
-fn get_hana_data(py: Python<'_>) -> PyResult<PyArrowType<RecordBatch>> {
-    let batch = fetch_from_hana()?;
-    Ok(PyArrowType(batch))
+fn get_hana_data() -> PyResult<PyRecordBatch> {
+    let batch: RecordBatch = fetch_from_hana()?; // your conversion
+    Ok(PyRecordBatch::new(batch))
 }
 
-// Python: df = pl.from_arrow(get_hana_data())
+// Python: batch = pyarrow.record_batch(get_hana_data())
 ```
 
 </details>
@@ -399,7 +441,7 @@ The DECIMAL rescaling, rounding and parameter fit checks and the date and time c
 
 When `test-utils` feature is enabled:
 
-```rust,ignore
+```rust
 use hdbconnect_arrow::MockRowBuilder;
 
 let row = MockRowBuilder::new()
@@ -414,17 +456,14 @@ let row = MockRowBuilder::new()
 <details>
 <summary><strong>Error handling</strong></summary>
 
-```rust,ignore
-use hdbconnect_arrow::{ArrowConversionError, Result};
+An `ArrowConversionError` is classified by its `is_*` methods:
 
-fn convert_data() -> Result<()> {
-    // ArrowConversionError covers:
-    // - Type mismatches
-    // - Decimal overflow
-    // - Schema incompatibilities
-    // - Invalid batch configuration
-    Ok(())
-}
+```rust
+use hdbconnect_arrow::types::hana::DecimalPrecision;
+
+let error = DecimalPrecision::new(39).unwrap_err();
+assert!(error.is_invalid_precision());
+assert!(!error.is_decimal_overflow());
 ```
 
 </details>

@@ -10,6 +10,7 @@ set -euo pipefail
 pkg=$(cd "$(dirname "$0")/.." && pwd)
 root=$(cd "$pkg/../.." && pwd)
 tools=$pkg/.lake/aeneas
+rustup_home=$pkg/.lake/rustup
 kernels=(
   hdbconnect_arrow::kernels::decimal::rescale_i128
   hdbconnect_arrow::kernels::decimal::divide_half_even
@@ -20,6 +21,10 @@ die() {
   echo "::error::extract: $*" >&2
   exit 1
 }
+
+# shellcheck source=lib.sh
+source "$pkg/scripts/lib.sh"
+toolchain=$(pin rust_toolchain)
 
 update=false
 emit=
@@ -34,6 +39,9 @@ done
 [[ -x $tools/charon && -x $tools/aeneas ]] || die "run scripts/fetch-tools.sh first"
 cmp -s "$pkg/lean-toolchain" "$pkg/../lean-toolchain" ||
   die "lean-toolchain differs from formal/lean-toolchain"
+# Charon would install a missing toolchain itself, without any check of what it downloads.
+compgen -G "$rustup_home/toolchains/$toolchain-*" >/dev/null ||
+  die "no $toolchain in formal/Extracted/.lake/rustup: run scripts/fetch-tools.sh first"
 
 work=$(mktemp -d)
 trap 'rm -rf "${work:?}"' EXIT
@@ -41,10 +49,12 @@ trap 'rm -rf "${work:?}"' EXIT
 start=()
 for kernel in "${kernels[@]}"; do start+=(--start-from "$kernel"); done
 
-# Caller flags, wrappers and warning levels must not change what Charon sees.
+# Caller flags, wrappers and warning levels must not change what Charon sees. Charon takes the
+# toolchain from the private rustup home, and keeps the standard library it builds with it in .lake.
 (
   cd "$root"
-  unset RUSTC_WRAPPER CARGO_ENCODED_RUSTFLAGS
+  unset RUSTC_WRAPPER CARGO_ENCODED_RUSTFLAGS RUSTUP_TOOLCHAIN
+  export RUSTUP_HOME=$rustup_home CHARON_CACHE_DIR=$pkg/.lake/charon-cache
   RUSTFLAGS='' CARGO_BUILD_WARNINGS=allow CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$pkg/.lake/target}" \
     "$tools/charon" cargo --preset=aeneas "${start[@]}" \
     --dest-file "$work/hdbconnect_arrow.llbc" -- -p hdbconnect-arrow --locked
@@ -69,7 +79,8 @@ if $update; then
   exit 0
 fi
 
-if diff -ru "$pkg/Generated" "$work/generated"; then
+# .DS_Store is what macOS Finder leaves in a directory that was opened.
+if diff -ru -x .DS_Store "$pkg/Generated" "$work/generated"; then
   echo "extract: Generated/ matches the code"
   exit 0
 fi

@@ -41,6 +41,8 @@
 //! # }
 //! ```
 
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
 pub mod builders;
 pub mod conversion;
 pub mod error;
@@ -50,6 +52,7 @@ pub mod formal;
 mod identifier;
 mod kernels;
 #[cfg(feature = "profiling")]
+#[cfg_attr(docsrs, doc(cfg(feature = "profiling")))]
 pub mod profiling;
 pub mod schema;
 #[cfg(test)]
@@ -66,6 +69,7 @@ pub use schema::mapping::SchemaMapper;
 pub use traits::builder::HanaCompatibleBuilder;
 pub use traits::row::RowLike;
 #[cfg(any(test, feature = "test-utils"))]
+#[cfg_attr(docsrs, doc(cfg(feature = "test-utils")))]
 pub use traits::row::{MockRow, MockRowBuilder};
 pub use traits::streaming::BatchConfig;
 pub use types::arrow::{FieldMetadataExt, hana_field_to_arrow, hana_type_to_arrow};
@@ -76,3 +80,8 @@ pub use types::hana::{
     TimestampUnit,
 };
 pub use types::hana_date::{HanaDate, TemporalError};
+
+/// Compiles the examples of the README as doc tests, so they cannot drift from the API.
+#[cfg(all(doctest, feature = "test-utils"))]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
