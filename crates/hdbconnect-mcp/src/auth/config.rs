@@ -221,7 +221,7 @@ pub enum SchemaMappingStrategy {
     Prefix(String),
     /// Add suffix to tenant ID: "{tenant}_{suffix}"
     Suffix(String),
-    /// Custom mapping via configuration
+    /// Custom mapping via configuration; a tenant the table does not list is refused.
     Lookup(HashMap<String, String>),
 }
 
@@ -235,7 +235,7 @@ pub struct TenantConfig {
     pub tenant_claim: String,
     /// Tenant ID to schema mapping strategy
     pub schema_mapping: SchemaMappingStrategy,
-    /// Default schema if tenant claim is missing (None = reject)
+    /// Schema of a token without the tenant claim, used as written (None = reject)
     pub default_schema: Option<String>,
 }
 

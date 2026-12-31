@@ -18,7 +18,7 @@ related:
 > [!info] Metadata
 > **Baseline**: version 0.6.0, commit e4f1339
 > **Nature**: requirements state intended behavior. Implementation status is not asserted except where section 7 lists a gap.
-> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA. The backlog sweep delta (`changes/archive/2026-12-07-p0-p3-backlog-sweep.md`) is applied with the same level of evidence. The number and ML-DSA delta (`changes/archive/2026-12-08-issue-392-numbers-and-pqc.md`) is verified by unit tests and, for FR-014, the stand-in; ML-DSA tokens are tested through `JwtValidator` only. The authentication hardening delta (`changes/archive/2026-12-21-auth-hardening.md`, shipped in 0.7.0) is verified by unit tests; the empty-token refusal also by a probe of the built binary. The server hardening changes of the 0.8.0 backlog sweep (FR-001, FR-003, FR-005 to FR-007, FR-009, FR-012, FR-015, FR-016, FR-018) are verified by unit tests and the stand-in; JWT authentication against a loopback identity provider only.
+> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA. The backlog sweep delta (`changes/archive/2026-12-07-p0-p3-backlog-sweep.md`) is applied with the same level of evidence. The number and ML-DSA delta (`changes/archive/2026-12-08-issue-392-numbers-and-pqc.md`) is verified by unit tests and, for FR-014, the stand-in; ML-DSA tokens are tested through `JwtValidator` only. The authentication hardening delta (`changes/archive/2026-12-21-auth-hardening.md`, shipped in 0.7.0) is verified by unit tests; the empty-token refusal also by a probe of the built binary. The server hardening changes of the 0.8.0 backlog sweep (FR-001, FR-003, FR-005 to FR-007, FR-009, FR-012, FR-015, FR-016, FR-018) are verified by unit tests and the stand-in; JWT authentication against a loopback identity provider only. The hardening of FR-001, FR-003, FR-006 and FR-016 that followed is verified by unit tests, binary tests and the stand-in.
 
 ## 1. Overview
 
@@ -50,7 +50,7 @@ THEN it serves HTTP and answers /health
 
 THE SYSTEM SHALL resolve configuration with the precedence: command-line flag, environment variable, configuration file, built-in default. An unset flag SHALL NOT override a lower layer. The schema filter mode and schema list are resolved separately by the same precedence, a blank value counting as unset. IF schemas are given without a mode, or mode `whitelist` or `blacklist` without schemas, THEN THE SYSTEM SHALL refuse to start. `HANA_USER` and `HANA_PASSWORD` apply to every URL source, except for a credential part already present in `--url`. `--verbose` wins over `RUST_LOG`.
 
-The `[dml]`, `[procedure]`, `[auth]` and `[http]` sections and the `[transport]` keys `mode` and `http_host` are read only from a file named with `--config`, the user file or `/etc`; in the implicit working-directory file they are a startup error that names the section or key and `--config`. A working-directory `hdbconnect-mcp.toml` is not loaded, and the server stops and names `--config`, while a later standard file has an `[auth]` table or cannot be read as TOML. A configuration error shows path, line, column and kind of problem, never file content.
+Without `--config` the file is the user file, else the one in `/etc`. THE SYSTEM SHALL NOT read a configuration file from the working directory, and skips the user file if `HOME` is not absolute. IF no `--config` is given and `./hdbconnect-mcp.toml` exists THEN THE SYSTEM SHALL warn that the file is ignored, also when the start then fails. A configuration error shows path, line, column and kind of problem, never file content.
 
 **Priority**: must
 
@@ -63,6 +63,8 @@ IF a configuration value or a key of a configuration file is invalid or unknown 
 ### FR-003
 
 THE SYSTEM SHALL support stdio (default) and, with feature `http`, streamable HTTP at `/mcp` with `/health`, configurable bind address (default 127.0.0.1:8080) and CORS origin. `/health` needs no credentials and returns `status` and `version`; `/metrics` and `/mcp` are behind authentication. CORS allows GET, POST and DELETE with the MCP request headers and exposes `Mcp-Session-Id`; an invalid origin is a configuration error; the default port of the scheme may be written and is dropped. Unless the configured origin is `*`, a request to `/mcp` with another `Origin` gets 403 before any tool runs, and one without `Origin` is not affected; a configured origin of a scheme without a default port and without a port matches every port. A request header must arrive within 10 s. At most 512 connections are served; above that `/health` still answers and other requests get 503 with `Connection: close` (at most 32 such connections). At most 256 sessions exist, and with JWT authentication at most 32 per subject; an `initialize` above a limit gets 503 with `Retry-After`. A slot is reserved before the session is created and freed when creation fails, is cancelled or the session ends.
+
+IF the HTTP transport would listen on a non-loopback address with neither a static bearer token nor JWT authentication THEN THE SYSTEM SHALL refuse to start.
 
 **Priority**: must
 
@@ -89,8 +91,8 @@ THE SYSTEM SHALL authenticate and authorize every network request according to t
 - **Startup**: an `[auth]` table or any environment variable whose name starts with `MCP_AUTH_`, whatever its value, selects JWT mode. A blank value counts as missing. The server does not start unless the configuration is complete: `issuer`, `audience`, `roles_claim` and at least one role name, no unknown key, no static bearer token, HTTP transport, and a successful discovery and first key fetch.
 - **Tenants**: `tenant_claim` needs a schema prefix, a suffix, an `[auth.tenants]` table (exclusive with prefix and suffix) or a schema whitelist. The tenant schema is compared exactly. A caller who names no schema gets the tenant schema.
 - **Requests**: a missing or invalid token gets 401, unavailable keys 503, a caller without a configured role or with an unknown or refused tenant 403, and a session of another issuer or subject 404.
-- **Permissions**: read < execute < write. `ping` and the list and describe tools need read; `call_procedure` needs execute; `execute_dml` needs write; `execute_sql` needs read for a statement proven to be a plain query and write otherwise. Tenant-bound callers get neither `execute_sql` nor `execute_dml`, and `call_procedure` only for procedures of the tenant schema, synonym targets included.
-- **Confirmations**: a configured confirmation is always asked and `force` does not replace it. A client that cannot be asked gets an error that names the setting.
+- **Permissions**: read < execute < write. `ping` and the list and describe tools need read; `call_procedure` needs execute; `execute_dml` needs write; `execute_sql`, which accepts only queries ([[007-mcp-tools-and-guardrails/spec|007]] FR-002), needs read. Tenant-bound callers get neither `execute_sql` nor `execute_dml`, and `call_procedure` only for procedures of the tenant schema, synonym targets included.
+- **Confirmations**: as in [[007-mcp-tools-and-guardrails/spec|007]] FR-005.
 - **Procedure sessions**: WHEN a `CALL` was sent THE SYSTEM SHALL discard the database session after it, in every access mode.
 
 **Priority**: must
@@ -145,7 +147,7 @@ WHERE feature `auth` is enabled THE SYSTEM SHALL verify JWT signatures with ML-D
 
 ### FR-016
 
-WHERE the HTTP transport is configured with `MCP_HTTP_BEARER_TOKEN` THE SYSTEM SHALL require `Authorization: Bearer <token>` with exactly that value, compared in constant time. IF the value is empty, blank, padded with whitespace, not printable ASCII or not valid Unicode THEN THE SYSTEM SHALL refuse to start with an error that names the variable and never prints the value. An unset variable means no bearer authentication.
+WHERE the HTTP transport is configured with `MCP_HTTP_BEARER_TOKEN` THE SYSTEM SHALL require `Authorization: Bearer <token>` with exactly that value, compared in constant time. IF the value is empty, blank, padded with whitespace, not printable ASCII or not valid Unicode THEN THE SYSTEM SHALL refuse to start with an error that names the variable and never prints the value. An unset variable means no bearer authentication, which FR-003 allows only on a loopback address or with JWT authentication.
 
 `MCP_HTTP_BEARER_TOKEN_FILE` and `HANA_PASSWORD_FILE` name a file that holds the value, with one trailing line break removed. IF both the value and the file variant are set, or the file is unreadable or empty, THEN THE SYSTEM SHALL refuse to start. The bearer token is not a configuration file key.
 

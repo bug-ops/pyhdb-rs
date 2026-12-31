@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING
 import pytest
 from hana_standin import MessageType
 from test_mcp import BINARY, DML_FLAGS, mcp
-from test_mcp_tools import PROCEDURE_FLAGS
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -83,7 +82,8 @@ def test_every_tool_names_itself_as_application_source(standin: Server, tmp_path
         ("list_schemas", {}),
     ]
     spans = []
-    with mcp(tmp_path, *DML_FLAGS, *PROCEDURE_FLAGS, HANA_URL=standin.url) as client:
+    flags = (*DML_FLAGS, "--allow-procedures", "--no-procedure-confirm")
+    with mcp(tmp_path, *flags, HANA_URL=standin.url) as client:
         for tool, arguments in calls:
             start = len(standin.entries())
             client.result(tool, **arguments)

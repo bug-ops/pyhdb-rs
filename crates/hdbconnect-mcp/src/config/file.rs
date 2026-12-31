@@ -1,8 +1,10 @@
 //! TOML configuration file loading
 //!
-//! A file in the working directory is chosen by whoever controls that directory, not by the
-//! operator, so it may not set what widens the server's reach. See [`FileTrust`].
+//! Only a file the operator chose is read: the one named with `--config`, else the user file,
+//! else the system file. None is taken from the working directory, which is not a location
+//! the operator chose.
 
+use std::ffi::OsString;
 use std::net::IpAddr;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
@@ -16,82 +18,22 @@ use super::builder::{ConfigBuilder, TransportMode};
 use super::dml::AllowedOperations;
 use crate::{ConfigError, Result};
 
-/// Who chose the configuration file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FileTrust {
-    /// Named with `--config`, the user file or `/etc`.
-    Operator,
-    /// Found in the working directory.
-    WorkingDirectory,
-}
-
-/// Configuration file locations checked in order
-const CONFIG_PATHS: &[(&str, FileTrust)] = &[
-    ("./hdbconnect-mcp.toml", FileTrust::WorkingDirectory),
-    ("~/.config/hdbconnect-mcp/config.toml", FileTrust::Operator),
-    ("/etc/hdbconnect-mcp/config.toml", FileTrust::Operator),
-];
+const SYSTEM_CONFIG_PATH: &str = "/etc/hdbconnect-mcp/config.toml";
+const USER_CONFIG_PATH: &str = ".config/hdbconnect-mcp/config.toml";
 
 /// The file to load from the standard locations: the first that exists.
-///
-/// # Errors
-///
-/// As [`select`].
-pub fn find_config_file() -> Result<Option<(PathBuf, FileTrust)>> {
-    select(CONFIG_PATHS.iter().filter_map(|&(path_str, trust)| {
-        let path = match path_str.strip_prefix('~') {
-            Some(rest) => PathBuf::from(format!("{}{rest}", std::env::var("HOME").ok()?)),
-            None => PathBuf::from(path_str),
-        };
-        path.exists().then_some((path, trust))
-    }))
+pub fn find_config_file() -> Option<PathBuf> {
+    search_paths(std::env::var_os("HOME")).find(|path| path.exists())
 }
 
-/// The first of the `existing` files, which are listed by precedence.
-///
-/// # Errors
-///
-/// A working-directory file is not chosen while a later file has an `[auth]` table, or
-/// cannot be read as TOML.
-fn select(
-    mut existing: impl Iterator<Item = (PathBuf, FileTrust)>,
-) -> Result<Option<(PathBuf, FileTrust)>> {
-    let Some((chosen, trust)) = existing.next() else {
-        return Ok(None);
-    };
-    if trust == FileTrust::WorkingDirectory {
-        for (other, _) in existing {
-            let has_auth = has_auth_table(&other).map_err(|cause| {
-                ConfigError::unusable(
-                    format!(
-                        "{} would be loaded instead of {}, which cannot be checked for [auth]: \
-                         name the file to load with --config",
-                        chosen.display(),
-                        other.display()
-                    ),
-                    cause,
-                )
-            })?;
-            if has_auth {
-                return Err(ConfigError::unusable(
-                    format!("{} has an [auth] table", other.display()),
-                    format!(
-                        "{} would be loaded instead of it: name the file to load with --config",
-                        chosen.display()
-                    ),
-                )
-                .into());
-            }
-        }
-    }
-    Ok(Some((chosen, trust)))
-}
-
-fn has_auth_table(path: &Path) -> Result<bool> {
-    let content = read(path)?;
-    let table: toml::Table =
-        toml::from_str(&content).map_err(|e| parse_error(path, &content, &e))?;
-    Ok(table.contains_key("auth"))
+/// The standard locations by precedence. A relative `home` is skipped, as it would resolve
+/// against the working directory.
+fn search_paths(home: Option<OsString>) -> impl Iterator<Item = PathBuf> {
+    home.map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+        .map(|home| home.join(USER_CONFIG_PATH))
+        .into_iter()
+        .chain([PathBuf::from(SYSTEM_CONFIG_PATH)])
 }
 
 fn read(path: &Path) -> Result<String> {
@@ -101,19 +43,11 @@ fn read(path: &Path) -> Result<String> {
 }
 
 /// Load configuration from a TOML file
-pub fn load_from_file(
-    path: &Path,
-    trust: FileTrust,
-    builder: ConfigBuilder,
-) -> Result<ConfigBuilder> {
+pub fn load_from_file(path: &Path, builder: ConfigBuilder) -> Result<ConfigBuilder> {
     let content = read(path)?;
 
     let file_config: FileConfig =
         toml::from_str(&content).map_err(|e| parse_error(path, &content, &e))?;
-
-    if trust == FileTrust::WorkingDirectory {
-        refuse_restricted(path, &file_config)?;
-    }
 
     apply_file_config(builder, file_config)
 }
@@ -143,33 +77,6 @@ fn without_values(message: &str) -> String {
         }
     }
     message.to_string()
-}
-
-fn refuse_restricted(path: &Path, config: &FileConfig) -> Result<()> {
-    let transport = config.transport.as_ref();
-    let restricted = [
-        ("[auth]", config.auth.is_some()),
-        ("[dml]", config.dml.is_some()),
-        ("[procedure]", config.procedure.is_some()),
-        ("[http]", config.http.is_some()),
-        (
-            "transport.mode",
-            transport.is_some_and(|t| t.mode.is_some()),
-        ),
-        (
-            "transport.http_host",
-            transport.is_some_and(|t| t.http_host.is_some()),
-        ),
-    ];
-    let Some((key, _)) = restricted.into_iter().find(|&(_, set)| set) else {
-        return Ok(());
-    };
-    Err(ConfigError::unusable(
-        format!("{key} is not read from {}", path.display()),
-        "put it in a file named with --config, the user file or \
-         /etc/hdbconnect-mcp/config.toml",
-    )
-    .into())
 }
 
 fn apply_file_config(mut builder: ConfigBuilder, config: FileConfig) -> Result<ConfigBuilder> {
@@ -444,7 +351,7 @@ mod tests {
     use crate::security::SchemaFilter;
 
     fn load(path: &Path) -> Result<ConfigBuilder> {
-        load_from_file(path, FileTrust::Operator, ConfigBuilder::new())
+        load_from_file(path, ConfigBuilder::new())
     }
 
     fn create_temp_config(content: &str) -> NamedTempFile {
@@ -689,34 +596,17 @@ query_timeout_secs = 300
     }
 
     #[test]
-    fn test_find_config_file_not_found() {
-        let result = find_config_file().unwrap();
-        assert!(result.is_none_or(|(path, _)| path.exists()));
-    }
+    fn only_the_user_and_system_locations_are_searched() {
+        let system = PathBuf::from(SYSTEM_CONFIG_PATH);
+        let home = std::env::temp_dir();
+        let found: Vec<_> = search_paths(Some(home.clone().into_os_string())).collect();
+        assert_eq!(found, [home.join(USER_CONFIG_PATH), system.clone()]);
 
-    #[test]
-    fn a_working_directory_file_does_not_take_the_place_of_an_auth_table() {
-        let local = create_temp_config("");
-        let plain = create_temp_config("[cache]\n");
-        let with_auth = create_temp_config("[auth]\nissuer = \"https://idp.test\"\n");
-        let unreadable = create_temp_config("[auth\n");
-        let local_file = (local.path().to_path_buf(), FileTrust::WorkingDirectory);
-        let operator = |file: &NamedTempFile| (file.path().to_path_buf(), FileTrust::Operator);
-
-        for later in [&with_auth, &unreadable] {
-            let found = [local_file.clone(), operator(&plain), operator(later)];
-            let error = select(found.into_iter()).unwrap_err().to_string();
-            assert!(
-                error.contains(&later.path().display().to_string()),
-                "{error}"
-            );
-            assert!(error.contains("--config"), "{error}");
+        for relative in ["", ".", "relative/home"] {
+            let found: Vec<_> = search_paths(Some(relative.into())).collect();
+            assert_eq!(found, std::slice::from_ref(&system), "{relative:?}");
         }
-
-        let found = [local_file.clone(), operator(&plain)];
-        assert_eq!(select(found.into_iter()).unwrap(), Some(local_file));
-        let found = [operator(&plain), operator(&with_auth)];
-        assert_eq!(select(found.into_iter()).unwrap(), Some(operator(&plain)));
+        assert_eq!(search_paths(None).collect::<Vec<_>>(), [system]);
     }
 
     #[test]
@@ -810,38 +700,5 @@ query_timeout_secs = 300
                 "{chain}"
             );
         }
-    }
-
-    #[test]
-    fn a_working_directory_file_cannot_set_restricted_keys() {
-        for (content, key) in [
-            ("[auth]\n", "[auth]"),
-            ("[dml]\n", "[dml]"),
-            ("[procedure]\n", "[procedure]"),
-            ("[http]\n", "[http]"),
-            ("[transport]\nmode = \"http\"\n", "transport.mode"),
-            (
-                "[transport]\nhttp_host = \"0.0.0.0\"\n",
-                "transport.http_host",
-            ),
-        ] {
-            let file = create_temp_config(content);
-            let load_from = |trust| load_from_file(file.path(), trust, ConfigBuilder::new());
-            let error = load_from(FileTrust::WorkingDirectory)
-                .unwrap_err()
-                .to_string();
-            assert!(error.contains(key) && error.contains("--config"), "{error}");
-            assert!(load_from(FileTrust::Operator).is_ok(), "{content}");
-        }
-
-        let port = create_temp_config("[transport]\nhttp_port = 9\n[security]\nrow_limit = 5\n");
-        assert!(
-            load_from_file(
-                port.path(),
-                FileTrust::WorkingDirectory,
-                ConfigBuilder::new()
-            )
-            .is_ok()
-        );
     }
 }

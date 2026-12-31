@@ -660,7 +660,7 @@ jobs:
                 "hana": {
                   "command": "hdbconnect-mcp",
                   "args": [
-                    "--url", "hdbsql://user@host:39017",
+                    "--url", "hdbsqls://user@host:39017?use_mozillas_root_certificates",
                     "--row-limit", "10000"
                   ],
                   "env": {

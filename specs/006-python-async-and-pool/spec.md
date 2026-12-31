@@ -18,7 +18,7 @@ related:
 > [!info] Metadata
 > **Baseline**: version 0.6.0, commit e4f1339
 > **Evidence**: code reading unless an issue states otherwise.
-> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA. The backlog sweep delta (`changes/archive/2026-12-07-p0-p3-backlog-sweep.md`) is applied with the same level of evidence, as is the second sweep (`changes/archive/2026-12-08-p1-p4-backlog-sweep.md`). The 0.8.0 backlog sweep rejects `max_size(0)` and applies the driver panic rule of [[005-python-dbapi/spec|005]] FR-010 to every awaitable.
+> **Updated**: #336; its changes are verified by unit tests and the in-repository HANA stand-in (`tests/e2e`), not against a real SAP HANA. The backlog sweep delta (`changes/archive/2026-12-07-p0-p3-backlog-sweep.md`) is applied with the same level of evidence, as is the second sweep (`changes/archive/2026-12-08-p1-p4-backlog-sweep.md`). FR-007 is verified by cancellation tests against the stand-in (`tests/e2e/test_py_cancel.py`). The 0.8.0 backlog sweep rejects `max_size(0)` and applies the driver panic rule of [[005-python-dbapi/spec|005]] FR-010 to every awaitable.
 
 ## 1. Overview
 
@@ -84,7 +84,7 @@ WHEN an `acquire()` block exits THE SYSTEM SHALL return the connection, and late
 
 ### FR-007
 
-WHEN an awaitable is cancelled or times out during a database exchange THE SYSTEM SHALL discard that connection.
+WHEN an awaitable is cancelled or times out while a statement, commit, rollback or validity query is waiting for the server THE SYSTEM SHALL close that connection and SHALL NOT send another request on it: later operations and readers of it raise `OperationalError`, and a pool discards it. Requests of one connection take turns, so an operation cancelled before its request was sent leaves the connection usable.
 
 **Priority**: must
 
@@ -123,6 +123,7 @@ WHEN `AsyncCursor.executemany_arrow` is awaited THE SYSTEM SHALL behave as [[005
 | Scenario | Expected Behavior |
 |----------|-------------------|
 | Database restart | Dead connections discarded, new ones created |
+| Cancellation or timeout with a request in flight | Connection closed; a pool opens a new one for the next borrower |
 | Release during active reader | The reader fails with "connection returned to pool"; consume it inside the `acquire()` block |
 | `execute_arrow` on DML or DDL | Empty reader with no columns |
 | `ASYNC_AVAILABLE` false build | `aio` names are unusable with a clear error |

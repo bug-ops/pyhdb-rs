@@ -107,7 +107,7 @@ impl SessionSource {
         }
     }
 
-    /// Run an operation on the session; calls do not wait for one another.
+    /// Run an operation on the session; its round trips take turns with those of others.
     pub(crate) fn run<'py, T, F, Fut>(
         &self,
         py: Python<'py>,
@@ -125,7 +125,11 @@ impl SessionSource {
     pub(crate) fn commit<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         self.run(py, move |lease| async move {
             let connection = lease.session.connection()?;
-            connection.commit().await.map_err(PyHdbError::from)?;
+            lease
+                .session
+                .exchange(connection.commit())
+                .await?
+                .map_err(PyHdbError::from)?;
             Ok(())
         })
     }
@@ -133,7 +137,11 @@ impl SessionSource {
     pub(crate) fn rollback<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         self.run(py, move |lease| async move {
             let connection = lease.session.connection()?;
-            connection.rollback().await.map_err(PyHdbError::from)?;
+            lease
+                .session
+                .exchange(connection.rollback())
+                .await?
+                .map_err(PyHdbError::from)?;
             Ok(())
         })
     }
@@ -336,7 +344,11 @@ impl SessionSource {
             let Ok(connection) = lease.session.connection() else {
                 return Ok(false);
             };
-            Ok(!check_connection || connection.query(VALIDATION_QUERY).await.is_ok())
+            if !check_connection {
+                return Ok(true);
+            }
+            let query = connection.query(VALIDATION_QUERY);
+            Ok(matches!(lease.session.exchange(query).await, Ok(Ok(_))))
         })
     }
 

@@ -11,6 +11,7 @@ use axum::response::Response;
 
 use super::claims::AuthenticatedUser;
 use super::config::{AuthConfig, AuthMode};
+use super::error::AuthError;
 use super::jwt::JwtValidator;
 use super::tenant::TenantResolver;
 use crate::bearer::{parse_bearer, token_matches};
@@ -37,13 +38,17 @@ impl std::fmt::Debug for AuthState {
 }
 
 impl AuthState {
-    /// State without validator and tenant resolver.
+    /// State without a validator, and with a tenant resolver if `config.tenant` is enabled.
     #[must_use]
     pub fn new(config: AuthConfig) -> Self {
+        let tenant_resolver = config
+            .tenant
+            .enabled
+            .then(|| Arc::new(TenantResolver::new(config.tenant.clone())));
         Self {
             config: Arc::new(config),
             jwt_validator: None,
-            tenant_resolver: None,
+            tenant_resolver,
         }
     }
 
@@ -65,8 +70,10 @@ impl AuthState {
 /// Authentication middleware for axum, honouring the configured [`AuthMode`].
 ///
 /// In JWT mode the validated [`AuthenticatedUser`] is inserted into the request
-/// extensions. The returned future is `Send`, so the function can be mounted
-/// with [`axum::middleware::from_fn_with_state`].
+/// extensions. With a [`TenantResolver`], a token it cannot place in a schema is refused with
+/// `403`. With `config.tenant` enabled, no request passes without a tenant schema: without JWT
+/// mode or an enabled resolver every request is answered with `500`. The returned future is `Send`,
+/// so the function can be mounted with [`axum::middleware::from_fn_with_state`].
 ///
 /// # Examples
 ///
@@ -84,11 +91,13 @@ pub async fn jwt_auth_middleware(
     mut request: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
-    if !state.config.is_enabled() {
-        return Ok(next.run(request).await);
-    }
-
     match &state.config.mode {
+        // Only a JWT names a tenant.
+        AuthMode::None | AuthMode::BearerToken(_) if state.config.tenant.enabled => {
+            tracing::error!("Tenant isolation needs JWT authentication");
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+
         AuthMode::None => Ok(next.run(request).await),
 
         AuthMode::BearerToken(expected) => {
@@ -157,13 +166,25 @@ async fn validate_jwt_token(
         }
     })?;
 
-    let tenant_schema = state
-        .tenant_resolver
-        .as_ref()
-        .and_then(|r| r.resolve(&claims).ok())
-        .flatten();
-
-    Ok(AuthenticatedUser::from_claims(&claims, tenant_schema))
+    let mut user = AuthenticatedUser::from_claims(&claims, None);
+    if let Some(resolver) = &state.tenant_resolver {
+        let refuse = |error: AuthError| {
+            tracing::warn!(%error, "Tenant refused");
+            StatusCode::FORBIDDEN
+        };
+        user.tenant_schema = resolver.resolve(&claims).map_err(refuse)?;
+        if user.tenant_schema.is_some() {
+            user.tenant_id = resolver
+                .tenant_id(&claims)
+                .map_err(refuse)?
+                .map(str::to_owned);
+        }
+    }
+    if state.config.tenant.enabled && user.tenant_schema.is_none() {
+        tracing::error!("Tenant isolation is enabled but no tenant resolver is active");
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    Ok(user)
 }
 
 #[cfg(test)]
@@ -172,6 +193,7 @@ mod tests {
     use axum::http::Request as HttpRequest;
 
     use super::*;
+    use crate::auth::{Issuer, JwtConfig, TenantConfig};
     use crate::bearer::BearerToken;
 
     fn create_test_request(auth_header: Option<&str>) -> Request {
@@ -237,7 +259,6 @@ mod tests {
     }
 
     fn jwt_config() -> AuthConfig {
-        use super::super::config::{Issuer, JwtConfig};
         let issuer: Issuer = "https://issuer.example".parse().unwrap();
         AuthConfig {
             mode: AuthMode::Jwt(Box::new(JwtConfig::new(issuer))),
@@ -270,6 +291,102 @@ mod tests {
     async fn test_jwt_mode_without_validator_is_server_error() {
         let status = status_through_router(Some("Bearer abc"), jwt_config()).await;
         assert_eq!(status, 500);
+    }
+
+    const SECRET: &str = "test-secret-key-at-least-32-bytes-long";
+
+    fn org_tenancy() -> TenantConfig {
+        TenantConfig {
+            enabled: true,
+            tenant_claim: "org".to_string(),
+            ..TenantConfig::default()
+        }
+    }
+
+    /// A JWT mode state with tenancy on, the resolver it brings and a validator for [`SECRET`].
+    fn tenant_state() -> AuthState {
+        let mut config = jwt_config();
+        config.tenant = org_tenancy();
+        let issuer: Issuer = "https://issuer.example".parse().unwrap();
+        let validator =
+            JwtValidator::new(JwtConfig::new(issuer).with_hs_secret(SECRET.into()), None).unwrap();
+        AuthState::new(config).with_jwt_validator(Arc::new(validator))
+    }
+
+    /// Headers of a signed token that puts `a` into `claim`.
+    fn tenant_headers(claim: &str) -> HeaderMap {
+        let mut claims = serde_json::json!({
+            "sub": "u",
+            "iss": "https://issuer.example",
+            "exp": jsonwebtoken::get_current_timestamp() + 600,
+        });
+        claims[claim] = "a".into();
+        let token = jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+            &claims,
+            &jsonwebtoken::EncodingKey::from_secret(SECRET.as_bytes()).unwrap(),
+        )
+        .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        headers
+    }
+
+    #[tokio::test]
+    async fn a_token_without_a_tenant_is_refused() {
+        let state = tenant_state();
+
+        let user = validate_jwt_token(&tenant_headers("org"), &state)
+            .await
+            .unwrap();
+        assert_eq!(user.tenant_schema.as_deref(), Some("A"));
+        assert_eq!(user.tenant_id.as_deref(), Some("a"));
+
+        let refused = validate_jwt_token(&tenant_headers("tenant_id"), &state).await;
+        assert_eq!(refused.unwrap_err(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn enabled_tenancy_without_an_active_resolver_serves_nobody() {
+        let without_resolver = AuthState {
+            tenant_resolver: None,
+            ..tenant_state()
+        };
+        let with_disabled_resolver =
+            tenant_state().with_tenant_resolver(Arc::new(TenantResolver::new(TenantConfig {
+                enabled: false,
+                ..org_tenancy()
+            })));
+
+        for state in [without_resolver, with_disabled_resolver] {
+            let refused = validate_jwt_token(&tenant_headers("org"), &state).await;
+            assert_eq!(refused.unwrap_err(), StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    }
+
+    #[tokio::test]
+    async fn enabled_tenancy_needs_jwt_authentication() {
+        for (mut config, authorization) in [
+            (bearer_config(), Some("Bearer test-token")),
+            (AuthConfig::default(), None),
+        ] {
+            config.tenant = org_tenancy();
+            assert_eq!(status_through_router(authorization, config).await, 500);
+        }
+    }
+
+    #[test]
+    fn enabled_tenancy_brings_its_resolver() {
+        let mut config = jwt_config();
+        config.tenant = TenantConfig {
+            enabled: true,
+            ..TenantConfig::default()
+        };
+
+        assert!(AuthState::new(config).tenant_resolver.is_some());
     }
 
     #[test]

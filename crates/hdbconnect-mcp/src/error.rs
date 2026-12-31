@@ -1,7 +1,7 @@
 //! Errors of the server and their rendering for MCP clients.
 
 use std::error::Error as StdError;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 use std::{fmt, io};
 
@@ -113,6 +113,13 @@ pub enum ConfigError {
     #[error("the connection URL cannot take credentials")]
     CredentialsNotApplicable,
 
+    /// The HTTP transport has a non-loopback address and no authentication.
+    #[error(
+        "refusing to serve HTTP on {0} without authentication: set MCP_HTTP_BEARER_TOKEN, \
+         MCP_HTTP_BEARER_TOKEN_FILE or the MCP_AUTH_* settings, or bind a loopback address"
+    )]
+    UnauthenticatedHttp(IpAddr),
+
     /// Schema names were configured without saying how to apply them.
     #[error("Schema filter schemas are set without a mode")]
     SchemaFilterWithoutMode,
@@ -223,8 +230,8 @@ pub enum Error {
     #[error("Invalid statement: {0}")]
     InvalidStatement(String),
 
-    /// A write was attempted in read-only mode.
-    #[error("Read-only mode: {0}")]
+    /// A write was attempted in read-only mode, or through a tool that only reads.
+    #[error("Read-only: {0}")]
     ReadOnlyViolation(String),
 
     /// The database did not answer in time.
@@ -242,6 +249,13 @@ pub enum Error {
     /// The schema filter denies the schema.
     #[error("Schema access denied: {0}")]
     SchemaAccessDenied(String),
+
+    /// A statement of the caller was refused because a schema filter is configured.
+    #[error(
+        "execute_sql and execute_dml are refused while a schema filter is configured, as \
+         statement text is not checked against it"
+    )]
+    StatementsUnderSchemaFilter,
 
     /// Neither a procedure of that name nor a synonym for one is visible.
     #[error("Procedure {schema}.{name} not found")]
@@ -377,7 +391,10 @@ impl Error {
     /// Whether the schema filter denied access.
     #[must_use]
     pub const fn is_schema_denied(&self) -> bool {
-        matches!(self, Self::SchemaAccessDenied(_))
+        matches!(
+            self,
+            Self::SchemaAccessDenied(_) | Self::StatementsUnderSchemaFilter
+        )
     }
 
     /// Whether the configuration is invalid.
@@ -524,6 +541,7 @@ mod tests {
         for error in [
             Error::SchemaAccessDenied("SYS".into()),
             Error::DmlDisabled,
+            Error::StatementsUnderSchemaFilter,
             Error::ProcedureMissingParameter("ID".into()),
         ] {
             assert_eq!(ErrorData::from(error).code, invalid);

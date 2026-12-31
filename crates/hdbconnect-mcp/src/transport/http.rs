@@ -55,8 +55,8 @@ pub async fn run_http(
     );
     let auth = BearerAuth::new(http_config.bearer_token.clone());
 
-    // Warn about security configuration
-    emit_security_warnings(addr.ip(), &auth, server_config.access_mode());
+    require_authentication(addr.ip(), &auth, server_config.access_mode())?;
+    emit_security_warnings(addr.ip());
 
     // Create SSE service for MCP
     let sessions = Arc::new(SessionRegistry::new(
@@ -198,7 +198,20 @@ fn build_cors_layer(origin: &CorsOrigin) -> Result<CorsLayer> {
         .expose_headers([session_id]))
 }
 
-fn emit_security_warnings(host: IpAddr, auth: &BearerAuth, access: AccessMode) {
+/// Require authentication on any but a loopback address.
+fn require_authentication(
+    host: IpAddr,
+    auth: &BearerAuth,
+    access: AccessMode,
+) -> std::result::Result<(), ConfigError> {
+    if host.is_loopback() || auth.is_enabled() || access == AccessMode::PerCaller {
+        Ok(())
+    } else {
+        Err(ConfigError::UnauthenticatedHttp(host))
+    }
+}
+
+fn emit_security_warnings(host: IpAddr) {
     let is_non_loopback = !host.is_loopback();
     let is_all_interfaces = host == IpAddr::V4(Ipv4Addr::UNSPECIFIED)
         || host == IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED);
@@ -212,13 +225,6 @@ fn emit_security_warnings(host: IpAddr, auth: &BearerAuth, access: AccessMode) {
         tracing::warn!(
             "HTTP server binding to non-loopback address ({host}). \
              Ensure network security policies are in place."
-        );
-    }
-
-    if access == AccessMode::Open && !auth.is_enabled() && is_non_loopback {
-        tracing::warn!(
-            "SECURITY WARNING: HTTP server accessible from network without authentication. \
-             Set MCP_HTTP_BEARER_TOKEN environment variable to enable authentication."
         );
     }
 }
@@ -338,6 +344,22 @@ mod tests {
                 allowed.split(',').any(|a| a == header),
                 "{header}: {allowed}"
             );
+        }
+    }
+
+    #[test]
+    fn a_network_address_needs_authentication() {
+        let open = BearerAuth::new(None);
+        let token = BearerAuth::new(Some(BearerToken::new("s3cret").unwrap()));
+        for host in ["0.0.0.0", "::", "192.0.2.1", "2001:db8::1"] {
+            let host: IpAddr = host.parse().unwrap();
+            assert!(require_authentication(host, &open, AccessMode::Open).is_err());
+            assert!(require_authentication(host, &token, AccessMode::Open).is_ok());
+            assert!(require_authentication(host, &open, AccessMode::PerCaller).is_ok());
+        }
+        for host in ["127.0.0.1", "127.9.9.9", "::1"] {
+            let host: IpAddr = host.parse().unwrap();
+            assert!(require_authentication(host, &open, AccessMode::Open).is_ok());
         }
     }
 

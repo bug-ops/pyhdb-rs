@@ -4,7 +4,8 @@ set -euo pipefail
 
 directory=${1:?usage: fetch-mcp-publisher.sh <directory>}
 
-# A new version needs the new checksum, from registry_<version>_checksums.txt of the same release.
+# tool-drift.py reports when the pin falls behind. A new version needs the new checksum, from
+# registry_<version>_checksums.txt of the same release.
 version=1.8.41
 sha256=19c312e8ca959461cdcd66dd64439a0cbfba0ba0ad546faf9ab2b69d66955821
 

@@ -18,6 +18,12 @@ pub enum SchemaFilter {
 }
 
 impl SchemaFilter {
+    /// Whether every schema is accessible, that is, no filter is configured.
+    #[must_use]
+    pub const fn allows_all(&self) -> bool {
+        matches!(self, Self::AllowAll)
+    }
+
     /// Check if access to a schema is allowed
     pub fn is_allowed(&self, schema: &str) -> bool {
         let schema_upper = schema.to_uppercase();
@@ -64,6 +70,8 @@ mod tests {
     #[test]
     fn test_allow_all() {
         let filter = SchemaFilter::AllowAll;
+        assert!(filter.allows_all());
+        assert!(!SchemaFilter::Blacklist(HashSet::new()).allows_all());
         assert!(filter.is_allowed("ANY_SCHEMA"));
         assert!(filter.is_allowed("SYS"));
         assert!(filter.is_allowed("system"));

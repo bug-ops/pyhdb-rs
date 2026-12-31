@@ -1,21 +1,25 @@
 //! State of one database session, shared by connections, cursors, readers and the pool.
 //!
-//! The driver connection is `Clone` with a `&self` API, so no lock is held during I/O:
-//! every operation clones the handle under a short lock. The one exception is a sync fetch,
-//! which holds the lock of its own `ResultSlot` while it reads. Locks are never nested.
+//! The driver connection is `Clone` with a `&self` API, so no lock on the handle is held
+//! during I/O: every operation clones it under a short lock. A sync fetch holds the lock of
+//! its own `ResultSlot` while it reads.
+//!
+//! Statements, and the async API's transaction control, run through [`Session::exchange`],
+//! one at a time. Dropping an awaitable before its round trip completes closes the session.
 //!
 //! Closing sets the `closed` signal first and then empties the session. Whoever stores a
 //! driver value re-reads the signal afterwards, so no value survives [`Session::close`].
 
 use std::collections::VecDeque;
 use std::future::Future;
+use std::mem::DropGuard;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use hdbconnect_async::{Connection, HdbResult, HdbReturnValue, PreparedStatement, ResultSet, Row};
 use parking_lot::Mutex;
-use tokio::sync::watch;
+use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard, watch};
 
 use crate::error::{PyHdbError, map_batch_error};
 use crate::runtime::{InRuntime, block_on};
@@ -283,6 +287,8 @@ pub struct Session {
     /// Set when a statement may have changed the schema, until the pool resets the session.
     schema_dirty: AtomicBool,
     schema_generation: AtomicU64,
+    /// Held for one round trip: the requests of a session run one at a time.
+    turn: AsyncMutex<()>,
     slots: Mutex<Vec<Weak<ResultSlot>>>,
     _trust: Option<Arc<TrustDir>>,
 }
@@ -300,6 +306,7 @@ impl Session {
             autocommit: AtomicBool::new(true),
             schema_dirty: AtomicBool::new(false),
             schema_generation: AtomicU64::new(0),
+            turn: AsyncMutex::new(()),
             slots: Mutex::new(Vec::new()),
             _trust: trust,
         })
@@ -323,6 +330,32 @@ impl Session {
         self.ensure_open()?;
         self.autocommit.store(value, Ordering::SeqCst);
         Ok(())
+    }
+
+    /// Wait until no other round trip is running, on a session that is still open.
+    pub(crate) async fn turn(&self) -> Result<AsyncMutexGuard<'_, ()>, PyHdbError> {
+        let turn = self.turn.lock().await;
+        self.ensure_open()?;
+        Ok(turn)
+    }
+
+    /// Await one round trip to the server, closing the session if it is abandoned.
+    pub(crate) async fn exchange<T>(
+        &self,
+        request: impl Future<Output = T>,
+    ) -> Result<T, PyHdbError> {
+        let _turn = self.turn().await?;
+        // Declared after the turn, so that the session is closed before the next one starts.
+        let abandoned = DropGuard::new(self, |session| {
+            // A panic of the driver unwinds through here too; it is reported as `DataError`
+            // and keeps the session.
+            if !std::thread::panicking() {
+                session.close();
+            }
+        });
+        let reply = request.await;
+        DropGuard::dismiss(abandoned);
+        Ok(reply)
     }
 
     /// The connection, configured for sending a statement.
@@ -428,7 +461,7 @@ impl Session {
             .and_then(|cache| cache.lock().checkout(sql));
         let statement = match cached {
             Some(statement) => statement,
-            None => InRuntime::new(connection.prepare(sql).await?),
+            None => InRuntime::new(self.exchange(connection.prepare(sql)).await??),
         };
         Ok(CheckedOut {
             sql: sql.to_owned(),
@@ -479,7 +512,8 @@ impl Session {
     ) -> Result<Executed, PyHdbError> {
         let connection = self.statement_connection().await?;
         let Some(parameters) = parameters else {
-            let outcome = StatementOutcome::from(connection.statement(sql).await?);
+            let response = self.exchange(connection.statement(sql)).await??;
+            let outcome = StatementOutcome::from(response);
             if matches!(outcome, StatementOutcome::Success) {
                 self.schema_may_have_changed();
             }
@@ -498,7 +532,9 @@ impl Session {
                 return Err(error);
             }
         };
-        let response = checked_out.statement.execute(&bound).await?;
+        let response = self
+            .exchange(checked_out.statement.execute(&bound))
+            .await??;
         Ok(self.settle(response.into(), checked_out))
     }
 
@@ -523,10 +559,9 @@ impl Session {
                 .add_batch(&bound)
                 .map_err(|error| PyHdbError::from(error).in_row(index + 1))?;
         }
-        let response = checked_out
-            .statement
-            .execute_batch()
-            .await
+        let response = self
+            .exchange(checked_out.statement.execute_batch())
+            .await?
             .map_err(|error| map_batch_error(&error, 0, row_count))?;
         let outcome = StatementOutcome::from(response);
         let per_row = outcome.row_counts(row_count);
@@ -601,10 +636,9 @@ impl Session {
             }
             // The driver holds its own serialized copy of the rows.
             drop(batch);
-            let response = checked_out
-                .statement
-                .execute_batch()
-                .await
+            let response = self
+                .exchange(checked_out.statement.execute_batch())
+                .await?
                 .map_err(|error| map_batch_error(&error, earlier_rows, row_count))?;
             let outcome = StatementOutcome::from(response);
             per_row = per_row

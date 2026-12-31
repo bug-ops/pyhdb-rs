@@ -28,7 +28,7 @@ related:
 
 | Decision | Choice | Rationale |
 |----------|--------|-----------|
-| Connection health | Mark the slot in-flight before each exchange, clear on completion; discard if still marked | FR-005, FR-007 |
+| Connection health | `Session::exchange` holds a per-session turn for each round trip and closes the session if the future is dropped before the reply; recycling discards a closed session | FR-005, FR-007 |
 | Recycle | Restore driver settings, roll back, restore autocommit and schema, validate; discard after a client info change | FR-005 |
 | Streaming | Producer task with bounded channel | FR-003 |
 

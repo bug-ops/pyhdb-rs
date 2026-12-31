@@ -39,27 +39,24 @@ pub struct LoadedConfig {
 /// Load the configuration file and apply the environment on top of it.
 ///
 /// Command line arguments rank above both: apply them to the returned builder.
-/// Without an explicit `path` the standard locations are searched.
+/// Without an explicit `path` the user and system locations are searched; the working
+/// directory is not.
 ///
 /// # Errors
 ///
-/// [`crate::Error::Config`] if the file cannot be read or parsed, holds an unknown key or a
-/// key that its location may not set, if a working-directory file would be loaded in place of
-/// one with an `[auth]` table, or if an environment variable is invalid.
+/// [`crate::Error::Config`] if the file cannot be read or parsed or holds an unknown key, or
+/// if an environment variable is invalid.
 pub fn load_config(path: Option<&Path>) -> Result<LoadedConfig> {
-    let found = match path {
-        Some(path) => Some((path.to_path_buf(), file::FileTrust::Operator)),
-        None => file::find_config_file()?,
-    };
+    let file = path.map(Path::to_path_buf).or_else(file::find_config_file);
 
-    let builder = match &found {
-        Some((path, trust)) => file::load_from_file(path, *trust, ConfigBuilder::new())?,
+    let builder = match &file {
+        Some(path) => file::load_from_file(path, ConfigBuilder::new())?,
         None => ConfigBuilder::new(),
     };
 
     Ok(LoadedConfig {
         builder: env::load_from_env(builder)?,
-        file: found.map(|(path, _)| path),
+        file,
     })
 }
 

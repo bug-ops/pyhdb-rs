@@ -30,9 +30,10 @@ DEAD_URL = "hdbsql://user:pw@127.0.0.1:1"
 
 @pytest.mark.parametrize("key", ['mode = "http"', 'http_host = "0.0.0.0"'])
 def test_working_directory_config_cannot_choose_the_transport(tmp_path: Path, key: str) -> None:
-    (tmp_path / "hdbconnect-mcp.toml").write_text(f"[transport]\n{key}\n")
-    stderr = refused_start(tmp_path, "--url", DEAD_URL)
-    assert key.split()[0] in stderr and "--config" in stderr, stderr
+    content = f'[connection]\nurl = "{DEAD_URL}"\n[transport]\n{key}\n'
+    (tmp_path / "hdbconnect-mcp.toml").write_text(content)
+    stderr = refused_start(tmp_path)
+    assert "connection_url" in stderr, stderr
 
 
 @needs_jwt

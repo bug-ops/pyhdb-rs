@@ -47,7 +47,7 @@
         {
           "name": "HANA_URL",
           "description": "Connection URL without credentials",
-          "placeholder": "hdbsqls://host:39017",
+          "placeholder": "hdbsqls://host:39017?use_mozillas_root_certificates",
           "isRequired": true
         },
         {

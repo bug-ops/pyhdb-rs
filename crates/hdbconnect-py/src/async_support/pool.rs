@@ -10,6 +10,9 @@
 //! info costs the next one a reconnect. Session variables and other state set by SQL
 //! statements are not reset.
 //!
+//! A connection closed because an awaitable was cancelled while its request was in flight
+//! is discarded when it is returned.
+//!
 //! `connection_timeout` bounds the whole acquisition: waiting for a free slot, connecting
 //! and resetting.
 //!

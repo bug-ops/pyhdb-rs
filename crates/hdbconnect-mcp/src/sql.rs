@@ -15,6 +15,9 @@ const WRITE_KEYWORDS: &[&str] = &[
     "EXEC", "EXECUTE", "INTO",
 ];
 
+/// The sequence pseudo column that changes the sequence when a query reads it.
+const SEQUENCE_ADVANCE: &str = "NEXTVAL";
+
 /// Keywords not allowed anywhere in a DML statement.
 const DANGEROUS_KEYWORDS: &[&str] = &["DROP", "TRUNCATE", "ALTER", "CREATE", "GRANT", "REVOKE"];
 
@@ -22,8 +25,10 @@ const DANGEROUS_KEYWORDS: &[&str] = &["DROP", "TRUNCATE", "ALTER", "CREATE", "GR
 enum Token {
     /// Unquoted word in upper case.
     Word(String),
-    /// String literal or quoted identifier.
-    Quoted,
+    /// Content of a quoted identifier.
+    Name(String),
+    /// String literal.
+    Literal,
     Open,
     Close,
     Semicolon,
@@ -42,10 +47,11 @@ impl Script {
         let mut tokens = Vec::new();
         while let Some(c) = chars.next() {
             let token = match c {
-                '\'' | '"' => {
-                    skip_quoted(&mut chars, c)?;
-                    Token::Quoted
+                '\'' => {
+                    read_quoted(&mut chars, c)?;
+                    Token::Literal
                 }
+                '"' => Token::Name(read_quoted(&mut chars, c)?),
                 '-' if chars.next_if_eq(&'-').is_some() => {
                     skip_line_comment(&mut chars)?;
                     continue;
@@ -58,6 +64,10 @@ impl Script {
                 ')' => Token::Close,
                 ';' => Token::Semicolon,
                 ',' => Token::Comma,
+                c if c.is_ascii_digit() => {
+                    skip_number(c, &mut chars);
+                    Token::Other
+                }
                 c if is_word(c) => Token::Word(read_word(c, &mut chars)),
                 c if c.is_whitespace() => continue,
                 _ => Token::Other,
@@ -80,16 +90,35 @@ impl Script {
         })
     }
 
-    /// Require that every statement is a query without write keywords, for read-only mode.
+    fn advances_sequence(&self) -> bool {
+        self.0.iter().any(|token| match token {
+            Token::Word(word) => word == SEQUENCE_ADVANCE,
+            // ASSUMPTION: a quoted spelling in another case is refused too.
+            Token::Name(name) => name.eq_ignore_ascii_case(SEQUENCE_ADVANCE),
+            _ => false,
+        })
+    }
+
+    fn takes_share_lock(&self) -> bool {
+        self.0.windows(3).any(|window| {
+            matches!(window, [Token::Word(a), Token::Word(b), Token::Word(c)]
+                if a == "FOR" && b == "SHARE" && c == "LOCK")
+        })
+    }
+
+    /// Require that every statement is a query that changes no database state: no write
+    /// keyword, no sequence advance and no row lock.
     pub fn require_read_only(&self) -> Result<(), Error> {
         if self.statements().next().is_none() {
             return Err(Error::InvalidStatement("empty SQL statement".into()));
         }
         if !self.statements().all(is_read_only_statement)
             || self.contains_any(WRITE_KEYWORDS).is_some()
+            || self.advances_sequence()
+            || self.takes_share_lock()
         {
             return Err(Error::read_only_violation(
-                "read-only mode accepts only query statements".into(),
+                "only queries that change no database state are accepted".into(),
             ));
         }
         Ok(())
@@ -158,7 +187,7 @@ fn explained(tokens: &[Token]) -> Option<&[Token]> {
             Token::Word(set),
             Token::Word(name),
             Token::Other,
-            Token::Quoted,
+            Token::Literal,
             rest @ ..,
         ] if set == "SET" && name == "STATEMENT_NAME" => rest,
         _ => rest,
@@ -218,12 +247,40 @@ fn read_word(first: char, chars: &mut Peekable<Chars<'_>>) -> String {
     word
 }
 
-/// Consume up to the closing quote; a doubled quote is an escaped one.
-fn skip_quoted(chars: &mut Peekable<Chars<'_>>, quote: char) -> Result<(), Error> {
+/// Consume the rest of a numeric literal. A word written against it is a token of its own,
+/// as no unquoted identifier starts with a digit.
+fn skip_number(first: char, chars: &mut Peekable<Chars<'_>>) {
+    if first == '0' && chars.next_if(|&c| matches!(c, 'x' | 'X')).is_some() {
+        while chars.next_if(char::is_ascii_hexdigit).is_some() {}
+        return;
+    }
+    skip_digits(chars);
+    if chars.next_if_eq(&'.').is_some() {
+        skip_digits(chars);
+    }
+    // `E` is an exponent only with digits behind it, else it starts a word.
+    let mut exponent = chars.clone();
+    if exponent.next_if(|&c| matches!(c, 'e' | 'E')).is_some() {
+        exponent.next_if(|&c| matches!(c, '+' | '-'));
+        if exponent.peek().is_some_and(char::is_ascii_digit) {
+            skip_digits(&mut exponent);
+            *chars = exponent;
+        }
+    }
+}
+
+fn skip_digits(chars: &mut Peekable<Chars<'_>>) {
+    while chars.next_if(char::is_ascii_digit).is_some() {}
+}
+
+/// The text up to the closing quote; a doubled quote is an escaped one.
+fn read_quoted(chars: &mut Peekable<Chars<'_>>, quote: char) -> Result<String, Error> {
+    let mut text = String::new();
     while let Some(c) = chars.next() {
         if c == quote && chars.next_if_eq(&quote).is_none() {
-            return Ok(());
+            return Ok(text);
         }
+        text.push(c);
     }
     Err(Error::InvalidStatement("unterminated quoted text".into()))
 }
@@ -287,6 +344,11 @@ mod tests {
             "SELECT update_count FROM t",
             "SELECT REPLACE(A, 'x', 'y') FROM T",
             "(SELECT 1 FROM DUMMY) UNION (SELECT 2 FROM DUMMY)",
+            "SELECT S.CURRVAL FROM DUMMY",
+            "SELECT 'S.NEXTVAL' FROM DUMMY",
+            "SELECT NEXTVALUE, \"NEXTVAL_2\" FROM T",
+            "SELECT * FROM T WHERE A = 'FOR SHARE LOCK' /* FOR SHARE LOCK */",
+            "SELECT SHARE, LOCK FROM T",
             "((SELECT 1 FROM DUMMY));",
             "(WITH a AS (SELECT 1) SELECT * FROM a)",
             "WITH a (x) AS (SELECT 1) SELECT x FROM a",
@@ -324,6 +386,46 @@ mod tests {
         ] {
             assert_matches!(read_only(sql), Err(Error::ReadOnlyViolation(_)), "{sql}");
         }
+    }
+
+    #[test]
+    fn read_only_rejects_queries_that_change_state() {
+        for sql in [
+            "SELECT S.NEXTVAL FROM DUMMY",
+            "select s.nextval from dummy",
+            "SELECT APP.S./* c */NextVal FROM DUMMY",
+            "SELECT \"S\".\"NEXTVAL\" FROM DUMMY",
+            "SELECT S.\"nextval\" FROM DUMMY",
+            "WITH a AS (SELECT S.NEXTVAL AS ID FROM DUMMY) SELECT * FROM a",
+            "EXPLAIN PLAN FOR SELECT S.NEXTVAL FROM DUMMY",
+            "SELECT * FROM T FOR SHARE LOCK",
+            "SELECT * FROM T WHERE A = 1FOR SHARE LOCK",
+            "SELECT * FROM T for share lock NOWAIT",
+            "SELECT * FROM T FOR /* c */ SHARE\n-- c\nLOCK",
+            "SELECT * FROM (SELECT * FROM T FOR SHARE LOCK)",
+        ] {
+            assert_matches!(read_only(sql), Err(Error::ReadOnlyViolation(_)), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_word_written_against_a_number_is_read_on_its_own() {
+        for number in [
+            "1", "1.5", "1.", ".5", "1E5", "1.e5", "1e+5", "1E-5", "0x1F",
+        ] {
+            let sql = format!("SELECT {number}INTO T2 FROM T");
+            assert_matches!(read_only(&sql), Err(Error::ReadOnlyViolation(_)), "{sql}");
+        }
+        for sql in [
+            "SELECT 1E5, 1e-5, 0x1F, 1.5 FROM DUMMY",
+            "SELECT T1INTO, A_1FOR, X2E FROM T",
+        ] {
+            assert_matches!(read_only(sql), Ok(()), "{sql}");
+        }
+        assert_matches!(
+            dml("DELETE FROM T WHERE A = 1DROP"),
+            Err(Error::InvalidStatement(_))
+        );
     }
 
     #[test]
@@ -460,6 +562,8 @@ mod properties {
 
         #[test]
         fn quoted_text_and_comments_never_change_the_verdict(text in any::<String>()) {
+            // The one identifier whose content matters.
+            prop_assume!(!text.eq_ignore_ascii_case(SEQUENCE_ADVANCE));
             let literal = text.replace('\'', "''");
             let identifier = text.replace('"', "\"\"");
             let block = text.replace("*/", "* /").replace("/*", "/ *");
@@ -471,6 +575,15 @@ mod properties {
             for sql in [literal, identifier, block, line] {
                 prop_assert!(read_only(&sql), "{sql}");
             }
+        }
+
+        #[test]
+        fn a_write_keyword_behind_a_number_is_always_rejected(
+            keyword in prop::sample::select(WRITE_KEYWORDS),
+            number in "([0-9]{1,4}(\\.[0-9]{0,3})?|\\.[0-9]{1,3})([eE][+-]?[0-9]{1,3})?",
+        ) {
+            let sql = format!("SELECT {number}{keyword} FROM DUMMY");
+            prop_assert!(!read_only(&sql), "{sql}");
         }
 
         #[test]

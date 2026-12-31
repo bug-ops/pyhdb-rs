@@ -2,7 +2,7 @@
 
 use std::net::IpAddr;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::Parser;
@@ -20,6 +20,11 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+/// Once loaded without being named, so an operator may still count on it.
+const UNREAD_CONFIG_FILE: &str = "hdbconnect-mcp.toml";
+const UNREAD_CONFIG_WARNING: &str =
+    "./hdbconnect-mcp.toml is ignored: name it with --config to load it";
+
 #[derive(Parser, Debug)]
 #[command(name = "hdbconnect-mcp")]
 #[command(about = "MCP server for SAP HANA database", long_about = None)]
@@ -34,7 +39,7 @@ struct Args {
     #[arg(short, long)]
     url: Option<String>,
 
-    /// Disable read-only mode (allows DML/DDL)
+    /// Disable read-only mode, which writes and procedure calls require
     #[arg(long)]
     no_read_only: bool,
 
@@ -58,7 +63,7 @@ struct Args {
     #[arg(long, value_enum)]
     transport: Option<TransportMode>,
 
-    /// HTTP bind host (when transport=http)
+    /// HTTP bind host (when transport=http); any but a loopback address needs authentication
     #[arg(long)]
     http_host: Option<IpAddr>,
 
@@ -233,15 +238,25 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn run(args: Args) -> anyhow::Result<()> {
+    let ignores_local_file = args.config.is_none() && Path::new(UNREAD_CONFIG_FILE).exists();
+
     // Precedence: CLI flag > env > config file > default
     let LoadedConfig { builder, file, .. } = config::load_config(args.config.as_deref())?;
     let builder = apply_cli(&args, builder)?;
 
     // Build configuration
-    let config = builder.build()?;
+    let config = builder.build().inspect_err(|_| {
+        // Logging is not set up yet, and the ignored file may hold what is missing.
+        if ignores_local_file {
+            eprintln!("Warning: {UNREAD_CONFIG_WARNING}");
+        }
+    })?;
 
     // Initialize observability
     init_observability(&config.telemetry)?;
+    if ignores_local_file {
+        tracing::warn!("{UNREAD_CONFIG_WARNING}");
+    }
     if let Some(file) = file {
         tracing::info!("Loaded configuration from {}", file.display());
     }

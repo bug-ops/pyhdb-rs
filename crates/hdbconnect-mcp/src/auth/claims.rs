@@ -1,6 +1,7 @@
 //! JWT claims types
 
 use serde::Deserialize;
+use serde_json::{Map, Value};
 
 /// Audience can be a single string or array of strings
 ///
@@ -75,12 +76,22 @@ pub struct CustomClaims {
 /// Complete JWT payload
 #[derive(Debug, Clone, Deserialize)]
 pub struct JwtClaims {
+    // Declared first: a flattened map leaves the entries to the structs after it.
+    #[serde(flatten)]
+    all: Map<String, Value>,
     /// Registered claims.
     #[serde(flatten)]
     pub standard: StandardClaims,
     /// Claims this server interprets.
     #[serde(flatten)]
     pub custom: CustomClaims,
+}
+
+impl JwtClaims {
+    /// The claim called `name`, for claim names chosen by configuration.
+    pub(super) fn claim(&self, name: &str) -> Option<&Value> {
+        self.all.get(name)
+    }
 }
 
 /// Authenticated user context

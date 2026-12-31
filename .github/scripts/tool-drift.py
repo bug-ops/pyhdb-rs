@@ -1,8 +1,9 @@
 """Report pinned tools that are older than their newest eligible release, and fail when any is.
 
 Covers the versions locked in .config/mise/mise.lock, the mise version of the setup-mise action,
-the rustup and Rust versions of build-linux-binary.sh and the manylinux images of release.yml. A
-release is eligible once it is as old as the Dependabot cooldown.
+the rustup and Rust versions of build-linux-binary.sh, the manylinux, BuildKit and SBOM scanner
+images of release.yml and the mcp-publisher version of fetch-mcp-publisher.sh. A release is
+eligible once it is as old as the Dependabot cooldown.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ COOLDOWN_DAYS: Final = 7
 PINNED_ON_PURPOSE: Final = frozenset({"lean", "python"})
 BUILD_SCRIPT: Final = ".github/scripts/build-linux-binary.sh"
 RELEASE_WORKFLOW: Final = ".github/workflows/release.yml"
+PUBLISHER_SCRIPT: Final = ".github/scripts/fetch-mcp-publisher.sh"
 MANYLINUX_IMAGES: Final = ("manylinux_2_28_x86_64", "manylinux_2_28_aarch64")
 
 
@@ -65,6 +67,8 @@ def _newest_github_release(repository: str) -> str:
         for release in releases
         if not release["draft"]
         and not release["prerelease"]
+        # moby/buildkit also releases its Dockerfile frontend, tagged dockerfile/<version>.
+        and re.fullmatch(r"v?\d+\.\d+\.\d+", str(release["tag_name"]))
         and _cooled_down(datetime.fromisoformat(str(release["published_at"])))
     )
     return max(eligible, key=_order)
@@ -151,7 +155,22 @@ def _pins() -> list[Pin]:
         )
         for image in MANYLINUX_IMAGES
     ]
-    return [mise, *tools, rustup, rust, *images]
+    buildkit = Pin(
+        "buildkit",
+        _pinned(RELEASE_WORKFLOW, r"image=moby/buildkit:v(\S+?)@sha256:"),
+        _newest_github_release("moby/buildkit"),
+    )
+    scanner = Pin(
+        "buildkit-syft-scanner",
+        _pinned(RELEASE_WORKFLOW, r"docker/buildkit-syft-scanner:(\S+?)@sha256:"),
+        _newest_github_release("docker/buildkit-syft-scanner"),
+    )
+    publisher = Pin(
+        "mcp-publisher",
+        _pinned(PUBLISHER_SCRIPT, r"^version=(\S+)$"),
+        _newest_github_release("modelcontextprotocol/registry"),
+    )
+    return [mise, *tools, rustup, rust, *images, buildkit, scanner, publisher]
 
 
 def main() -> int:

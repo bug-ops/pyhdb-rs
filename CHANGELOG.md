@@ -18,14 +18,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A parameter row of the wrong length raises `ProgrammingError`; `max_size(0)` and unknown URL schemes are rejected (#550)
   - Fetching `24:00:00` and unrepresentable parameter values raise `DataError` (#550)
 - **`hdbconnect-mcp`**
-  - Unknown config keys are errors; `[dml]`, `[procedure]`, `[auth]`, `[http]` and `[transport]` `mode`/`http_host` are not read from the working-directory file (#550)
+  - Unknown config keys are errors (#550)
   - With `auth` and `http`, `[auth]` or `MCP_AUTH_*` turns on JWT authentication (#550)
   - JWKS and discovery require HTTPS except on loopback, follow no redirects and refuse expired keys (#550)
   - `config::load_config` returns `LoadedConfig`, `JwksCache::refresh` returns `JwksRefresh`; `QueryGuard::execute_with_error`, `ExecuteError` and `ToolResult` are removed (#550)
   - Cache, limit, status and error types changed; `AuthMode::BearerToken` holds `BearerToken`; unused auth settings are removed (#550)
   - The listed public enums and config structs are `#[non_exhaustive]` (#550)
   - OTLP exports spans only; log events stay on stderr (#550)
-  - A working-directory config file that would hide an operator file with `[auth]` stops startup (#550)
   - Every `call_procedure` discards its database session (#550)
   - The sample k8s Secret moved to `secret.yaml.example` and needs `password` and `bearer-token` keys (#550)
 - **`hdbconnect-arrow`**: `FixedSizeBinaryBuilderWrapper::new` returns `Result` and rejects a negative width (#568)
@@ -39,6 +38,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The `Config` getters that duplicated public fields are removed (#568)
 - **`hdbconnect-arrow`**: `traits::row::MockRow` and `MockRowBuilder` require the `test-utils` feature (#578)
 - **`hdbconnect-mcp`**: `Error::RelationNotFound.name` is a `CatalogName` (#578)
+- **`hdbconnect-mcp`**
+  - `./hdbconnect-mcp.toml` is no longer read; pass `--config` (#606)
+  - `execute_sql` accepts only queries, also with `--no-read-only`, and refuses `NEXTVAL` and `FOR SHARE LOCK` (#606)
+  - `execute_dml` and `call_procedure` also need `--no-read-only`; their `force` argument is removed, and a required confirmation that cannot be asked is an error (#606)
+  - With a schema filter, `execute_sql` and `execute_dml` are refused (#606)
+  - HTTP refuses to start on a non-loopback address without authentication (#606)
+  - `OidcConfig` requires `aud` to be the client ID unless `without_audience_check()` is used; its `audience` and `verify_nonce` fields and `with_nonce_verification` are removed (#606)
+  - Tenant resolution fails closed: the configured claim is read, unresolved or unlisted tenants get 403, the tenant schema is intersected with the server filter, and `default_schema` is used as written (#606)
+  - Requests are refused when tenancy is enabled but no tenant schema resolves, and `TenantResolver::create_schema_filter` is removed (#606)
+  - `AuthState::new` applies an enabled tenant config; `AuthError::UnknownTenant` is new and `JwtClaims` cannot be built with a struct literal (#606)
+- **`pyhdb-rs`**: cancelling or timing out a `pyhdb_rs.aio` call that waits for the server closes its connection, and a pool replaces it; a call still waiting its turn at `close()` raises `OperationalError` (#606)
 
 ### Added
 
@@ -100,6 +110,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Docs**: wrong DuckDB, Polars and PyO3 examples of `hdbconnect-arrow` are corrected (#587)
 - **Formal**: the extraction drift check ignores `.DS_Store` (#587)
 - **`hdbconnect-mcp`**: a log level above `info` no longer stops trace export; the log level applies to the log only, and only the server's own spans at `info` and above are exported (#598)
+- **`hdbconnect-arrow`**: string and binary builders allocate the next data buffer on the next append, which lowers peak memory (#606)
+- **CI**: `cargo deny` checks every shipped Linux target, and the tool drift report covers the BuildKit, SBOM scanner and `mcp-publisher` pins (#606)
+- **Docs**: the MCP, root README, release note, `server.json` and deploy sample URLs use `hdbsqls://` (#606)
 
 ## [0.7.0] - 2026-12-21
 

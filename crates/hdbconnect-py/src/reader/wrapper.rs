@@ -261,9 +261,14 @@ impl AsyncStreamingReader {
             let mut result_set = result_set;
             let mut complete = false;
             while !*revoked.borrow_and_update() {
-                let item = contain(stream.next_batch(&mut *result_set, || *revoked.borrow()))
-                    .await
-                    .unwrap_or_else(|e| Some(Err(to_arrow_error(e))));
+                // Fetches take turns with the other requests; a closed session fails the
+                // stream.
+                let item = match lease.session.turn().await {
+                    Ok(_turn) => contain(stream.next_batch(&mut *result_set, || *revoked.borrow()))
+                        .await
+                        .unwrap_or_else(|e| Some(Err(to_arrow_error(e)))),
+                    Err(error) => Some(Err(to_arrow_error(error))),
+                };
                 if *revoked.borrow() {
                     break;
                 }

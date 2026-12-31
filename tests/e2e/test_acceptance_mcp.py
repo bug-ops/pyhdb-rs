@@ -41,14 +41,15 @@ def test_config_file_with_an_unknown_key_is_refused(tmp_path: Path) -> None:
     assert "row_limt" in stderr, stderr
 
 
-def test_working_directory_config_cannot_enable_dml(standin: Server, tmp_path: Path) -> None:
-    (tmp_path / "hdbconnect-mcp.toml").write_text(DML_SECTION)
-    stderr = refused_start(tmp_path, "--url", DEAD_URL)
-    assert "dml" in stderr and "--config" in stderr, stderr
+def test_working_directory_config_is_not_read(standin: Server, tmp_path: Path) -> None:
+    content = f'[connection]\nurl = "{standin.url}"\n' + DML_SECTION
+    (tmp_path / "hdbconnect-mcp.toml").write_text(content)
+    stderr = refused_start(tmp_path)
+    assert "connection_url" in stderr, stderr
 
     named = tmp_path / "named.toml"
-    named.write_text(DML_SECTION + "require_confirmation = false\n")
-    with mcp(tmp_path, "--no-read-only", "--config", str(named), HANA_URL=standin.url) as client:
+    named.write_text(content + "require_confirmation = false\n")
+    with mcp(tmp_path, "--no-read-only", "--config", str(named)) as client:
         client.result("execute_dml", sql="INSERT INTO T VALUES (1)")
 
 
@@ -113,17 +114,11 @@ def test_cache_hits_and_misses_are_recorded(standin: Server, tmp_path: Path) -> 
         )
 
 
-def test_set_statement_does_not_stay_on_the_pooled_session(standin: Server, tmp_path: Path) -> None:
-    with mcp(tmp_path, "--no-read-only", "--pool-size", "1", HANA_URL=standin.url) as client:
-        client.call("execute_sql", sql="SET SCHEMA ATTACKER")
-        client.result("execute_sql", sql="SELECT * FROM ROWS_1")
-    sessions = {
-        entry["session"]
-        for entry in standin.entries()
-        if entry["event"] == "request"
-        and ("SCHEMA ATTACKER" in (entry["sql"] or "") or "ROWS_1" in (entry["sql"] or ""))
-    }
-    assert len(sessions) == 2, sessions
+def test_set_statement_does_not_reach_the_server(standin: Server, tmp_path: Path) -> None:
+    with mcp(tmp_path, "--no-read-only", HANA_URL=standin.url) as client:
+        reply = client.call("execute_sql", sql="SET SCHEMA OTHER")
+    assert not succeeded(reply), reply
+    assert not any("SCHEMA OTHER" in sql for sql in standin.commands()), standin.commands()
 
 
 class ElicitingClient(McpClient):
