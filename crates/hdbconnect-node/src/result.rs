@@ -113,7 +113,8 @@ fn reject_decimal256(schema: &Schema) -> Result<(), HanaError> {
         .find(|field| matches!(field.data_type(), DataType::Decimal256(..)))
         .map_or(Ok(()), |field| {
             Err(HanaError::programming(format!(
-                "column {} is a floating DECIMAL; set the floatingDecimalScale option",
+                "the statement ran, but column {} is a floating DECIMAL; \
+                 set the floatingDecimalScale option",
                 field.name()
             )))
         })

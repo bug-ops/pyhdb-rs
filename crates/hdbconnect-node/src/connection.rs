@@ -336,7 +336,7 @@ impl NativeConnection {
             let sets = executed.outcome.into_result_sets();
             if sets.len() > 1 {
                 return Err(HanaError::programming(
-                    "the statement returned several result sets; use call()",
+                    "the statement ran, but returned several result sets; use call() for them",
                 ));
             }
             let mut results = results(&core, &session, sets, executed.statement, &config)?;

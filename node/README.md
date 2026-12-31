@@ -56,6 +56,8 @@ Leaving the loop early, or `result.close()`, stops the fetching and keeps the co
 
 A chunk is bounded by rows only, so wide rows give large chunks; lower `batchSize` for them.
 
+Several result sets in `query`, and a floating `DECIMAL` without `floatingDecimalScale`, are refused only after the statement ran: running it again repeats its side effects.
+
 ## Statements and transactions
 
 ```typescript
@@ -76,7 +78,7 @@ Autocommit is on by default. Calls on one connection run on the server in the or
 
 ## Parameters
 
-`null`, `boolean`, `number`, `bigint`, `string`, `Uint8Array` and `Date`, bound to `?` and copied at the time of the call. A value the column cannot hold exactly is refused; a number with more decimals than a `DECIMAL` column, such as `0.1 + 0.2` for two of them, must be rounded first, for example with `value.toFixed(2)`. Use `bigint` for 64-bit integers beyond `Number.MAX_SAFE_INTEGER`.
+`null`, `boolean`, `number`, `bigint`, `string`, `Uint8Array` and `Date`, bound to `?` and copied at the time of the call. A value the column cannot hold exactly is refused; a number with more decimals than a `DECIMAL` column, such as `0.1 + 0.2` for two of them, must be rounded first, for example with `value.toFixed(2)`. Use `bigint` for 64-bit integers beyond `Number.MAX_SAFE_INTEGER`. A `REAL` column holds single precision, so a number such as `0.1` is refused: pass `Math.fround(0.1)`.
 
 A `Date` binds as UTC. It is refused where the column would cut it off: pass `'YYYY-MM-DD'` to `DATE`, `'HH:MM:SS'` to `TIME`, and `'YYYY-MM-DD HH:MM:SS'` to `SECONDDATE` if the `Date` has milliseconds.
 
