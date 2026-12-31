@@ -47,6 +47,9 @@ ignore:
   # PyO3 extension module - cannot be measured with cargo llvm-cov
   - "crates/hdbconnect-py/**"
 
+  # Node.js addon - runs inside Node.js only, tested by the tests of node/
+  - "crates/hdbconnect-node/**"
+
   # Test utilities and benches
   - "crates/*/benches/**"
   - "crates/*/tests/**"

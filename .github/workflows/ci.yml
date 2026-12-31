@@ -614,6 +614,121 @@ jobs:
             mise run test:e2e -- --ignore-glob='*test_mcp*' -k 'exit or teardown or forked' -q
           done
 
+  # One build per OS, tested on both Node.js releases: the addon is one Node-API binary.
+  test-node:
+    name: Test Node.js (${{ matrix.os }})
+    needs: [lint-rust-fmt, lint-rust-clippy, lint-python]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3 # v1.3.0
+        with:
+          cache-target: debug
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - uses: ./.github/actions/setup-mise
+        with:
+          install-args: ${{ runner.os == 'Linux' && 'node python aqua:oven-sh/bun aqua:denoland/deno' || 'node python' }}
+      - name: Build the package
+        run: mise run node:build
+        env:
+          RUSTC_WRAPPER: ${{ runner.os != 'Windows' && 'sccache' || '' }}
+          SCCACHE_GHA_ENABLED: "true"
+      - name: Lint and type-check
+        if: runner.os == 'Linux'
+        run: mise run lint:node
+      - name: Run tests on Node.js 24
+        run: mise run test:node
+      - name: Smoke test on Bun and Deno
+        if: runner.os == 'Linux'
+        run: mise run test:node-runtimes
+      - uses: ./.github/actions/setup-mise
+        with:
+          install-args: node
+          mise-env: node26
+      - name: Run tests on Node.js 26
+        run: mise run test:node
+      # Last: it replaces the locked peers in node_modules.
+      - name: Read the output with the lowest supported peers
+        if: runner.os == 'Linux'
+        run: mise run test:node-lowest-peers
+
+  # Release builds of every platform of the package. darwin-x64 is cross-built and not loaded.
+  build-node:
+    name: Build Node.js addon (${{ matrix.target }})
+    needs: [lint-rust-fmt, lint-rust-clippy, lint-python]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux: built natively inside the images; the digest is the pin, the tag names it.
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            image: quay.io/pypa/manylinux_2_28_x86_64:2026.12.19-1@sha256:70ef1f19865cfe172f19bc340a8937d119f29a00822803ae3f1880a6e5ae4de7
+            runtime: node:24-slim
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            image: quay.io/pypa/manylinux_2_28_aarch64:2026.12.19-1@sha256:1f465d74b21124b939ef162897c89b92d97d287e3e82480618edd5a9ae5126a6
+            runtime: node:24-slim
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            image: quay.io/pypa/musllinux_1_2_x86_64:2026.12.19-1@sha256:a62adf52e11a6fe6ae5e89dab77a417eab03c015f2cc78367b88ae5757f26ec9
+            runtime: node:24-alpine
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            image: quay.io/pypa/musllinux_1_2_aarch64:2026.12.19-1@sha256:8f1ab723cbb01b40f4be5573a9d27fb342a8f320b8321125d4f55c6c16e33673
+            runtime: node:24-alpine
+          - os: macos-latest
+            target: x86_64-apple-darwin
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    env:
+      TARGET: ${{ matrix.target }}
+      IMAGE: ${{ matrix.image }}
+      RUNTIME: ${{ matrix.runtime }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the addon in the image
+        if: matrix.image
+        run: docker run --rm -v "$PWD:/io" -w /io "$IMAGE" bash .github/scripts/build-linux-binary.sh "$TARGET" hdbconnect-node
+      - name: Load the addon on the runtime image
+        if: matrix.image
+        run: |
+          docker run --rm --network none -v "$PWD/target/$TARGET/release:/release:ro" "$RUNTIME" \
+            node -e 'process.dlopen({ exports: {} }, "/release/libhdbconnect_node.so")'
+      - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3 # v1.3.0
+        if: "!matrix.image"
+        with:
+          targets: ${{ matrix.target }}
+          cache-target: release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/setup-mise
+        if: "!matrix.image"
+        with:
+          install-args: node
+      - name: Build the addon
+        if: "!matrix.image"
+        shell: bash
+        working-directory: node
+        run: |
+          mise exec -- npm ci
+          mise exec -- npm run build:native -- --release --target "$TARGET"
+
   # hdbconnect-py links libpython here; the other Rust jobs exclude it.
   test-rust-py:
     name: Test Rust (hdbconnect-py)
@@ -876,6 +991,8 @@ jobs:
       - build-release-wheels
       - e2e-release
       - test-rust-py
+      - test-node
+      - build-node
       - test-doc
       - doc-docsrs
       - docker-mcp

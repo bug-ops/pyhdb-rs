@@ -3,14 +3,14 @@
 use std::path::PathBuf;
 
 use crate::connect_spec::DEFAULT_PORT;
-use crate::error::PyHdbError;
+use crate::error::HanaError;
 use crate::tls::{TlsMode, TrustSource};
 
-fn percent_decode(s: &str) -> Result<String, PyHdbError> {
+fn percent_decode(s: &str) -> Result<String, HanaError> {
     percent_encoding::percent_decode_str(s)
         .decode_utf8()
         .map(std::borrow::Cow::into_owned)
-        .map_err(|e| PyHdbError::interface(format!("invalid percent-encoding in URL: {e}")))
+        .map_err(|e| HanaError::interface(format!("invalid percent-encoding in URL: {e}")))
 }
 
 /// Parsed connection URL with validated components.
@@ -60,13 +60,13 @@ struct UrlOptions {
 }
 
 impl UrlOptions {
-    /// Errors name the option, never its value.
-    fn parse(url: &url::Url) -> Result<Self, PyHdbError> {
+    /// Errors name a known option only, and never its value.
+    fn parse(url: &url::Url) -> Result<Self, HanaError> {
         let mut options = Self::default();
         for (key, value) in url.query_pairs() {
             let text = || {
                 if value.is_empty() {
-                    Err(PyHdbError::interface(format!(
+                    Err(HanaError::interface(format!(
                         "URL option {key} needs a value"
                     )))
                 } else {
@@ -75,7 +75,7 @@ impl UrlOptions {
             };
             let flag = || match value.as_ref() {
                 "" | "true" => Ok(()),
-                _ => Err(PyHdbError::interface(format!(
+                _ => Err(HanaError::interface(format!(
                     "URL option {key} takes no value"
                 ))),
             };
@@ -103,7 +103,7 @@ impl UrlOptions {
                     flag()?;
                     options.no_compression = true;
                 }
-                _ => return Err(PyHdbError::interface(format!("unknown URL option: {key}"))),
+                _ => return Err(HanaError::interface("unknown URL option")),
             }
         }
         Ok(options)
@@ -120,14 +120,12 @@ enum ConnectScheme {
 impl ConnectScheme {
     /// Anything else is refused, so that a misspelled `hdbsqls` never connects in plain text.
     /// The error does not quote the URL: without `//` its "scheme" can be a user name.
-    fn parse(scheme: &str) -> Result<Self, PyHdbError> {
+    fn parse(scheme: &str) -> Result<Self, HanaError> {
         // `url::Url` has already lower-cased the scheme.
         match scheme {
             "hdbsql" => Ok(Self::Plain),
             "hdbsqls" => Ok(Self::Tls),
-            _ => Err(PyHdbError::interface(
-                "URL scheme must be hdbsql or hdbsqls",
-            )),
+            _ => Err(HanaError::interface("URL scheme must be hdbsql or hdbsqls")),
         }
     }
 }
@@ -136,17 +134,17 @@ fn tls_mode(
     trust: Vec<TrustSource>,
     insecure: bool,
     scheme: ConnectScheme,
-) -> Result<Option<TlsMode>, PyHdbError> {
+) -> Result<Option<TlsMode>, HanaError> {
     if matches!(scheme, ConnectScheme::Plain) {
         if insecure || !trust.is_empty() {
-            return Err(PyHdbError::interface("TLS URL options require hdbsqls://"));
+            return Err(HanaError::interface("TLS URL options require hdbsqls://"));
         }
         return Ok(None);
     }
     // ASSUMPTION: asking both to verify and not to verify is a mistake, not a preference.
     match (insecure, trust.is_empty()) {
         (true, true) => Ok(Some(TlsMode::Insecure)),
-        (true, false) => Err(PyHdbError::interface(
+        (true, false) => Err(HanaError::interface(
             "insecure_omit_server_certificate_check conflicts with trust anchor options",
         )),
         (false, true) => Ok(Some(TlsMode::Verify(vec![TrustSource::SystemRoots]))),
@@ -195,35 +193,35 @@ impl ParsedConnectionUrl {
     /// # Example
     ///
     /// ```
-    /// use hdbconnect::utils::ParsedConnectionUrl;
+    /// use hdbconnect_session::url_parser::ParsedConnectionUrl;
     ///
     /// let parsed = ParsedConnectionUrl::parse("hdbsql://user:pass@host:30015/mydb")?;
     /// assert_eq!(parsed.host, "host");
     /// assert_eq!(parsed.port, 30015);
     /// assert_eq!(parsed.database, Some("mydb".to_string()));
-    /// # Ok::<(), hdbconnect::error::PyHdbError>(())
+    /// # Ok::<(), hdbconnect_session::HanaError>(())
     /// ```
-    pub fn parse(url: &str) -> Result<Self, PyHdbError> {
+    pub fn parse(url: &str) -> Result<Self, HanaError> {
         let parsed =
-            url::Url::parse(url).map_err(|e| PyHdbError::interface(format!("invalid URL: {e}")))?;
+            url::Url::parse(url).map_err(|e| HanaError::interface(format!("invalid URL: {e}")))?;
         let scheme = ConnectScheme::parse(parsed.scheme())?;
 
         let host = parsed
             .host_str()
-            .ok_or_else(|| PyHdbError::interface("missing host in URL"))?
+            .ok_or_else(|| HanaError::interface("missing host in URL"))?
             .to_string();
 
         let port = parsed.port().unwrap_or(DEFAULT_PORT);
 
         if parsed.username().is_empty() {
-            return Err(PyHdbError::interface("missing username in URL"));
+            return Err(HanaError::interface("missing username in URL"));
         }
         let user = percent_decode(parsed.username())?;
 
         let password = percent_decode(
             parsed
                 .password()
-                .ok_or_else(|| PyHdbError::interface("missing password in URL"))?,
+                .ok_or_else(|| HanaError::interface("missing password in URL"))?,
         )?;
 
         let path_database = parsed
@@ -235,7 +233,7 @@ impl ParsedConnectionUrl {
         let options = UrlOptions::parse(&parsed)?;
         let database = match (path_database, options.database) {
             (Some(path), Some(option)) if path != option => {
-                return Err(PyHdbError::interface(
+                return Err(HanaError::interface(
                     "URL option db conflicts with the database in the URL path",
                 ));
             }
@@ -366,12 +364,14 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unknown_option_naming_key_but_not_value() {
-        let error = ParsedConnectionUrl::parse("hdbsql://u:p@h?passwrd=topsecret")
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("passwrd"));
-        assert!(!error.contains("topsecret"));
+    fn an_unknown_option_is_refused_without_quoting_the_url() {
+        for url in [
+            "hdbsql://u:p@h?passwrd=topsecret",
+            "hdbsql://u:p@h?topsecret",
+        ] {
+            let error = ParsedConnectionUrl::parse(url).unwrap_err().to_string();
+            assert_eq!(error, "InterfaceError: unknown URL option", "{url}");
+        }
     }
 
     #[test]

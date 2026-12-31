@@ -15,7 +15,9 @@ related:
 
 ## 1. Architecture
 
-The sync API drives `hdbconnect_async` on a dedicated Tokio runtime (`runtime.rs`).
+The sync API drives `hdbconnect_async` on a dedicated Tokio runtime (`hdbconnect-session`, `runtime.rs`).
+
+Session setup, statement handling, binding rules and TLS live in the PyO3-free crate `hdbconnect-session`, shared with the Node addon ([[012-typescript-polars-bindings/plan|012]]).
 
 ```mermaid
 graph TD
@@ -23,7 +25,7 @@ graph TD
     CORE --> CONN[connection/]
     CORE --> CUR[cursor/]
     CORE --> RD[reader/]
-    CONN --> RT[runtime.rs]
+    CONN --> RT[hdbconnect-session]
     CUR --> RT
     RD --> ARROW[hdbconnect-arrow]
     RT --> DRV[hdbconnect_async]
@@ -33,11 +35,12 @@ graph TD
 |--------|------|
 | `connection/` | `Connection`, builders |
 | `cursor/` | Cursor state and execution |
-| `session.rs`, `connect_spec.rs` | Shared session state; one validated connection recipe |
-| `statement.rs` | Interpretation of server responses, shared by sync and async |
+| `hdbconnect-session`: `session.rs`, `connect_spec.rs` | Shared session state; one validated connection recipe |
+| `hdbconnect-session`: `statement.rs` | Interpretation of server responses, shared by sync, async and Node |
 | `reader/` | Arrow PyCapsule reader |
-| `types/` | Value and parameter conversion (`params.rs`), binding rules shared by row-wise and Arrow binding (`target.rs`), statement cache |
-| `config.rs`, `tls.rs`, `utils/` | Configuration, TLS, URL parsing, validation |
+| `types/` | Python value and parameter conversion |
+| `hdbconnect-session`: `params.rs`, `target.rs`, `prepared_cache.rs` | Binding rules shared by row-wise and Arrow binding, statement cache |
+| `config.rs`, `tls.rs`, `utils/` | Python configuration and validation; TLS setup and URL parsing are in `hdbconnect-session` |
 | `error.rs` | Exception mapping |
 | `python/pyhdb_rs/` | Re-exports, `dbapi.py`, stubs |
 

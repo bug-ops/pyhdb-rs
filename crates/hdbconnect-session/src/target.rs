@@ -1,18 +1,19 @@
 //! Matching bound values against the parameter types of a prepared statement.
 //!
-//! Shared by the row-wise methods and `executemany_arrow`, so both apply the same rules.
+//! Shared by row-wise execution and Arrow ingest, so both apply the same rules.
 
+use std::borrow::Cow;
 use std::fmt::Display;
 
 use hdbconnect_arrow::{DecimalParameter, float_text_overflows};
 use hdbconnect_async::{ParameterDescriptor, TypeId};
 
-use super::params::{BoundValue, SqlValue};
+use super::params::{BoundValue, Precision, SqlValue};
 use super::refusal::BindRefusal;
 use super::temporal::{
     DayTicks, daydate_raw, iso_date, iso_datetime, longdate_raw, seconddate_raw, secondtime_raw,
 };
-use crate::error::PyHdbError;
+use crate::error::HanaError;
 
 /// What the binding rules need to know about a parameter of a prepared statement.
 #[derive(Debug, Clone, Copy)]
@@ -46,13 +47,13 @@ pub struct Unbindable {
 
 impl Unbindable {
     /// The error for a date or datetime, which names the type and never the value.
-    pub(crate) fn refusal(self, subject: &str) -> PyHdbError {
+    pub(crate) fn refusal(self, subject: &str) -> HanaError {
         let noun = match self.class {
             ValueClass::Date => "a date",
             ValueClass::DateTime => "a datetime",
             _ => "a value",
         };
-        PyHdbError::data(format!(
+        HanaError::data(format!(
             "{subject}: {noun} cannot be bound to a {:?} parameter",
             self.parameter
         ))
@@ -63,7 +64,7 @@ impl Unbindable {
 #[derive(Debug, Clone, Copy)]
 pub struct Binding {
     target: Target,
-    decimal: Option<DecimalParameter>,
+    decimal: Option<DecimalTarget>,
 }
 
 impl Binding {
@@ -75,32 +76,124 @@ impl Binding {
         })?;
         Ok(Self {
             target,
-            decimal: DecimalParameter::new(parameter.id, parameter.scale),
+            decimal: DecimalTarget::new(parameter),
         })
     }
 
     /// The value in the form the driver binds to the parameter.
-    pub(crate) fn bind(self, value: SqlValue) -> Result<BoundValue, BindRefusal> {
-        let converted = self.target.apply(value)?;
+    pub(crate) fn bind(
+        self,
+        value: SqlValue,
+        precision: Precision,
+    ) -> Result<BoundValue, BindRefusal> {
+        let converted = self.target.apply(value, precision)?;
         let Some(decimal) = self.decimal else {
             return Ok(converted);
         };
-        Ok(fit_decimal(decimal, &converted)?.unwrap_or(converted))
+        Ok(decimal.fit(&converted, precision)?.unwrap_or(converted))
     }
 }
 
-/// The value to bind instead of `value`, `None` to bind it as it is.
-fn fit_decimal(
+/// A `DECIMAL` parameter and the number of fractional digits it holds.
+#[derive(Debug, Clone, Copy)]
+struct DecimalTarget {
     parameter: DecimalParameter,
-    value: &BoundValue,
-) -> Result<Option<BoundValue>, BindRefusal> {
-    let fit = match value {
-        BoundValue::Int(v) => parameter.check(&v.to_string()),
-        BoundValue::String(text) => parameter.check(text),
-        _ => return Ok(None),
-    };
-    fit.map(|fit| fit.replacement().map(BoundValue::String))
-        .map_err(BindRefusal::from)
+    /// `None` for a floating `DECIMAL`, which has no fixed scale.
+    scale: Option<i16>,
+}
+
+impl DecimalTarget {
+    fn new(parameter: ParameterType) -> Option<Self> {
+        DecimalParameter::new(parameter.id, parameter.scale).map(|decimal| Self {
+            parameter: decimal,
+            scale: (parameter.id != TypeId::DECIMAL).then_some(parameter.scale),
+        })
+    }
+
+    /// The value to bind instead of `value`, `None` to bind it as it is.
+    fn fit(
+        self,
+        value: &BoundValue,
+        precision: Precision,
+    ) -> Result<Option<BoundValue>, BindRefusal> {
+        let text = match value {
+            BoundValue::Int(v) => Cow::Owned(v.to_string()),
+            BoundValue::String(text) => Cow::Borrowed(text.as_str()),
+            _ => return Ok(None),
+        };
+        let replacement = self.parameter.check(&text)?.replacement();
+        let sent = replacement.as_deref().unwrap_or(&text);
+        if precision == Precision::Refuse && !self.holds(&text, sent) {
+            return Err(BindRefusal::InexactDecimal);
+        }
+        Ok(replacement.map(BoundValue::String))
+    }
+
+    /// Whether sending `sent` stores the number written in `given`.
+    fn holds(self, given: &str, sent: &str) -> bool {
+        Number::parse(given).is_some_and(|number| {
+            // The driver cuts a fixed DECIMAL off at its scale.
+            self.scale.is_none_or(|scale| number.fits_scale(scale))
+                && (given == sent || Number::parse(sent) == Some(number))
+        })
+    }
+}
+
+/// A number written in decimal, in the one form all its spellings share.
+#[derive(Debug, PartialEq, Eq)]
+struct Number {
+    negative: bool,
+    /// Without leading and trailing zeros; empty for zero.
+    digits: String,
+    /// The power of ten of the last digit.
+    exponent: i128,
+}
+
+impl Number {
+    /// `None` for a spelling that is not understood.
+    fn parse(text: &str) -> Option<Self> {
+        let (base, exponent) = match text.split_once(['e', 'E']) {
+            Some((base, exponent)) => (base, exponent.parse::<i128>().ok()?),
+            None => (text, 0),
+        };
+        let (negative, base) = base
+            .strip_prefix('-')
+            .map_or_else(|| (false, base.trim_prefix('+')), |rest| (true, rest));
+        let mut digits = String::new();
+        let (mut point, mut fraction) = (false, 0_i128);
+        for character in base.chars() {
+            match character {
+                '0'..='9' => {
+                    fraction += i128::from(point);
+                    if !(digits.is_empty() && character == '0') {
+                        digits.push(character);
+                    }
+                }
+                '_' => {}
+                '.' if !point => point = true,
+                _ => return None,
+            }
+        }
+        let significant = digits.trim_end_matches('0').len();
+        let zeros = i128::try_from(digits.len() - significant).ok()?;
+        digits.truncate(significant);
+        if digits.is_empty() {
+            return Some(Self {
+                negative: false,
+                digits,
+                exponent: 0,
+            });
+        }
+        Some(Self {
+            negative,
+            digits,
+            exponent: exponent.checked_sub(fraction)?.checked_add(zeros)?,
+        })
+    }
+
+    fn fits_scale(&self, scale: i16) -> bool {
+        self.digits.is_empty() || self.exponent >= -i128::from(scale)
+    }
 }
 
 /// The kind of number a value or column holds, as far as binding rules care.
@@ -192,7 +285,11 @@ impl Target {
     }
 
     /// The value in the form the driver binds.
-    pub(crate) fn apply(self, value: SqlValue) -> Result<BoundValue, BindRefusal> {
+    pub(crate) fn apply(
+        self,
+        value: SqlValue,
+        precision: Precision,
+    ) -> Result<BoundValue, BindRefusal> {
         match (self, value) {
             (Self::Double | Self::Real, SqlValue::Int(v)) => {
                 self.float(exact_double(i128::from(v))?)
@@ -214,7 +311,11 @@ impl Target {
                 in_range(TypeId::REAL, &v)?;
                 Ok(BoundValue::String(v))
             }
-            (Self::DayDate, SqlValue::Date(date) | SqlValue::DateTime { date, .. }) => {
+            (Self::DayDate, SqlValue::Date(date)) => Ok(BoundValue::DayDate(daydate_raw(date))),
+            (Self::DayDate, SqlValue::DateTime { date, time }) => {
+                if precision == Precision::Refuse && time != DayTicks::MIDNIGHT {
+                    return Err(BindRefusal::TimeOfDayInDate);
+                }
                 Ok(BoundValue::DayDate(daydate_raw(date)))
             }
             (Self::SecondDate, SqlValue::Date(date)) => Ok(BoundValue::SecondDate(seconddate_raw(
@@ -222,19 +323,23 @@ impl Target {
                 DayTicks::MIDNIGHT,
             ))),
             (Self::SecondDate, SqlValue::DateTime { date, time }) => {
+                if precision == Precision::Refuse && !time.is_whole_second() {
+                    return Err(BindRefusal::FractionInSecondDate);
+                }
                 Ok(BoundValue::SecondDate(seconddate_raw(date, time)))
             }
             (Self::LongDate, SqlValue::Date(date)) => {
                 Ok(BoundValue::LongDate(longdate_raw(date, DayTicks::MIDNIGHT)))
             }
-            (Self::LongDate, SqlValue::DateTime { date, time }) => {
+            (Self::LongDate, SqlValue::DateTime { date, time, .. }) => {
                 Ok(BoundValue::LongDate(longdate_raw(date, time)))
             }
-            (Self::SecondTime, SqlValue::DateTime { time, .. }) => {
-                Ok(BoundValue::SecondTime(secondtime_raw(time)))
-            }
+            (Self::SecondTime, SqlValue::DateTime { time, .. }) => match precision {
+                Precision::CutOff => Ok(BoundValue::SecondTime(secondtime_raw(time))),
+                Precision::Refuse => Err(BindRefusal::DateInTime),
+            },
             (Self::TemporalText, SqlValue::Date(date)) => iso_date(date).map(BoundValue::String),
-            (Self::TemporalText, SqlValue::DateTime { date, time }) => {
+            (Self::TemporalText, SqlValue::DateTime { date, time, .. }) => {
                 iso_datetime(date, time).map(BoundValue::String)
             }
             (_, value) => value.into_bound(),
@@ -398,7 +503,7 @@ mod tests {
     fn bind(value: &SqlValue, parameter: TypeId) -> Result<BoundValue, ValueClass> {
         Binding::of(value.class(), parameter.into())
             .map_err(|unbindable| unbindable.class)?
-            .bind(value.clone())
+            .bind(value.clone(), Precision::CutOff)
             .map_err(|_| value.class())
     }
 
@@ -408,6 +513,79 @@ mod tests {
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), 34);
+    }
+
+    #[test]
+    fn a_datetime_that_would_be_cut_off_can_be_refused() {
+        let datetime = |time| SqlValue::DateTime {
+            date: HanaDate::MIN,
+            time,
+        };
+        let refusal = |time, parameter: TypeId| {
+            Binding::of(ValueClass::DateTime, parameter.into())
+                .unwrap()
+                .bind(datetime(time), Precision::Refuse)
+                .err()
+        };
+        let midnight = DayTicks::MIDNIGHT;
+        let whole = DayTicks::from_clock(1, 2, 3, 0).unwrap();
+        let fraction = DayTicks::from_clock(1, 2, 3, 1).unwrap();
+        assert_eq!(refusal(midnight, TypeId::DAYDATE), None);
+        assert_eq!(refusal(whole, TypeId::SECONDDATE), None);
+        assert_eq!(refusal(fraction, TypeId::LONGDATE), None);
+        assert_eq!(refusal(fraction, TypeId::NVARCHAR), None);
+        assert_eq!(
+            refusal(whole, TypeId::DAYDATE),
+            Some(BindRefusal::TimeOfDayInDate)
+        );
+        assert_eq!(
+            refusal(fraction, TypeId::SECONDDATE),
+            Some(BindRefusal::FractionInSecondDate)
+        );
+        assert_eq!(
+            refusal(midnight, TypeId::SECONDTIME),
+            Some(BindRefusal::DateInTime)
+        );
+    }
+
+    #[test]
+    fn a_decimal_that_would_be_cut_off_can_be_refused() {
+        let bound = |parameter: ParameterType, text: &str, precision| {
+            Binding::of(ValueClass::Other, parameter)
+                .unwrap()
+                .bind(SqlValue::String(text.to_owned()), precision)
+        };
+        let fixed = ParameterType {
+            id: TypeId::FIXED8,
+            scale: 2,
+        };
+        let floating = ParameterType::from(TypeId::DECIMAL);
+        let long = "1234567890".repeat(4);
+        for (parameter, text) in [
+            (fixed, "2.999"),
+            (fixed, "-0.125"),
+            (fixed, "1e-5"),
+            (floating, long.as_str()),
+        ] {
+            assert_matches!(bound(parameter, text, Precision::CutOff), Ok(_), "{text}");
+            assert_matches!(
+                bound(parameter, text, Precision::Refuse),
+                Err(BindRefusal::InexactDecimal),
+                "{text}"
+            );
+        }
+        let zeros = format!("1.5{}", "0".repeat(80));
+        for (parameter, text) in [
+            (fixed, "2.50"),
+            (fixed, "+12.34000"),
+            (fixed, "-0.000"),
+            (fixed, "1.5e1"),
+            (fixed, zeros.as_str()),
+            (floating, "123456789012.3456789"),
+            (floating, zeros.as_str()),
+        ] {
+            assert_matches!(bound(parameter, text, Precision::Refuse), Ok(_), "{text}");
+        }
     }
 
     #[test]

@@ -1,0 +1,3 @@
+# MISE_ENV=node26: the second Node.js release the package is tested on.
+[tools]
+node = "26"

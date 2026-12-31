@@ -23,7 +23,7 @@ use super::temporal::{
     Date32BuilderWrapper, Time64NanosecondBuilderWrapper, TimestampMicrosecondBuilderWrapper,
     TimestampNanosecondBuilderWrapper,
 };
-use crate::traits::streaming::BatchConfig;
+use crate::traits::streaming::{BatchConfig, DEFAULT_BATCH_SIZE};
 use crate::types::hana::DecimalRounding;
 use crate::{ArrowConversionError, Result};
 
@@ -59,10 +59,18 @@ impl BuilderFactory {
     }
 
     /// Create from `BatchConfig`.
+    ///
+    /// At most the default batch size of rows is preallocated: builders grow beyond it, while
+    /// an allocation sized by an unchecked `batch_size` would abort the process.
     #[must_use]
     pub const fn from_config(config: &BatchConfig) -> Self {
+        let rows = config.batch_size.get();
         Self {
-            capacity: config.batch_size.get(),
+            capacity: if rows < DEFAULT_BATCH_SIZE.get() {
+                rows
+            } else {
+                DEFAULT_BATCH_SIZE.get()
+            },
             string_capacity: config.string_capacity,
             binary_capacity: config.binary_capacity,
             max_lob_bytes: config.max_lob_bytes,
@@ -276,6 +284,15 @@ mod tests {
         assert_eq!(factory.string_capacity, 1024 * 32);
         assert_eq!(factory.binary_capacity, 1024 * 64);
         assert!(factory.max_lob_bytes.is_none());
+    }
+
+    #[test]
+    fn a_huge_batch_size_does_not_size_the_preallocation() {
+        let config = BatchConfig::with_batch_size(usize::MAX / 2);
+        let factory = BuilderFactory::from_config(&config);
+        for data_type in [DataType::Int64, DataType::Utf8, DataType::Binary] {
+            assert!(factory.create_builder_enum(&data_type).is_ok());
+        }
     }
 
     #[test]

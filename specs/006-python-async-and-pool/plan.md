@@ -22,7 +22,7 @@ related:
 | `session_source.rs` | Direct or pooled session behind one interface (leases) |
 | `connection.rs` | `AsyncConnection` over the shared `Session` |
 | `cursor.rs` | `AsyncCursor` |
-| `pool.rs` | Manager, `AcquireGuard`, `ConnectionPool`, `PooledConnection` |
+| `pool.rs` | `AcquireGuard`, `ConnectionPool`, `PooledConnection`; the manager is in `hdbconnect-session` (`pool.rs`) |
 
 ## 2. Target Design Decisions
 

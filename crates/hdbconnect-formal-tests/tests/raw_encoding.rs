@@ -1,10 +1,9 @@
-//! The raw-integer encodings of `hdbconnect-py` against the `hdbconnect` text rendering.
+//! The raw-integer encodings of `hdbconnect-session` against the `hdbconnect` text rendering.
 //!
-//! `hdbconnect-py` cannot be linked here, so this test restates the encoder formulas of
-//! `types/temporal.rs` (`daydate_raw`, `seconddate_raw`, `longdate_raw`) and requires that the
-//! ported upstream renderer shows the intended proleptic Gregorian instant for them. A formula
-//! that drifts from the contract fails here; the crate's own unit tests pin the encoder to the
-//! same constants.
+//! This test restates the encoder formulas of its `temporal.rs` (`daydate_raw`,
+//! `seconddate_raw`, `longdate_raw`) and requires that the ported upstream renderer shows the
+//! intended proleptic Gregorian instant for them. A formula that drifts from the contract
+//! fails here; the crate's own unit tests pin the encoder to the same constants.
 
 use hdbconnect_arrow::formal::{parse_date, parse_time};
 use hdbconnect_formal_tests::upstream_render::{

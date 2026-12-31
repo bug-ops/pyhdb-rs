@@ -31,6 +31,64 @@ url = "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_
 url_api = "https://api.github.com/repos/rhysd/actionlint/releases/assets/384924919"
 provenance = "github-attestations"
 
+[[tools."aqua:denoland/deno"]]
+version = "2.9.10"
+backend = "aqua:denoland/deno"
+specifiers = ["2.9"]
+
+[tools."aqua:denoland/deno"."platforms.linux-arm64"]
+checksum = "sha256:1bd35139f9c0834e9b79d251584109cbe645954262f6378de313dae527d98e2c"
+checksum_source = "mise-versions"
+url = "https://github.com/denoland/deno/releases/download/v2.9.10/deno-aarch64-unknown-linux-gnu.zip"
+url_api = "https://api.github.com/repos/denoland/deno/releases/assets/921620685"
+
+[tools."aqua:denoland/deno"."platforms.linux-x64"]
+checksum = "sha256:8ce63c0f2940d01c56d01c24669876398f2308ace98791f0648e882e09cb2b63"
+checksum_source = "mise-versions"
+url = "https://github.com/denoland/deno/releases/download/v2.9.10/deno-x86_64-unknown-linux-gnu.zip"
+url_api = "https://api.github.com/repos/denoland/deno/releases/assets/921885779"
+
+[tools."aqua:denoland/deno"."platforms.macos-arm64"]
+checksum = "sha256:ca251cc3a3e5372d6e3e45fe897f618b85b810996d23397d5c07c2581e7d0b85"
+checksum_source = "mise-versions"
+url = "https://github.com/denoland/deno/releases/download/v2.9.10/deno-aarch64-apple-darwin.zip"
+url_api = "https://api.github.com/repos/denoland/deno/releases/assets/922222134"
+
+[tools."aqua:denoland/deno"."platforms.windows-x64"]
+checksum = "sha256:a450f28de01bcad49005eb4a1963883e871c19a0a1f642292882e5d079f3482d"
+checksum_source = "mise-versions"
+url = "https://github.com/denoland/deno/releases/download/v2.9.10/deno-x86_64-pc-windows-msvc.zip"
+url_api = "https://api.github.com/repos/denoland/deno/releases/assets/921740181"
+
+[[tools."aqua:oven-sh/bun"]]
+version = "1.5.0"
+backend = "aqua:oven-sh/bun"
+specifiers = ["1.5"]
+
+[tools."aqua:oven-sh/bun"."platforms.linux-arm64"]
+checksum = "sha256:24f0230bcb70747cf48920197a22ba4e057d67636381a3a764b6a77f7062f159"
+checksum_source = "mise-versions"
+url = "https://github.com/oven-sh/bun/releases/download/bun-v1.5.0/bun-linux-aarch64.zip"
+url_api = "https://api.github.com/repos/oven-sh/bun/releases/assets/900958539"
+
+[tools."aqua:oven-sh/bun"."platforms.linux-x64"]
+checksum = "sha256:a88270d43012c3dd0bf41f1977af753851c383b179c889ae1dba822c43533b8e"
+checksum_source = "mise-versions"
+url = "https://github.com/oven-sh/bun/releases/download/bun-v1.5.0/bun-linux-x64.zip"
+url_api = "https://api.github.com/repos/oven-sh/bun/releases/assets/900958804"
+
+[tools."aqua:oven-sh/bun"."platforms.macos-arm64"]
+checksum = "sha256:f194c2c97c18cf3b1e55b5be86bcc6f31d8fb614e196da266986df44027e6e67"
+checksum_source = "mise-versions"
+url = "https://github.com/oven-sh/bun/releases/download/bun-v1.5.0/bun-darwin-aarch64.zip"
+url_api = "https://api.github.com/repos/oven-sh/bun/releases/assets/900958532"
+
+[tools."aqua:oven-sh/bun"."platforms.windows-x64"]
+checksum = "sha256:a0d14cdac6a3b97cb232fa0786fd371f2634241067e3e6b7f0ed73dcb3054511"
+checksum_source = "mise-versions"
+url = "https://github.com/oven-sh/bun/releases/download/bun-v1.5.0/bun-windows-x64.zip"
+url_api = "https://api.github.com/repos/oven-sh/bun/releases/assets/900960334"
+
 [[tools."aqua:taiki-e/cargo-llvm-cov"]]
 version = "0.9.4"
 backend = "aqua:taiki-e/cargo-llvm-cov"
@@ -202,6 +260,27 @@ checksum = "sha256:8b910f5395fe13b70f2f662831e3fdbd523686e4ec999919927b1c18b505b
 checksum_source = "mise-versions"
 url = "https://github.com/leanprover/lean4/releases/download/v4.36.0/lean-4.36.0-windows.tar.zst"
 url_api = "https://api.github.com/repos/leanprover/lean4/releases/assets/755416446"
+
+[[tools.node]]
+version = "24.24.0"
+backend = "core:node"
+specifiers = ["24"]
+
+[tools.node."platforms.linux-arm64"]
+checksum = "sha256:b6f6681e3560e4d61ffbcd6686e25640624276f4b6b28015647bbeee0fb9a5a8"
+url = "https://nodejs.org/dist/v24.24.0/node-v24.24.0-linux-arm64.tar.gz"
+
+[tools.node."platforms.linux-x64"]
+checksum = "sha256:dde10a3a9dc4b3a942ecd0aef322dd9ed3ad869eebe7988cfba8101efd6ea937"
+url = "https://nodejs.org/dist/v24.24.0/node-v24.24.0-linux-x64.tar.gz"
+
+[tools.node."platforms.macos-arm64"]
+checksum = "sha256:a729e07b7a04780eaf657544ab0a6d6c25a64a06f835cbc4caf50d9fe4126e14"
+url = "https://nodejs.org/dist/v24.24.0/node-v24.24.0-darwin-arm64.tar.gz"
+
+[tools.node."platforms.windows-x64"]
+checksum = "sha256:97cde0e6f2bfc44422cdb37ea507ca06f257b8bd70852ee532d44684e46561fc"
+url = "https://nodejs.org/dist/v24.24.0/node-v24.24.0-win-x64.zip"
 
 [[tools.python]]
 version = "3.12.16"

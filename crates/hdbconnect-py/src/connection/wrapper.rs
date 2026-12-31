@@ -5,18 +5,21 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use hdbconnect_session::connect_spec::ConnectSpecBuilder;
+use hdbconnect_session::params::ParameterRow;
+use hdbconnect_session::prepared_cache::CacheStatistics;
+use hdbconnect_session::session::{self, OpenResult, Session};
 use pyo3::prelude::*;
 
 use crate::config::{PyArrowConfig, PyConnectionConfig};
-use crate::connect_spec::ConnectSpecBuilder;
+use crate::connect_spec::{apply_config, build_spec};
 use crate::connection_statistics::PyConnectionStatistics;
 use crate::cursor::PyCursor;
 use crate::error::PyHdbError;
 use crate::reader::PyRecordBatchReader;
 use crate::runtime::blocking;
-use crate::session::{self, OpenResult, Session};
-use crate::types::params::ParameterRow;
-use crate::types::prepared_cache::CacheStatistics;
+use crate::statement::single_result_set;
+use crate::types::FromPython;
 use crate::utils::{VALIDATION_QUERY, parse_timeout_secs, validate_positive_u32};
 
 /// Python-exposed cache statistics.
@@ -90,9 +93,9 @@ pub struct PyConnection {
 impl PyConnection {
     /// Open a connection with the GIL released.
     pub(crate) fn open(py: Python<'_>, spec: &ConnectSpecBuilder) -> PyResult<Self> {
-        let spec = spec.build()?;
+        let spec = build_spec(spec)?;
         Ok(Self {
-            session: blocking(py, spec.connect())??,
+            session: blocking(py, spec.connect())?.map_err(PyHdbError::from)?,
         })
     }
 
@@ -102,8 +105,8 @@ impl PyConnection {
         url: &str,
         config: &PyConnectionConfig,
     ) -> PyResult<Self> {
-        let mut spec = ConnectSpecBuilder::from_url(url)?;
-        spec.config = Some(config.clone());
+        let mut spec = ConnectSpecBuilder::from_url(url).map_err(PyHdbError::from)?;
+        apply_config(&mut spec, config);
         Self::open(py, &spec)
     }
 }
@@ -124,7 +127,8 @@ impl PyConnection {
     #[new]
     #[pyo3(signature = (url))]
     pub fn new(py: Python<'_>, url: &str) -> PyResult<Self> {
-        Self::open(py, &ConnectSpecBuilder::from_url(url)?)
+        let spec = ConnectSpecBuilder::from_url(url).map_err(PyHdbError::from)?;
+        Self::open(py, &spec)
     }
 
     /// Create a new cursor.
@@ -144,14 +148,14 @@ impl PyConnection {
 
     /// Commit the current transaction.
     fn commit(&self, py: Python<'_>) -> PyResult<()> {
-        let connection = self.session.connection()?;
+        let connection = self.session.connection().map_err(PyHdbError::from)?;
         blocking(py, connection.commit())?.map_err(PyHdbError::from)?;
         Ok(())
     }
 
     /// Rollback the current transaction.
     fn rollback(&self, py: Python<'_>) -> PyResult<()> {
-        let connection = self.session.connection()?;
+        let connection = self.session.connection().map_err(PyHdbError::from)?;
         blocking(py, connection.rollback())?.map_err(PyHdbError::from)?;
         Ok(())
     }
@@ -199,12 +203,15 @@ impl PyConnection {
 
     #[setter]
     pub(crate) fn set_autocommit(&self, value: bool) -> PyResult<()> {
-        Ok(self.session.set_autocommit(value)?)
+        Ok(self
+            .session
+            .set_autocommit(value)
+            .map_err(PyHdbError::from)?)
     }
 
     #[getter]
     fn fetch_size(&self, py: Python<'_>) -> PyResult<u32> {
-        let connection = self.session.connection()?;
+        let connection = self.session.connection().map_err(PyHdbError::from)?;
         Ok(blocking(py, connection.fetch_size())?)
     }
 
@@ -219,7 +226,7 @@ impl PyConnection {
     #[setter]
     fn set_fetch_size(&self, py: Python<'_>, value: u32) -> PyResult<()> {
         validate_positive_u32(value, "fetch_size")?;
-        let connection = self.session.connection()?;
+        let connection = self.session.connection().map_err(PyHdbError::from)?;
         blocking(py, connection.set_fetch_size(value))?;
         Ok(())
     }
@@ -227,7 +234,7 @@ impl PyConnection {
     /// Get current read timeout in seconds (None = no timeout).
     #[getter]
     fn read_timeout(&self, py: Python<'_>) -> PyResult<Option<f64>> {
-        let connection = self.session.connection()?;
+        let connection = self.session.connection().map_err(PyHdbError::from)?;
         let timeout = blocking(py, connection.read_timeout())?.map_err(PyHdbError::from)?;
         Ok(timeout.map(|d| d.as_secs_f64()))
     }
@@ -243,7 +250,7 @@ impl PyConnection {
     #[setter]
     fn set_read_timeout(&self, py: Python<'_>, value: Option<f64>) -> PyResult<()> {
         let timeout = parse_timeout_secs(value, "read_timeout")?;
-        let connection = self.session.connection()?;
+        let connection = self.session.connection().map_err(PyHdbError::from)?;
         blocking(py, connection.set_read_timeout(timeout))?.map_err(PyHdbError::from)?;
         Ok(())
     }
@@ -251,7 +258,7 @@ impl PyConnection {
     /// Get current LOB read length.
     #[getter]
     fn lob_read_length(&self, py: Python<'_>) -> PyResult<u32> {
-        let connection = self.session.connection()?;
+        let connection = self.session.connection().map_err(PyHdbError::from)?;
         Ok(blocking(py, connection.lob_read_length())?)
     }
 
@@ -266,7 +273,7 @@ impl PyConnection {
     #[setter]
     fn set_lob_read_length(&self, py: Python<'_>, value: u32) -> PyResult<()> {
         validate_positive_u32(value, "lob_read_length")?;
-        let connection = self.session.connection()?;
+        let connection = self.session.connection().map_err(PyHdbError::from)?;
         blocking(py, connection.set_lob_read_length(value))?;
         Ok(())
     }
@@ -274,7 +281,7 @@ impl PyConnection {
     /// Get current LOB write length.
     #[getter]
     fn lob_write_length(&self, py: Python<'_>) -> PyResult<u32> {
-        let connection = self.session.connection()?;
+        let connection = self.session.connection().map_err(PyHdbError::from)?;
         Ok(blocking(py, connection.lob_write_length())?)
     }
 
@@ -289,7 +296,7 @@ impl PyConnection {
     #[setter]
     fn set_lob_write_length(&self, py: Python<'_>, value: u32) -> PyResult<()> {
         validate_positive_u32(value, "lob_write_length")?;
-        let connection = self.session.connection()?;
+        let connection = self.session.connection().map_err(PyHdbError::from)?;
         blocking(py, connection.set_lob_write_length(value))?;
         Ok(())
     }
@@ -309,7 +316,7 @@ impl PyConnection {
     ///     conn.set_application(`OrderProcessingService`)
     ///     ```
     fn set_application(&self, py: Python<'_>, name: &str) -> PyResult<()> {
-        let connection = self.session.connection()?;
+        let connection = self.session.connection().map_err(PyHdbError::from)?;
         blocking(py, connection.set_application(name))?;
         Ok(())
     }
@@ -330,7 +337,7 @@ impl PyConnection {
     ///     conn.set_application_user("alice@company.com")
     ///     ```
     fn set_application_user(&self, py: Python<'_>, user: &str) -> PyResult<()> {
-        let connection = self.session.connection()?;
+        let connection = self.session.connection().map_err(PyHdbError::from)?;
         blocking(py, connection.set_application_user(user))?;
         Ok(())
     }
@@ -348,7 +355,7 @@ impl PyConnection {
     ///     conn.set_application_version("2.3.1")
     ///     ```
     fn set_application_version(&self, py: Python<'_>, version: &str) -> PyResult<()> {
-        let connection = self.session.connection()?;
+        let connection = self.session.connection().map_err(PyHdbError::from)?;
         blocking(py, connection.set_application_version(version))?;
         Ok(())
     }
@@ -366,7 +373,7 @@ impl PyConnection {
     ///     conn.set_application_source("orders/process.py:42")
     ///     ```
     fn set_application_source(&self, py: Python<'_>, source: &str) -> PyResult<()> {
-        let connection = self.session.connection()?;
+        let connection = self.session.connection().map_err(PyHdbError::from)?;
         blocking(py, connection.set_application_source(source))?;
         Ok(())
     }
@@ -388,7 +395,7 @@ impl PyConnection {
     ///     print(f"Application: {info.get('APPLICATION')}")
     ///     ```
     fn client_info(&self, py: Python<'_>) -> PyResult<HashMap<String, String>> {
-        let connection = self.session.connection()?;
+        let connection = self.session.connection().map_err(PyHdbError::from)?;
         Ok(blocking(py, connection.client_info())?
             .into_iter()
             .collect())
@@ -409,7 +416,7 @@ impl PyConnection {
     ///     print(f"Connected with ID: {conn_id}")
     ///     ```
     fn connection_id(&self, py: Python<'_>) -> PyResult<u32> {
-        let connection = self.session.connection()?;
+        let connection = self.session.connection().map_err(PyHdbError::from)?;
         Ok(blocking(py, connection.id())?)
     }
 
@@ -428,7 +435,7 @@ impl PyConnection {
     ///     print(f"Server memory: {memory / 1024 / 1024:.2f} MB")
     ///     ```
     fn server_memory_usage(&self, py: Python<'_>) -> PyResult<u64> {
-        let connection = self.session.connection()?;
+        let connection = self.session.connection().map_err(PyHdbError::from)?;
         Ok(blocking(py, session::server_memory_usage(&connection))?)
     }
 
@@ -450,7 +457,7 @@ impl PyConnection {
     ///     print(f"Server processing time: {proc_time} microseconds")
     ///     ```
     fn server_processing_time(&self, py: Python<'_>) -> PyResult<u64> {
-        let connection = self.session.connection()?;
+        let connection = self.session.connection().map_err(PyHdbError::from)?;
         Ok(blocking(py, session::server_processing_time(&connection))?)
     }
 
@@ -475,7 +482,7 @@ impl PyConnection {
     ///     print(f"Request compression: {stats.request_compression_ratio:.1%}")
     ///     ```
     fn statistics(&self, py: Python<'_>) -> PyResult<PyConnectionStatistics> {
-        let connection = self.session.connection()?;
+        let connection = self.session.connection().map_err(PyHdbError::from)?;
         Ok(blocking(py, connection.statistics())?.into())
     }
 
@@ -494,7 +501,7 @@ impl PyConnection {
     ///     print(f"Queries executed: {stats.call_count}")
     ///     ```
     fn reset_statistics(&self, py: Python<'_>) -> PyResult<()> {
-        let connection = self.session.connection()?;
+        let connection = self.session.connection().map_err(PyHdbError::from)?;
         blocking(py, connection.reset_statistics())?;
         Ok(())
     }
@@ -533,13 +540,14 @@ impl PyConnection {
         parameters: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyRecordBatchReader> {
         let row = parameters.map(ParameterRow::from_python).transpose()?;
-        let executed = blocking(py, self.session.execute(sql, row))??;
-        let Some(result_set) = executed.outcome.into_result_set()? else {
+        let executed = blocking(py, self.session.execute(sql, row))?.map_err(PyHdbError::from)?;
+        let Some(result_set) = single_result_set(executed.outcome)? else {
             return Ok(PyRecordBatchReader::empty());
         };
         let slot = self
             .session
-            .open_result(OpenResult::rows(result_set, executed.statement))?;
+            .open_result(OpenResult::rows(result_set, executed.statement))
+            .map_err(PyHdbError::from)?;
         Ok(PyRecordBatchReader::from_slot(
             Arc::new(slot),
             PyArrowConfig::reader_config(config),

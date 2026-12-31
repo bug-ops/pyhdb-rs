@@ -17,6 +17,7 @@ use std::pin::Pin;
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
+use hdbconnect_session::runtime::contain;
 use pyo3::prelude::*;
 use pyo3_async_runtimes::TaskLocals;
 use pyo3_async_runtimes::generic::{self, ContextExt, Runtime};
@@ -24,7 +25,6 @@ use pyo3_async_runtimes::tokio::get_runtime;
 use tokio::task::{JoinError, JoinHandle};
 
 use crate::error::PyHdbError;
-use crate::runtime::contain;
 
 /// Bound of the wait at exit, so that a stuck delivery cannot hang the interpreter.
 const EXIT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -160,7 +160,9 @@ where
     if IN_FLIGHT.is_closed() {
         return Err(PyHdbError::operational("interpreter is shutting down").into());
     }
-    generic::future_into_py::<Bridge, _, T>(py, async move { contain(fut).await? })
+    generic::future_into_py::<Bridge, _, T>(py, async move {
+        contain(fut).await.map_err(PyHdbError::from)?
+    })
 }
 
 #[pyfunction]

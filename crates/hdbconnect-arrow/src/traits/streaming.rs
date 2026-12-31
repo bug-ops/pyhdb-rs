@@ -4,6 +4,9 @@ use std::num::NonZeroUsize;
 
 use crate::types::hana::DecimalRounding;
 
+/// Rows per batch unless the caller says otherwise.
+pub(crate) const DEFAULT_BATCH_SIZE: NonZeroUsize = NonZeroUsize::new(65_536).unwrap();
+
 /// Configuration for batch processing.
 ///
 /// Controls memory allocation and processing behavior for batch conversion.
@@ -44,7 +47,6 @@ pub struct BatchConfig {
 
 impl Default for BatchConfig {
     fn default() -> Self {
-        const DEFAULT_BATCH_SIZE: NonZeroUsize = NonZeroUsize::new(65_536).unwrap();
         Self {
             batch_size: DEFAULT_BATCH_SIZE,
             string_capacity: 1024 * 1024, // 1MB

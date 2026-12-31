@@ -23,10 +23,11 @@ use hdbconnect_arrow::{
     ArrowTypeOptions, BatchConfig, DecimalRounding, FloatingDecimalType, TimestampUnit,
 };
 use hdbconnect_async::ConnectionConfiguration;
+use hdbconnect_session::prepared_cache::DEFAULT_CACHE_CAPACITY;
+use hdbconnect_session::stream::ReaderConfig;
 use pyo3::prelude::*;
 
 use crate::error::PyHdbError;
-use crate::types::prepared_cache::DEFAULT_CACHE_CAPACITY;
 use crate::utils::parse_timeout_secs;
 
 /// Default batch size for Arrow conversions (65536 rows).
@@ -94,15 +95,6 @@ impl From<PyTimestampUnit> for TimestampUnit {
             PyTimestampUnit::Microsecond => Self::Microsecond,
         }
     }
-}
-
-/// Settings of one Arrow result stream.
-#[derive(Debug, Clone)]
-pub(crate) struct ReaderConfig {
-    /// Arrow types of the columns that leave a choice, applied to the schema.
-    pub(crate) types: ArrowTypeOptions,
-    /// Settings of the row to batch conversion.
-    pub(crate) batch: BatchConfig,
 }
 
 /// The `floating_decimal_scale` argument, validated while it is extracted.

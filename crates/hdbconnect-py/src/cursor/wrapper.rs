@@ -5,6 +5,13 @@
 use std::sync::Arc;
 
 use hdbconnect_async::Row;
+use hdbconnect_session::arrow_params::ArrowParameterStream;
+use hdbconnect_session::params::{ParameterBatch, ParameterRow};
+use hdbconnect_session::runtime::InRuntime;
+use hdbconnect_session::session::{
+    Executed, Ingested, OpenResult, Session, SlotHandle, no_result_set,
+};
+use hdbconnect_session::statement::{StatementOutcome, total_row_count};
 use parking_lot::Mutex;
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyTuple};
@@ -13,14 +20,10 @@ use crate::config::PyArrowConfig;
 use crate::cursor::description::ColumnDescription;
 use crate::error::PyHdbError;
 use crate::reader::PyRecordBatchReader;
-use crate::runtime::{InRuntime, blocking};
-use crate::session::{Executed, Ingested, OpenResult, Session, SlotHandle, no_result_set};
-use crate::statement::{
-    RowCounts, StatementOutcome, build_description, description_list, total_row_count,
-};
-use crate::types::arrow_params::ArrowParameterStream;
-use crate::types::hana_value_to_python;
-use crate::types::params::{ParameterBatch, ParameterRow};
+use crate::runtime::blocking;
+use crate::statement::{RowCountTuple, build_description, description_list, single_result_set};
+use crate::types::arrow_params::ingest_statement;
+use crate::types::{FromPython, hana_value_to_python};
 use crate::utils::procedure_call;
 
 /// Rows `fetchmany` and `fetchall` read before converting them, to bound peak memory.
@@ -39,7 +42,7 @@ struct CursorData {
     results: Option<Results>,
     description: Option<Vec<ColumnDescription>>,
     rowcount: i64,
-    per_row: Option<Arc<RowCounts>>,
+    per_row: Option<Arc<RowCountTuple>>,
 }
 
 impl CursorData {
@@ -94,7 +97,7 @@ impl PyCursor {
             StatementOutcome::RowCount(counts) => {
                 let mut data = self.data.lock();
                 data.rowcount = total_row_count(&counts);
-                data.per_row = per_row.map(Arc::new);
+                data.per_row = per_row.map(|counts| Arc::new(counts.into()));
                 drop(data);
                 return Ok(());
             }
@@ -105,7 +108,7 @@ impl PyCursor {
         if description.is_none() {
             return Ok(());
         }
-        let slot = Arc::new(self.session.open_result(open)?);
+        let slot = Arc::new(self.session.open_result(open).map_err(PyHdbError::from)?);
         let data = CursorData {
             results: Some(Results {
                 slot,
@@ -121,14 +124,15 @@ impl PyCursor {
     }
 
     fn run(&self, py: Python<'_>, sql: &str, parameters: Option<ParameterRow>) -> PyResult<()> {
-        let executed = blocking(py, self.session.execute(sql, parameters))??;
+        let executed =
+            blocking(py, self.session.execute(sql, parameters))?.map_err(PyHdbError::from)?;
         self.apply(executed)?;
         Ok(())
     }
 
     fn results(&self) -> Result<Results, PyHdbError> {
         self.session.ensure_open()?;
-        self.data.lock().results.clone().ok_or_else(no_result_set)
+        Ok(self.data.lock().results.clone().ok_or_else(no_result_set)?)
     }
 
     /// Read rows with the GIL released, converting and freeing them chunk by chunk.
@@ -137,7 +141,8 @@ impl PyCursor {
         let mut tuples = Vec::new();
         loop {
             let wanted = (limit - tuples.len()).min(CONVERSION_CHUNK);
-            let rows: InRuntime<Vec<Row>> = py.detach(|| slot.fetch(wanted))?;
+            let rows: InRuntime<Vec<Row>> =
+                py.detach(|| slot.fetch(wanted)).map_err(PyHdbError::from)?;
             for row in rows.iter() {
                 tuples.push(row_to_python(py, row)?);
             }
@@ -214,7 +219,8 @@ impl PyCursor {
             return self.run(py, sql, None);
         };
         let batch = ParameterBatch::from_python(sequence)?;
-        let executed = blocking(py, self.session.execute_batch(sql, batch))??;
+        let executed =
+            blocking(py, self.session.execute_batch(sql, batch))?.map_err(PyHdbError::from)?;
         self.apply(executed)?;
         Ok(())
     }
@@ -254,11 +260,13 @@ impl PyCursor {
     ) -> PyResult<()> {
         self.reset();
         let stream = ArrowParameterStream::from_python(data)?;
+        let statement = ingest_statement(sql)?;
         let Ingested { rowcount, per_row } =
-            blocking(py, self.session.execute_arrow_batches(sql, stream))??;
+            blocking(py, self.session.execute_arrow_batches(statement, stream))?
+                .map_err(PyHdbError::from)?;
         let mut data = self.data.lock();
         data.rowcount = rowcount;
-        data.per_row = per_row.map(Arc::new);
+        data.per_row = per_row.map(|counts| Arc::new(counts.into()));
         drop(data);
         Ok(())
     }
@@ -319,7 +327,7 @@ impl PyCursor {
     ///     third_results = cursor.fetchall()
     /// ```
     fn nextset(&self, py: Python<'_>) -> PyResult<bool> {
-        self.session.ensure_open()?;
+        self.session.ensure_open().map_err(PyHdbError::from)?;
         let Some(results) = self.data.lock().results.clone() else {
             return Ok(false);
         };
@@ -331,7 +339,8 @@ impl PyCursor {
                 open.advance();
                 open.current().map(build_description)
             })
-        })?;
+        });
+        let description = description.map_err(PyHdbError::from)?;
         let more = description.is_some();
         let mut data = self.data.lock();
         data.description = description;
@@ -345,9 +354,9 @@ impl PyCursor {
     fn fetchone<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyTuple>>> {
         let slot = self.results()?.slot;
         if let Some(row) = slot.buffered_row() {
-            return row_to_python(py, &*row?).map(Some);
+            return row_to_python(py, &*row.map_err(PyHdbError::from)?).map(Some);
         }
-        let row = py.detach(|| slot.fetch_one())?;
+        let row = py.detach(|| slot.fetch_one()).map_err(PyHdbError::from)?;
         row.as_ref().map(|row| row_to_python(py, row)).transpose()
     }
 
@@ -448,16 +457,17 @@ impl PyCursor {
         let row = parameters.map(ParameterRow::from_python).transpose()?;
         let Executed {
             outcome, statement, ..
-        } = blocking(py, self.session.execute(sql, row))??;
+        } = blocking(py, self.session.execute(sql, row))?.map_err(PyHdbError::from)?;
         if let StatementOutcome::RowCount(counts) = &outcome {
             self.data.lock().rowcount = total_row_count(counts);
         }
-        let Some(result_set) = outcome.into_result_set()? else {
+        let Some(result_set) = single_result_set(outcome)? else {
             return Ok(PyRecordBatchReader::empty());
         };
         let slot = self
             .session
-            .open_result(OpenResult::rows(result_set, statement))?;
+            .open_result(OpenResult::rows(result_set, statement))
+            .map_err(PyHdbError::from)?;
         Ok(PyRecordBatchReader::from_slot(
             Arc::new(slot),
             PyArrowConfig::reader_config(config),

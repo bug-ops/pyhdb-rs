@@ -36,8 +36,4 @@ mod session_source;
 pub(crate) use bridge::{future_into_py, register_exit_hook};
 pub use connection::AsyncPyConnection;
 pub use cursor::AsyncPyCursor;
-pub use pool::{
-    AcquireGuard, HanaConnectionManager, PooledConnection, PyConnectionPool,
-    PyConnectionPoolBuilder,
-};
-pub(crate) use session_source::{Revocation, SessionRef};
+pub use pool::{AcquireGuard, PooledConnection, PyConnectionPool, PyConnectionPoolBuilder};

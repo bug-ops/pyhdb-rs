@@ -30,7 +30,6 @@
 //! ```
 
 use pyo3::prelude::*;
-use rustls::crypto::aws_lc_rs;
 
 pub mod config;
 mod connect_spec;
@@ -40,15 +39,8 @@ pub mod connection_statistics;
 pub mod cursor;
 pub mod cursor_holdability;
 pub mod error;
-/// Entry point of the URL fuzz target; not part of the public API.
-#[doc(hidden)]
-pub fn fuzz_connection_url(url: &str) {
-    // Stops before `build`, which would read the files the URL names.
-    let _builder = connect_spec::ConnectSpecBuilder::from_url(url);
-}
 pub mod reader;
-pub mod runtime;
-mod session;
+mod runtime;
 mod statement;
 pub mod tls;
 pub mod types;
@@ -126,11 +118,7 @@ fn connect(
 #[pymodule(gil_used = false)]
 #[pyo3(name = "_core")]
 fn pyhdb_rs_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    // rustls 0.23 requires an explicit CryptoProvider; hdbconnect_impl uses default-features=false
-    // so no provider is auto-registered. install_default() is idempotent (returns Err if already
-    // set).
-    let _ = aws_lc_rs::default_provider().install_default();
-    runtime::silence_contained_panics();
+    hdbconnect_session::init();
 
     // DB-API 2.0 module globals
     m.add("apilevel", APILEVEL)?;

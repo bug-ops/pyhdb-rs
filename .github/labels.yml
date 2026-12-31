@@ -52,6 +52,10 @@
   color: "3572A5"
   description: "Python code changes"
 
+- name: typescript
+  color: "3178c6"
+  description: "TypeScript and Node.js package changes"
+
 - name: arrow
   color: "e99695"
   description: "Apache Arrow integration"

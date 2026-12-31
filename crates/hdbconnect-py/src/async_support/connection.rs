@@ -7,13 +7,15 @@
 
 use std::sync::Arc;
 
+use hdbconnect_session::pool::SessionSource;
+use hdbconnect_session::session::Session;
 use pyo3::prelude::*;
 
 use super::cursor::AsyncPyCursor;
 use super::future_into_py;
-use super::session_source::SessionSource;
+use super::session_source::PySessionSource;
 use crate::config::PyArrowConfig;
-use crate::session::Session;
+use crate::error::PyHdbError;
 
 /// Async Python Connection class.
 ///
@@ -32,7 +34,7 @@ use crate::session::Session;
 #[pyclass(name = "AsyncConnection", module = "pyhdb_rs._core")]
 pub struct AsyncPyConnection {
     session: Arc<Session>,
-    source: SessionSource,
+    source: PySessionSource,
 }
 
 impl std::fmt::Debug for AsyncPyConnection {
@@ -46,7 +48,7 @@ impl std::fmt::Debug for AsyncPyConnection {
 impl AsyncPyConnection {
     pub(crate) fn new(session: Arc<Session>) -> Self {
         Self {
-            source: SessionSource::Direct(Arc::clone(&session)),
+            source: PySessionSource::from(SessionSource::Direct(Arc::clone(&session))),
             session,
         }
     }
@@ -87,7 +89,10 @@ impl AsyncPyConnection {
 
     #[setter]
     fn set_autocommit(&self, value: bool) -> PyResult<()> {
-        Ok(self.session.set_autocommit(value)?)
+        Ok(self
+            .session
+            .set_autocommit(value)
+            .map_err(PyHdbError::from)?)
     }
 
     fn commit<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {

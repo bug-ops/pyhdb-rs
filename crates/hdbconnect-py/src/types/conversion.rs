@@ -1,12 +1,12 @@
 //! Conversion between Python and HANA types.
 
 use hdbconnect_arrow::HanaDate;
+use hdbconnect_session::temporal::{DayTicks, NANOS_PER_TICK, ORDINAL_OF_EPOCH, civil_date};
 use pyo3::PyTypeInfo;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBytes, PyDate, PyDateTime, PyTime, PyType};
 
-use super::temporal::{DayTicks, NANOS_PER_TICK, ORDINAL_OF_EPOCH, civil_date};
 use crate::error::PyHdbError;
 
 /// The `decimal.Decimal` class, which `PyO3` has no type of its own for.

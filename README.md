@@ -95,6 +95,7 @@ Now ask Claude: *"Show me the top 10 customers by revenue from VBAK/VBAP"* — i
 | Package | Use Case | Install |
 |---------|----------|---------|
 | [**pyhdb_rs**](python/README.md) | Python analytics, ETL pipelines, ML feature extraction | `pip install pyhdb_rs` |
+| [**pyhdb-rs for Node.js**](node/README.md) | TypeScript and JavaScript, Arrow results for Polars | not published yet, build from source |
 | [**hdbconnect-mcp**](crates/hdbconnect-mcp/README.md) | AI assistants, natural language queries, schema exploration | `cargo install hdbconnect-mcp` |
 | [**hdbconnect-arrow**](crates/hdbconnect-arrow/README.md) | Rust applications, custom Arrow integrations | `cargo add hdbconnect-arrow` |
 
@@ -224,6 +225,7 @@ flowchart TB
 ## Requirements
 
 - **Python** 3.12 to 3.15, plus free-threaded 3.14t and 3.15t (for pyhdb_rs; 3.13t is not supported, see the [wheel matrix](python/README.md#supported-python-versions))
+- **Node.js** 24 or later (for the Node.js package)
 - **Rust** 1.100+ (for building from source or MCP server)
 
 ## Resources
@@ -232,6 +234,7 @@ flowchart TB
 |----------|------|
 | Python API | [python/README.md](python/README.md) |
 | MCP Server | [crates/hdbconnect-mcp/README.md](crates/hdbconnect-mcp/README.md) |
+| Node.js package | [node/README.md](node/README.md) |
 | Arrow Integration | [crates/hdbconnect-arrow/README.md](crates/hdbconnect-arrow/README.md) |
 | Upgrading to 0.8.0 | [Python](python/README.md#upgrading-to-080), [MCP server](crates/hdbconnect-mcp/README.md#upgrading-to-08), [Arrow crate](crates/hdbconnect-arrow/README.md#upgrading-to-08) |
 | Upgrading to 0.7.0 | [Python](python/README.md#upgrading-to-070), [MCP server](crates/hdbconnect-mcp/README.md#upgrading-to-07), [Arrow crate](crates/hdbconnect-arrow/README.md#upgrading-to-07) |

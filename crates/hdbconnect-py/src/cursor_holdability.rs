@@ -4,6 +4,7 @@
 //! This is important for applications that need to maintain open cursors across transaction
 //! boundaries, especially when using pooled connections.
 
+use hdbconnect_session::connect_spec::Holdability;
 use pyo3::prelude::*;
 
 /// Controls result set behavior across transaction boundaries.
@@ -49,17 +50,20 @@ pub enum PyCursorHoldability {
     CommitAndRollback = 3,
 }
 
-impl From<PyCursorHoldability> for hdbconnect_async::CursorHoldability {
-    #[expect(clippy::use_self, reason = "names both enums explicitly")]
+impl From<PyCursorHoldability> for Holdability {
     fn from(value: PyCursorHoldability) -> Self {
         match value {
-            PyCursorHoldability::None => hdbconnect_async::CursorHoldability::None,
-            PyCursorHoldability::Commit => hdbconnect_async::CursorHoldability::Commit,
-            PyCursorHoldability::Rollback => hdbconnect_async::CursorHoldability::Rollback,
-            PyCursorHoldability::CommitAndRollback => {
-                hdbconnect_async::CursorHoldability::CommitAndRollback
-            }
+            PyCursorHoldability::None => Self::None,
+            PyCursorHoldability::Commit => Self::Commit,
+            PyCursorHoldability::Rollback => Self::Rollback,
+            PyCursorHoldability::CommitAndRollback => Self::CommitAndRollback,
         }
+    }
+}
+
+impl From<PyCursorHoldability> for hdbconnect_async::CursorHoldability {
+    fn from(value: PyCursorHoldability) -> Self {
+        Holdability::from(value).into()
     }
 }
 

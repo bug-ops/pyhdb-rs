@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 hdbconnect-mcp = { path = "../crates/hdbconnect-mcp", features = ["fuzzing"] }
-hdbconnect-py = { path = "../crates/hdbconnect-py" }
+hdbconnect-session = { path = "../crates/hdbconnect-session" }
 libfuzzer-sys = "0.4"
 
 [[bin]]

@@ -1,4 +1,4 @@
-//! Connection pool using [`deadpool`].
+//! Python connection pool over [`hdbconnect_session::pool`].
 //!
 //! Provides an async connection pool for SAP HANA with configurable size limits
 //! and TLS support.
@@ -38,115 +38,33 @@
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use deadpool::managed::{Manager, Metrics, Object, PoolError, RecycleError, RecycleResult};
-use hdbconnect_async::{Connection, ConnectionConfiguration};
+use hdbconnect_session::connect_spec::ConnectSpecBuilder;
+use hdbconnect_session::pool::{
+    AcquireError, DEFAULT_CONNECTION_TIMEOUT, DEFAULT_MAX_SIZE, Pool, PooledSlot, SessionSource,
+    acquire, lend, new_pool, release,
+};
 use parking_lot::Mutex;
 use pyo3::prelude::*;
 
 use super::cursor::AsyncPyCursor;
 use super::future_into_py;
-use super::session_source::{Lease, PooledSlot, SessionSource, release};
+use super::session_source::PySessionSource;
 use crate::config::{PyArrowConfig, PyConnectionConfig};
-use crate::connect_spec::{ConnectSpec, ConnectSpecBuilder};
+use crate::connect_spec::{apply_config, build_spec};
 use crate::error::PyHdbError;
-use crate::session::Session;
 use crate::tls::PyTlsConfig;
-use crate::utils::VALIDATION_QUERY;
 
-const DEFAULT_MAX_SIZE: NonZeroUsize = NonZeroUsize::new(10).unwrap();
-const DEFAULT_CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// A pooled session and the state it is reset to.
-#[derive(Debug)]
-pub struct PooledSession {
-    session: Arc<Session>,
-    schema: String,
-    client_info_changed: AtomicBool,
-}
-
-impl PooledSession {
-    pub(crate) const fn session(&self) -> &Arc<Session> {
-        &self.session
-    }
-
-    pub(crate) fn mark_client_info_changed(&self) {
-        self.client_info_changed.store(true, Ordering::SeqCst);
+fn acquire_error(error: AcquireError) -> PyHdbError {
+    match error {
+        AcquireError::TimedOut(timeout) => PyHdbError::operational(format!(
+            "timed out after {}s acquiring a pooled connection",
+            timeout.as_secs()
+        )),
+        AcquireError::Failed(error) => error.into(),
     }
 }
-
-/// A connection object of the pool.
-pub type PooledObject = Object<HanaConnectionManager>;
-
-/// Creates and resets the connections of a pool.
-#[derive(Debug)]
-pub struct HanaConnectionManager {
-    spec: ConnectSpec,
-}
-
-async fn current_schema(connection: &Connection) -> Result<String, PyHdbError> {
-    let result_set = connection.query("SELECT CURRENT_SCHEMA FROM DUMMY").await?;
-    Ok(result_set.try_into::<String>().await?)
-}
-
-fn set_schema_statement(schema: &str) -> String {
-    format!("SET SCHEMA \"{}\"", schema.replace('"', "\"\""))
-}
-
-/// Undo what the previous borrower may have left behind.
-async fn reset(pooled: &PooledSession, config: &ConnectionConfiguration) -> Result<(), PyHdbError> {
-    let connection = pooled.session.connection()?;
-    // First, so that the reset itself does not run under a borrower's read timeout.
-    connection.set_read_timeout(config.read_timeout()).await?;
-    connection.set_fetch_size(config.fetch_size()).await;
-    connection
-        .set_lob_read_length(config.lob_read_length())
-        .await;
-    connection
-        .set_lob_write_length(config.lob_write_length())
-        .await;
-    connection.rollback().await?;
-    connection.set_auto_commit(true).await;
-    connection
-        .statement(set_schema_statement(&pooled.schema))
-        .await?;
-    pooled.session.reset_schema_state();
-    connection.query(VALIDATION_QUERY).await?;
-    Ok(())
-}
-
-impl Manager for HanaConnectionManager {
-    type Type = PooledSession;
-    type Error = PyHdbError;
-
-    async fn create(&self) -> Result<Self::Type, Self::Error> {
-        let session = self.spec.connect().await?;
-        let schema = current_schema(&*session.connection()?).await?;
-        Ok(PooledSession {
-            session,
-            schema,
-            client_info_changed: AtomicBool::new(false),
-        })
-    }
-
-    async fn recycle(
-        &self,
-        pooled: &mut Self::Type,
-        _metrics: &Metrics,
-    ) -> RecycleResult<Self::Error> {
-        if pooled.client_info_changed.load(Ordering::SeqCst) {
-            return Err(RecycleError::message("client info was changed"));
-        }
-        reset(pooled, self.spec.config())
-            .await
-            .map_err(RecycleError::Backend)
-    }
-}
-
-/// The pool type behind `ConnectionPool`.
-pub type Pool = deadpool::managed::Pool<HanaConnectionManager>;
 
 /// Async context manager returned by `ConnectionPool.acquire()`.
 ///
@@ -173,21 +91,8 @@ impl AcquireGuard {
         let shared = Arc::clone(&self.shared);
         let timeout = self.connection_timeout;
         future_into_py(py, async move {
-            // deadpool's per-phase timeouts do not add up to a bound on the whole call.
-            let object = tokio::time::timeout(timeout, Box::pin(pool.get()))
-                .await
-                .map_err(|_| {
-                    PyHdbError::operational(format!(
-                        "timed out after {}s acquiring a pooled connection",
-                        timeout.as_secs()
-                    ))
-                })?
-                .map_err(|e| match e {
-                    PoolError::Backend(e) => e,
-                    other => PyHdbError::operational(other.to_string()),
-                })?;
-            release(&shared);
-            *shared.lock() = Some(Lease::new(object));
+            let object = acquire(&pool, timeout).await.map_err(acquire_error)?;
+            lend(&shared, object);
             Ok(PooledConnection::new(shared))
         })
     }
@@ -521,7 +426,7 @@ impl PyConnectionPoolBuilder {
             .url
             .as_deref()
             .ok_or_else(|| PyHdbError::interface("url not set - call .url() before .build()"))?;
-        let mut spec = ConnectSpecBuilder::from_url(url)?;
+        let mut spec = ConnectSpecBuilder::from_url(url).map_err(PyHdbError::from)?;
 
         if let Some(tls) = &self.tls_config {
             spec.tls = Some(tls.mode.clone());
@@ -529,14 +434,11 @@ impl PyConnectionPoolBuilder {
         if let Some(group) = &self.network_group {
             spec.network_group = Some(group.clone());
         }
-        spec.config.clone_from(&self.config);
+        if let Some(config) = &self.config {
+            apply_config(&mut spec, config);
+        }
 
-        let pool = Pool::builder(HanaConnectionManager {
-            spec: spec.build()?,
-        })
-        .max_size(self.max_size.get())
-        .build()
-        .map_err(|e| PyHdbError::operational(e.to_string()))?;
+        let pool = new_pool(build_spec(&spec)?, self.max_size).map_err(PyHdbError::from)?;
 
         Ok(PyConnectionPool {
             pool,
@@ -588,13 +490,13 @@ impl PoolStatus {
 #[pyclass(name = "PooledConnection", module = "pyhdb_rs._core")]
 pub struct PooledConnection {
     slot: PooledSlot,
-    source: SessionSource,
+    source: PySessionSource,
 }
 
 impl PooledConnection {
     fn new(slot: PooledSlot) -> Self {
         Self {
-            source: SessionSource::Pooled(Arc::clone(&slot)),
+            source: PySessionSource::from(SessionSource::Pooled(Arc::clone(&slot))),
             slot,
         }
     }
@@ -977,8 +879,9 @@ impl PooledConnection {
 
 #[cfg(test)]
 mod tests {
+    use hdbconnect_session::tls::TlsMode;
+
     use super::*;
-    use crate::tls::TlsMode;
 
     #[test]
     fn test_pool_status_repr() {
@@ -1094,10 +997,5 @@ mod tests {
     fn connection_timeout_zero_is_rejected() {
         assert!(acquisition_timeout(0).is_err());
         assert_eq!(acquisition_timeout(1).unwrap(), Duration::from_secs(1));
-    }
-
-    #[test]
-    fn schema_name_is_quoted() {
-        assert_eq!(set_schema_statement("A\"B"), "SET SCHEMA \"A\"\"B\"");
     }
 }

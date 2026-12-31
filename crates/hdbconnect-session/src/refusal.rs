@@ -4,7 +4,7 @@ use hdbconnect_arrow::DecimalBindError;
 
 /// A refusal to bind a value to a parameter.
 ///
-/// The message of each variant reaches Python unchanged as the text of a `DataError`; it
+/// The message of each variant reaches the caller unchanged as the text of a `DataError`; it
 /// never quotes the refused value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum BindRefusal {
@@ -20,6 +20,10 @@ pub enum BindRefusal {
     /// Text whose number overflows the floating-point parameter.
     #[error("number is out of range for the floating-point parameter")]
     FloatOutOfRange,
+    /// A number with more digits than the `DECIMAL` parameter holds, under
+    /// [`Precision::Refuse`](crate::params::Precision::Refuse).
+    #[error("number cannot be stored exactly in the DECIMAL parameter")]
+    InexactDecimal,
     /// The `DECIMAL` parameter rejects the number, see [`DecimalBindError`].
     #[error(transparent)]
     Decimal(#[from] DecimalBindError),
@@ -29,6 +33,18 @@ pub enum BindRefusal {
     /// An Arrow `Date64` value that is not a whole number of days.
     #[error("DATE value is not at midnight")]
     DateNotMidnight,
+    /// A datetime with a time of day, bound to `DATE` under
+    /// [`Precision::Refuse`](crate::params::Precision::Refuse).
+    #[error("DATE cannot hold a time of day; pass a 'YYYY-MM-DD' string")]
+    TimeOfDayInDate,
+    /// A datetime bound to `TIME` under [`Precision::Refuse`](crate::params::Precision::Refuse):
+    /// its date would be dropped.
+    #[error("a date and time cannot be bound to TIME; pass an 'HH:MM:SS' string")]
+    DateInTime,
+    /// A datetime with a fraction of a second, bound to `SECONDDATE` under
+    /// [`Precision::Refuse`](crate::params::Precision::Refuse).
+    #[error("SECONDDATE cannot hold a fraction of a second; pass a 'YYYY-MM-DD HH:MM:SS' string")]
+    FractionInSecondDate,
     /// An Arrow time with a sub-second part, which HANA `TIME` cannot hold.
     #[error("TIME has second precision")]
     TimeNotWholeSeconds,
@@ -67,6 +83,10 @@ mod tests {
             (
                 BindRefusal::InexactReal,
                 "number cannot be stored exactly in a REAL parameter",
+            ),
+            (
+                BindRefusal::InexactDecimal,
+                "number cannot be stored exactly in the DECIMAL parameter",
             ),
             (
                 BindRefusal::FloatOutOfRange,
