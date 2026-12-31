@@ -16,7 +16,7 @@ async def basic_pool() -> None:
     print("Basic Connection Pool")
     print("-" * 50)
 
-    pool = ConnectionPoolBuilder().url("hdbsql://user:pass@host:30015").max_size(10).build()
+    pool = ConnectionPoolBuilder().url("hdbsqls://user:pass@host:30015").max_size(10).build()
 
     async with pool.acquire() as conn:
         reader = await conn.execute_arrow("SELECT * FROM DUMMY")
@@ -34,7 +34,7 @@ async def pool_with_tls() -> None:
 
     pool = (
         ConnectionPoolBuilder()
-        .url("hdbsql://user:pass@host:30015")
+        .url("hdbsqls://user:pass@host:30015")
         .max_size(20)
         .tls(TlsConfig.with_system_roots())
         .build()
@@ -56,7 +56,7 @@ async def pool_with_network_group() -> None:
 
     pool = (
         ConnectionPoolBuilder()
-        .url("hdbsql://user:pass@hana-ha.example.com:30015")
+        .url("hdbsqls://user:pass@hana-ha.example.com:30015")
         .max_size(15)
         .network_group("production")
         .tls(TlsConfig.with_system_roots())
@@ -81,7 +81,7 @@ async def concurrent_queries() -> None:
 
     pool = (
         ConnectionPoolBuilder()
-        .url("hdbsql://user:pass@host:30015")
+        .url("hdbsqls://user:pass@host:30015")
         .max_size(5)
         .tls(TlsConfig.with_system_roots())
         .build()
@@ -115,7 +115,7 @@ async def pool_lifecycle() -> None:
     print("\nPool Lifecycle Management")
     print("-" * 50)
 
-    pool = ConnectionPoolBuilder().url("hdbsql://user:pass@host:30015").max_size(5).build()
+    pool = ConnectionPoolBuilder().url("hdbsqls://user:pass@host:30015").max_size(5).build()
 
     print(f"Initial pool status: {pool.status}")
 
@@ -134,7 +134,7 @@ async def pool_error_handling() -> None:
     print("\nPool Error Handling")
     print("-" * 50)
 
-    pool = ConnectionPoolBuilder().url("hdbsql://user:pass@host:30015").max_size(10).build()
+    pool = ConnectionPoolBuilder().url("hdbsqls://user:pass@host:30015").max_size(10).build()
 
     try:
         async with pool.acquire() as conn:

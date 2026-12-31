@@ -30,7 +30,7 @@
 //! from pyhdb_rs.aio import ConnectionPoolBuilder
 //!
 //! pool = (ConnectionPoolBuilder()
-//!     .url("hdbsql://user:pass@host:30015")
+//!     .url("hdbsqls://user:pass@host:30015")
 //!     .max_size(10)
 //!     .tls(TlsConfig.with_system_roots())
 //!     .build())
@@ -227,7 +227,7 @@ impl AcquireGuard {
 /// from pyhdb_rs.aio import ConnectionPoolBuilder
 ///
 /// pool = (ConnectionPoolBuilder()
-///     .url("hdbsql://user:pass@host:30015")
+///     .url("hdbsqls://user:pass@host:30015")
 ///     .max_size(10)
 ///     .build())
 ///
@@ -245,7 +245,7 @@ impl AcquireGuard {
 /// from pyhdb_rs.aio import ConnectionPoolBuilder
 ///
 /// pool = (ConnectionPoolBuilder()
-///     .url("hdbsql://user:pass@host:30015")
+///     .url("hdbsqls://user:pass@host:30015")
 ///     .max_size(10)
 ///     .tls(TlsConfig.from_directory("/etc/hana/certs"))
 ///     .build())
@@ -331,12 +331,12 @@ impl PyConnectionPool {
 ///
 /// # Minimal configuration
 /// pool = (ConnectionPoolBuilder()
-///     .url("hdbsql://user:pass@host:30015")
+///     .url("hdbsqls://user:pass@host:30015")
 ///     .build())
 ///
 /// # Full configuration
 /// pool = (ConnectionPoolBuilder()
-///     .url("hdbsql://user:pass@host:30015")
+///     .url("hdbsqls://user:pass@host:30015")
 ///     .max_size(20)
 ///     .connection_timeout(60)
 ///     .tls(TlsConfig.with_system_roots())
@@ -407,7 +407,7 @@ impl PyConnectionPoolBuilder {
     /// Set the connection URL.
     ///
     /// Args:
-    ///     url: Connection URL (`hdbsql://user:pass@host:port`)
+    ///     url: Connection URL (`hdbsqls://user:pass@host:port`)
     ///
     /// Returns:
     ///     Self for method chaining.

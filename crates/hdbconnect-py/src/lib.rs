@@ -12,7 +12,7 @@
 //! import polars as pl
 //!
 //! # Connect to HANA
-//! conn = ConnectionBuilder.from_url("hdbsql://user:pass@host:30015").build()
+//! conn = ConnectionBuilder.from_url("hdbsqls://user:pass@host:30015").build()
 //!
 //! # Execute query
 //! cursor = conn.cursor()
@@ -87,7 +87,7 @@ const PARAMSTYLE: &str = "qmark";
 /// Connect to a HANA database with optional configuration.
 ///
 /// Args:
-///     url: Connection URL (hdbsql://user:pass@host:port[/database])
+///     url: Connection URL (hdbsqls://user:pass@host:port[/database])
 ///     config: Optional connection configuration for tuning performance
 ///
 /// Returns:
@@ -100,11 +100,11 @@ const PARAMSTYLE: &str = "qmark";
 /// Example:
 /// ```python
 /// # Basic connection
-/// conn = pyhdb_rs.connect("hdbsql://user:pass@host:30015")
+/// conn = pyhdb_rs.connect("hdbsqls://user:pass@host:30015")
 ///
 /// # Connection with custom configuration
 /// config = ConnectionConfig(fetch_size=50000, read_timeout=60.0)
-/// conn = pyhdb_rs.connect("hdbsql://user:pass@host:30015", config=config)
+/// conn = pyhdb_rs.connect("hdbsqls://user:pass@host:30015", config=config)
 /// ```
 #[pyfunction]
 #[pyo3(signature = (url, *, config=None))]

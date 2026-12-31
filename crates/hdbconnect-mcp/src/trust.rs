@@ -1,16 +1,19 @@
-//! Trust anchors named in the connection URL.
+//! What the connection URL asks for, read the way the Python client reads it: the trust
+//! anchors (the named ones, or the bundled Mozilla roots for an `hdbsqls` URL that names
+//! none), flag options, and the database named by the path.
 //!
 //! The driver reads certificate files and variables as raw DER, so PEM input is converted
 //! here: all anchors are written as DER files into a private directory and the URL is
 //! pointed at it.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
 use tempfile::TempDir;
-use url::form_urlencoded;
+use url::{Url, form_urlencoded};
 
 use crate::config::Redacted;
 use crate::{ConfigError, Result};
@@ -18,6 +21,8 @@ use crate::{ConfigError, Result};
 const DIRECTORY_OPTION: &str = "tls_certificate_dir";
 const VARIABLE_OPTION: &str = "tls_certificate_env";
 const BUILTIN_ROOTS_OPTION: &str = "use_mozillas_root_certificates";
+const INSECURE_OPTION: &str = "insecure_omit_server_certificate_check";
+const DATABASE_OPTION: &str = "db";
 const PEM_CERTIFICATE: &[u8] = b"-----BEGIN CERTIFICATE-----";
 const PEM_MARKER: &[u8] = b"-----BEGIN";
 const DER_SEQUENCE: u8 = 0x30;
@@ -40,43 +45,35 @@ impl std::fmt::Debug for ConnectTarget {
 }
 
 impl ConnectTarget {
-    /// Read the certificate sources of `url`.
+    /// Read the options and certificate sources of `url`.
     pub fn new(url: &str) -> Result<Self> {
+        // A fragment would swallow the options appended below, the database among them.
+        if Url::parse(url).is_ok_and(|url| url.fragment().is_some()) {
+            return Err(ConfigError::UrlFragment.into());
+        }
         let (rest, query) = url.split_once('?').unwrap_or((url, ""));
-        let mut anchors = Vec::new();
-        let mut sources = Vec::new();
-        let mut kept = Vec::new();
-        let mut builtin_roots = false;
-        for option in query.split('&').filter(|option| !option.is_empty()) {
-            let (key, value) = form_urlencoded::parse(option.as_bytes())
-                .next()
-                .unwrap_or_default();
-            match &*key {
-                DIRECTORY_OPTION => {
-                    anchors.extend(read_directory(Path::new(&*value))?);
-                    sources.push(format!("directory {value}"));
-                }
-                VARIABLE_OPTION => {
-                    anchors.extend(read_variable(&value)?);
-                    sources.push(format!("variable {value}"));
-                }
-                other => {
-                    builtin_roots |= other == BUILTIN_ROOTS_OPTION;
-                    kept.push(option);
-                }
+        let mut query = Query::read(query)?;
+        if !query.sources.is_empty() && query.anchors.is_empty() && !query.builtin_roots {
+            return Err(ConfigError::NoCertificates(query.sources.join(", ")).into());
+        }
+        // Parsed as the driver parses it; what does not parse is left for the driver to report.
+        if let Ok(parsed) = Url::parse(rest) {
+            query.add_path_database(&parsed)?;
+            // A named source never gets the bundled roots added: it may be a private CA.
+            let trusts_nothing =
+                query.sources.is_empty() && !query.builtin_roots && !query.insecure;
+            if parsed.scheme() == "hdbsqls" && trusts_nothing {
+                query.kept.push(BUILTIN_ROOTS_OPTION.into());
             }
         }
-        if !sources.is_empty() && anchors.is_empty() && !builtin_roots {
-            return Err(ConfigError::NoCertificates(sources.join(", ")).into());
-        }
-        let base = if kept.is_empty() {
+        let base = if query.kept.is_empty() {
             rest.to_string()
         } else {
-            format!("{rest}?{}", kept.join("&"))
+            format!("{rest}?{}", query.kept.join("&"))
         };
         Ok(Self {
             base,
-            anchors,
+            anchors: query.anchors,
             directory: Mutex::new(None),
         })
     }
@@ -113,6 +110,82 @@ impl ConnectTarget {
             .map(str::to_string);
         drop(directory);
         path.ok_or_else(|| ConfigError::NonUtf8TempDir.into())
+    }
+}
+
+/// The query of a connection URL, with the certificates it names already read.
+#[derive(Default)]
+struct Query<'a> {
+    anchors: Vec<CertificateDer<'static>>,
+    sources: Vec<String>,
+    /// Options to hand on to the driver.
+    kept: Vec<Cow<'a, str>>,
+    builtin_roots: bool,
+    insecure: bool,
+    database: Option<String>,
+}
+
+impl<'a> Query<'a> {
+    fn read(query: &'a str) -> Result<Self> {
+        let mut found = Self::default();
+        for option in query.split('&').filter(|option| !option.is_empty()) {
+            let (key, value) = form_urlencoded::parse(option.as_bytes())
+                .next()
+                .unwrap_or_default();
+            match &*key {
+                DIRECTORY_OPTION => {
+                    found.anchors.extend(read_directory(Path::new(&*value))?);
+                    found.sources.push(format!("directory {value}"));
+                    continue;
+                }
+                VARIABLE_OPTION => {
+                    found.anchors.extend(read_variable(&value)?);
+                    found.sources.push(format!("variable {value}"));
+                    continue;
+                }
+                BUILTIN_ROOTS_OPTION => {
+                    require_flag(BUILTIN_ROOTS_OPTION, &value)?;
+                    found.builtin_roots = true;
+                }
+                INSECURE_OPTION => {
+                    require_flag(INSECURE_OPTION, &value)?;
+                    found.insecure = true;
+                }
+                DATABASE_OPTION if value.is_empty() => {
+                    return Err(ConfigError::EmptyDatabase.into());
+                }
+                DATABASE_OPTION => found.database = Some(value.into_owned()),
+                _ => {}
+            }
+            found.kept.push(option.into());
+        }
+        Ok(found)
+    }
+
+    /// The driver ignores the path, so a database named there is passed on as `db`.
+    fn add_path_database(&mut self, url: &Url) -> Result<()> {
+        // Not percent-decoded, as in the Python client.
+        let Some(path) = url.path().strip_prefix('/').filter(|path| !path.is_empty()) else {
+            return Ok(());
+        };
+        match &self.database {
+            Some(named) if named != path => Err(ConfigError::DatabaseConflict.into()),
+            Some(_) => Ok(()),
+            None => {
+                let encoded: String = form_urlencoded::byte_serialize(path.as_bytes()).collect();
+                self.kept
+                    .push(format!("{DATABASE_OPTION}={encoded}").into());
+                Ok(())
+            }
+        }
+    }
+}
+
+/// The driver takes a flag as set whatever its value, so `false` would be read as yes.
+fn require_flag(option: &'static str, value: &str) -> Result<()> {
+    match value {
+        "" | "true" => Ok(()),
+        _ => Err(ConfigError::FlagWithValue(option).into()),
     }
 }
 
@@ -245,6 +318,7 @@ mod tests {
         let url = target.url().unwrap();
 
         assert!(url.starts_with("hdbsqls://u:p@h:1?db=X&"), "{url}");
+        assert!(!url.contains(BUILTIN_ROOTS_OPTION), "{url}");
         let linked = usize::from(cfg!(unix));
         assert_eq!(written(&url).len(), 3 + linked);
         assert!(written(&url).contains(&DER.to_vec()));
@@ -325,10 +399,96 @@ mod tests {
     }
 
     #[test]
-    fn urls_without_certificate_sources_are_unchanged() {
+    fn a_bare_tls_url_trusts_the_builtin_roots() {
+        for (url, separator) in [
+            ("hdbsqls://u:p@h:1", '?'),
+            ("HDBSQLS://u:p@h:1/", '?'),
+            ("hdbsqls://u:p@h:1?db=X", '&'),
+        ] {
+            assert_eq!(
+                ConnectTarget::new(url).unwrap().url().unwrap(),
+                format!("{url}{separator}{BUILTIN_ROOTS_OPTION}")
+            );
+        }
+    }
+
+    #[test]
+    fn a_path_names_the_database() {
+        for (url, expected) in [
+            ("hdbsql://u:p@h:1/T1", "hdbsql://u:p@h:1/T1?db=T1"),
+            (
+                "hdbsqls://u:p@h:1/T1",
+                "hdbsqls://u:p@h:1/T1?db=T1&use_mozillas_root_certificates",
+            ),
+            (
+                "hdbsql://u:p@h:1/T1?network_group=g",
+                "hdbsql://u:p@h:1/T1?network_group=g&db=T1",
+            ),
+            ("hdbsql://u:p@h:1/T1?db=T1", "hdbsql://u:p@h:1/T1?db=T1"),
+            ("hdbsql://u:p@h:1/a%31", "hdbsql://u:p@h:1/a%31?db=a%2531"),
+            ("hdbsql://u:p@h:1/", "hdbsql://u:p@h:1/"),
+        ] {
+            assert_eq!(
+                ConnectTarget::new(url).unwrap().url().unwrap(),
+                expected,
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_contradicting_or_empty_database_is_an_error() {
+        for (url, expected) in [
+            ("hdbsql://u:p@h:1/A?db=B", "conflicts"),
+            ("hdbsql://u:p@h:1/A?db=A&db=B", "conflicts"),
+            ("hdbsql://u:p@h:1/T%31?db=T1", "conflicts"),
+            ("hdbsql://u:p@h:1?db", "needs a value"),
+            ("hdbsql://u:p@h:1/A?db=", "needs a value"),
+        ] {
+            let error = ConnectTarget::new(url).unwrap_err().to_string();
+            assert!(error.contains(expected), "{url}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_fragment_is_refused_without_quoting_the_url() {
+        for url in [
+            "hdbsql://u:Zz7secret@h:1/T1#x",
+            "hdbsql://u:Zz7secret@h:1/T1#",
+            "hdbsql://u:Zz7secret@h:1/T1?db=T1#x",
+            "hdbsqls://u:Zz7secret@h:1#x",
+            "hdbsqls://u:Zz7secret@h:1?tls_certificate_dir=/a#b",
+        ] {
+            let error = ConnectTarget::new(url).unwrap_err().to_string();
+            assert!(error.contains("fragment"), "{url}: {error}");
+            assert!(!error.contains("Zz7secret"), "{error}");
+        }
+        assert!(ConnectTarget::new("hdbsql://u:p%23@h:1/T1?network_group=%23").is_ok());
+    }
+
+    #[test]
+    fn a_flag_with_another_value_than_true_is_refused() {
+        for option in [INSECURE_OPTION, BUILTIN_ROOTS_OPTION] {
+            for value in ["false", "0", "True", "Zz7secret"] {
+                let url = format!("hdbsqls://u:p@h:1?{option}={value}");
+                let error = ConnectTarget::new(&url).unwrap_err().to_string();
+                assert!(error.contains(option), "{url}: {error}");
+                assert!(!error.contains("Zz7secret"), "{error}");
+            }
+            let url = format!("hdbsqls://u:p@h:1?{option}=true");
+            assert_eq!(ConnectTarget::new(&url).unwrap().url().unwrap(), url);
+        }
+        let encoded = "hdbsqls://u:p@h:1?insecure%5Fomit_server_certificate_check=false";
+        assert!(ConnectTarget::new(encoded).is_err());
+    }
+
+    #[test]
+    fn urls_that_need_no_default_are_unchanged() {
         for url in [
             "hdbsql://u:p@h:1",
+            "hdbsql://u:p@h:1?db=X",
             "hdbsqls://u:p@h:1?use_mozillas_root_certificates",
+            "hdbsqls://u:p@h:1?insecure_omit_server_certificate_check",
         ] {
             assert_eq!(ConnectTarget::new(url).unwrap().url().unwrap(), url);
         }

@@ -247,11 +247,14 @@ pub fn install_crypto_provider() {
 /// Create the connection pool. No connection is opened yet.
 ///
 /// Certificates named by `tls_certificate_dir` or `tls_certificate_env` may be PEM or
-/// DER; they are read now.
+/// DER; they are read now. An `hdbsqls` URL that names no certificate source trusts the
+/// bundled Mozilla roots. A path such as `/TENANT` names the database, as `db` does.
 ///
 /// # Errors
 ///
-/// [`Error::Config`] if a certificate source cannot be read or holds no certificate.
+/// [`Error::Config`] if a certificate source cannot be read or holds no certificate, a
+/// flag option has a value other than `true`, `db` is empty or contradicts the path, or
+/// the URL has a fragment.
 ///
 /// # Examples
 ///
@@ -313,9 +316,24 @@ pub async fn close_pool(pool: &Pool) {
 
 #[cfg(test)]
 mod tests {
+    use hdbconnect_async::ServerCerts;
     use rustls::NamedGroup;
 
     use super::*;
+
+    #[test]
+    fn the_driver_accepts_a_bare_tls_url() {
+        let url = ConnectTarget::new("hdbsqls://u:p@localhost:30015/T1")
+            .unwrap()
+            .url()
+            .unwrap();
+        let params = connect_params(&url).unwrap();
+        assert_eq!(
+            params.get_server_certs(),
+            Some(&vec![ServerCerts::RootCertificates])
+        );
+        assert_eq!(params.get_dbname(), Some("T1"));
+    }
 
     #[test]
     fn credentials_reach_the_driver_unencoded() {

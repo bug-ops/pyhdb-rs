@@ -24,7 +24,7 @@
 //!     .build())
 //!
 //! # From URL with TLS override
-//! conn = (ConnectionBuilder.from_url("hdbsql://user:pass@host:30015")
+//! conn = (ConnectionBuilder.from_url("hdbsqls://user:pass@host:30015")
 //!     .tls(TlsConfig.from_certificate(cert_pem))
 //!     .build())
 //! ```
@@ -68,7 +68,7 @@ macro_rules! builder_methods {
             /// If the URL scheme is `hdbsqls://`, TLS with system roots is automatically enabled.
             ///
             /// Args:
-            ///     url: Connection URL in format `hdbsql://user:pass@host:port[/database]`
+            ///     url: Connection URL in format `hdbsqls://user:pass@host:port[/database]`
             ///
             /// Returns:
             ///     A builder initialized with URL values.
@@ -79,7 +79,7 @@ macro_rules! builder_methods {
             /// Example:
             ///     ```python
             ///     # Parse URL, then override TLS
-            ///     builder = (ConnectionBuilder.from_url("hdbsql://user:pass@host:30015")
+            ///     builder = (ConnectionBuilder.from_url("hdbsqls://user:pass@host:30015")
             ///         .tls(TlsConfig.from_certificate(cert_pem)))
             ///     ```
             #[classmethod]
@@ -327,7 +327,7 @@ macro_rules! builder_methods {
 ///     .build())
 ///
 /// # From URL with TLS override
-/// conn = (ConnectionBuilder.from_url("hdbsql://user:pass@host:30015")
+/// conn = (ConnectionBuilder.from_url("hdbsqls://user:pass@host:30015")
 ///     .tls(TlsConfig.from_certificate(cert_pem))
 ///     .build())
 /// ```

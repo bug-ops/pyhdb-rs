@@ -79,12 +79,14 @@ The [changelog](https://github.com/bug-ops/pyhdb-rs/blob/main/CHANGELOG.md) list
 from pyhdb_rs import ConnectionBuilder
 import polars as pl
 
-conn = ConnectionBuilder.from_url("hdbsql://USER:PASSWORD@HOST:39017").build()
+conn = ConnectionBuilder.from_url("hdbsqls://USER:PASSWORD@HOST:39017").build()
 reader = conn.execute_arrow("SELECT * FROM SALES_ORDERS WHERE ORDER_STATUS = 'SHIPPED'")
 df = pl.DataFrame(reader)
 print(df)
 conn.close()
 ```
+
+The connection URLs in these examples use `hdbsqls://`, which encrypts the connection and trusts the bundled Mozilla roots. For your own certificate authority, see [TLS certificates](#tls-certificates).
 
 ## Usage
 
@@ -94,7 +96,7 @@ conn.close()
 from pyhdb_rs import ConnectionBuilder
 import polars as pl
 
-conn = ConnectionBuilder.from_url("hdbsql://USER:PASSWORD@HOST:39017").build()
+conn = ConnectionBuilder.from_url("hdbsqls://USER:PASSWORD@HOST:39017").build()
 reader = conn.execute_arrow(
     """SELECT PRODUCT_NAME, SUM(QUANTITY) AS TOTAL_SOLD, SUM(NET_AMOUNT) AS REVENUE
        FROM SALES_ITEMS
@@ -113,7 +115,7 @@ conn.close()
 from pyhdb_rs import ConnectionBuilder
 import pyarrow as pa
 
-conn = ConnectionBuilder.from_url("hdbsql://USER:PASSWORD@HOST:39017").build()
+conn = ConnectionBuilder.from_url("hdbsqls://USER:PASSWORD@HOST:39017").build()
 reader = conn.execute_arrow(
     """SELECT c.CUSTOMER_NAME, COUNT(o.ORDER_ID) AS ORDER_COUNT, SUM(o.TOTAL_AMOUNT) AS TOTAL_SPENT
        FROM CUSTOMERS c
@@ -140,7 +142,7 @@ import sys
 import pyarrow as pa
 from pyhdb_rs import ArrowConfig, ConnectionBuilder
 
-conn = ConnectionBuilder.from_url("hdbsql://USER:PASSWORD@HOST:39017").build()
+conn = ConnectionBuilder.from_url("hdbsqls://USER:PASSWORD@HOST:39017").build()
 reader = conn.execute_arrow(
     "SELECT ORDER_ID, ORDER_DATE, TOTAL_AMOUNT FROM SALES_ORDERS",
     config=ArrowConfig(floating_decimal_scale=10),
@@ -224,7 +226,7 @@ from pyhdb_rs.aio import ConnectionPoolBuilder
 
 pool = (
     ConnectionPoolBuilder()
-    .url("hdbsql://USER:PASSWORD@HOST:39017")
+    .url("hdbsqls://USER:PASSWORD@HOST:39017")
     .max_size(10)
     .connection_timeout(30)
     .build()
@@ -337,7 +339,7 @@ from pyhdb_rs import ConnectionBuilder
 
 orders = pl.DataFrame({"ORDER_ID": [1, 2], "ORDER_STATUS": ["NEW", "SHIPPED"]})
 
-conn = ConnectionBuilder.from_url("hdbsql://USER:PASSWORD@HOST:39017").build()
+conn = ConnectionBuilder.from_url("hdbsqls://USER:PASSWORD@HOST:39017").build()
 cursor = conn.cursor()
 cursor.executemany_arrow("INSERT INTO SALES_ORDERS (ORDER_ID, ORDER_STATUS) VALUES (?, ?)", orders)
 print(cursor.rowcount)
@@ -385,6 +387,8 @@ The same options apply to `connect()` and to the sync, async and pool builders. 
 
 ## TLS certificates
 
+An `hdbsqls://` URL without a trust option uses the bundled Mozilla roots. For your own certificate authority, add `tls_certificate_dir` or `tls_certificate_env` to the URL (see [Connection URL options](#connection-url-options)), or set a `TlsConfig` on the builder:
+
 ```python
 from pyhdb_rs import ConnectionBuilder, TlsConfig
 
@@ -427,7 +431,7 @@ from pyhdb_rs import ConnectionBuilder
 
 
 def count_rows(region: str) -> int:
-    conn = ConnectionBuilder.from_url("hdbsql://USER:PASSWORD@HOST:39017").build()
+    conn = ConnectionBuilder.from_url("hdbsqls://USER:PASSWORD@HOST:39017").build()
     try:
         cursor = conn.cursor()
         cursor.execute("SELECT COUNT(*) FROM SALES WHERE REGION = ?", [region])
@@ -498,7 +502,7 @@ The exception class follows the server error code and SQLSTATE. Exceptions belon
 from pyhdb_rs import ConnectionBuilder, DatabaseError, InterfaceError
 
 try:
-    conn = ConnectionBuilder.from_url("hdbsql://USER:PASSWORD@HOST:39017").build()
+    conn = ConnectionBuilder.from_url("hdbsqls://USER:PASSWORD@HOST:39017").build()
     cursor = conn.cursor()
     cursor.execute(
         "SELECT CUSTOMER_NAME, EMAIL FROM CUSTOMERS WHERE REGISTRATION_DATE >= ?", ["2025-01-01"]

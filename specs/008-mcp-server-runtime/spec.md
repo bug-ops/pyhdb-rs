@@ -129,7 +129,7 @@ THE SYSTEM SHALL ship a Dockerfile, Kubernetes manifests and a systemd unit that
 
 ### FR-013
 
-THE SYSTEM SHALL establish TLS to HANA, identity providers and telemetry collectors without panicking, preferring hybrid post-quantum key exchange. Sessions to HANA report application `hdbconnect-mcp` and the server version, and as application source the name of the tool that is using them.
+THE SYSTEM SHALL establish TLS to HANA, identity providers and telemetry collectors without panicking, preferring hybrid post-quantum key exchange. An `hdbsqls` HANA URL that names no trust source and does not disable verification trusts the bundled Mozilla roots, as the Python client does ([[005-python-dbapi/spec|005]]); a URL that names a source trusts only what it names. A path in the HANA URL names the database, as the `db` option does. IF the two differ, `db` is empty, the URL has a fragment, or `use_mozillas_root_certificates` or `insecure_omit_server_certificate_check` has a value other than `true` THEN THE SYSTEM SHALL refuse to start. Sessions to HANA report application `hdbconnect-mcp` and the server version, and as application source the name of the tool that is using them.
 
 **Priority**: must
 

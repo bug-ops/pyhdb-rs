@@ -70,7 +70,7 @@ async def pool_with_network_group() -> None:
 
     pool = (
         ConnectionPoolBuilder()
-        .url("hdbsql://user:pass@hana-ha.example.com:30015")
+        .url("hdbsqls://user:pass@hana-ha.example.com:30015")
         .network_group("production")
         .max_size(20)
         .tls(TlsConfig.with_system_roots())

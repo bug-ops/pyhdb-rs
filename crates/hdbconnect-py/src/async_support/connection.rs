@@ -23,7 +23,7 @@ use crate::session::Session;
 /// import polars as pl
 /// from pyhdb_rs.aio import AsyncConnectionBuilder
 ///
-/// async with await AsyncConnectionBuilder.from_url("hdbsql://...").build() as conn:
+/// async with await AsyncConnectionBuilder.from_url("hdbsqls://...").build() as conn:
 ///     reader = await conn.execute_arrow(
 ///         "SELECT PRODUCT_NAME, SUM(QUANTITY) AS TOTAL_SOLD FROM SALES_ITEMS WHERE FISCAL_YEAR = 2025 GROUP BY PRODUCT_NAME"
 ///     )

@@ -18,8 +18,8 @@ def old_vs_new_connection() -> None:
 
     # OLD STYLE (still works)
     print("Old style (v0.2.x):")
-    conn_old = pyhdb_rs.connect("hdbsql://user:pass@host:30015")
-    print("  conn = pyhdb_rs.connect('hdbsql://user:pass@host:30015')")
+    conn_old = pyhdb_rs.connect("hdbsqls://user:pass@host:30015")
+    print("  conn = pyhdb_rs.connect('hdbsqls://user:pass@host:30015')")
     conn_old.close()
 
     # NEW STYLE (recommended)
@@ -47,8 +47,8 @@ async def async_statement_cache_removal() -> None:
 
     # NEW STYLE
     print("\nNew style (v0.3.0):")
-    conn = await connect("hdbsql://user:pass@host:30015")
-    print("  conn = await connect('hdbsql://user:pass@host:30015')")
+    conn = await connect("hdbsqls://user:pass@host:30015")
+    print("  conn = await connect('hdbsqls://user:pass@host:30015')")
     print("  # statement_cache_size is always 100 (default)")
     await conn.close()
 
@@ -166,14 +166,14 @@ async def pool_builder_new() -> None:
     print("v0.3.0 builds pools with ConnectionPoolBuilder:")
     _pool_new = (
         ConnectionPoolBuilder()
-        .url("hdbsql://user:pass@host:30015")
+        .url("hdbsqls://user:pass@host:30015")
         .max_size(10)
         .tls(TlsConfig.with_system_roots())
         .network_group("production")
         .build()
     )
     print("  pool = (ConnectionPoolBuilder()")
-    print("      .url('hdbsql://user:pass@host:30015')")
+    print("      .url('hdbsqls://user:pass@host:30015')")
     print("      .max_size(10)")
     print("      .tls(TlsConfig.with_system_roots())")
     print("      .network_group('production')")

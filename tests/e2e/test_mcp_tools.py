@@ -112,6 +112,38 @@ def test_pem_trust_anchor(
         assert client.result("ping")["status"] == "ok"
 
 
+def test_bare_tls_url_verifies_against_the_builtin_roots(
+    standin_tls: Server, tmp_path: Path
+) -> None:
+    # The stand-in has a private CA, so a reply about its issuer shows that verification ran.
+    url = f"hdbsqls://user:pw@127.0.0.1:{standin_tls.port}"
+    with mcp(tmp_path, HANA_URL=url) as client:
+        reply = client.call("ping")
+    assert "UnknownIssuer" in str(reply), reply
+    assert not standin_tls.requests(MessageType.AUTHENTICATE)
+
+
+def test_a_path_in_the_url_selects_the_database(standin: Server, tmp_path: Path) -> None:
+    # The stand-in cannot redirect, so asking it for the database is all there is to observe.
+    with mcp(tmp_path, HANA_URL=f"{standin.url}/T1") as client:
+        client.call("ping")
+    assert standin.requests(MessageType.DB_CONNECT_INFO)
+
+
+def test_a_disabled_insecure_flag_stops_startup(standin_tls: Server) -> None:
+    assert BINARY is not None
+    url = (
+        f"hdbsqls://user:pw@127.0.0.1:{standin_tls.port}"
+        "?insecure_omit_server_certificate_check=false"
+    )
+    completed = subprocess.run(
+        [BINARY, "--url", url], input="", capture_output=True, text=True, timeout=30, check=False
+    )
+    assert completed.returncode != 0
+    assert "takes no value" in completed.stderr
+    assert not standin_tls.requests(MessageType.AUTHENTICATE)
+
+
 def test_empty_trust_directory_stops_startup(tmp_path: Path) -> None:
     assert BINARY is not None
     url = f"hdbsqls://user:pw@127.0.0.1:1?tls_certificate_dir={tmp_path}"

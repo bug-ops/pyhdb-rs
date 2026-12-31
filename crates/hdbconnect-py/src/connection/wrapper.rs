@@ -75,7 +75,7 @@ impl PyCacheStats {
 /// ```python
 /// import pyhdb_rs
 ///
-/// conn = pyhdb_rs.connect("hdbsql://user:pass@host:30015")
+/// conn = pyhdb_rs.connect("hdbsqls://user:pass@host:30015")
 /// cursor = conn.cursor()
 /// cursor.execute("SELECT * FROM DUMMY")
 /// result = cursor.fetchone()
@@ -113,7 +113,7 @@ impl PyConnection {
     /// Create a new connection from URL.
     ///
     /// Args:
-    ///     url: Connection URL (hdbsql://user:pass@host:port[/database])
+    ///     url: Connection URL (hdbsqls://user:pass@host:port[/database])
     ///
     /// Returns:
     ///     New connection object

@@ -30,6 +30,9 @@ Basic async usage (builder-first API)::
 
     asyncio.run(main())
 
+``hdbsqls://`` encrypts the connection and trusts the bundled Mozilla roots; for your
+own certificate authority see "TLS certificates" in the package README.
+
 Connection pooling::
 
     from pyhdb_rs import TlsConfig
@@ -37,7 +40,7 @@ Connection pooling::
     import polars as pl
 
     pool = (ConnectionPoolBuilder()
-        .url("hdbsql://user:pass@host:39017")
+        .url("hdbsqls://user:pass@host:39017")
         .max_size(20)
         .tls(TlsConfig.with_system_roots())
         .build())

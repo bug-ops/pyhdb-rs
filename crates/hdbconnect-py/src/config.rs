@@ -14,7 +14,7 @@
 //!     read_timeout=60.0,          # 60 second timeout
 //!     max_cached_statements=32,   # Statement cache size
 //! )
-//! conn = connect("hdbsql://...", config=config)
+//! conn = connect("hdbsqls://...", config=config)
 //! ```
 
 use std::time::Duration;

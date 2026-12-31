@@ -10,7 +10,7 @@
 //! from pyhdb_rs.aio import AsyncConnectionBuilder, ConnectionPoolBuilder
 //!
 //! async def main():
-//!     url = "hdbsql://user:pass@host:30015"
+//!     url = "hdbsqls://user:pass@host:30015"
 //!     async with await AsyncConnectionBuilder.from_url(url).build() as conn:
 //!         reader = await conn.execute_arrow("SELECT * FROM sales")
 //!         df = pl.DataFrame(reader)

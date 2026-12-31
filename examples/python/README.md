@@ -16,6 +16,8 @@ This directory contains comprehensive examples demonstrating the new features in
 
 ## Running the Examples
 
+The connection URLs in these examples use `hdbsqls://`, which encrypts the connection and trusts the bundled Mozilla roots. For your own certificate authority, see [TLS certificates](../../python/README.md#tls-certificates).
+
 ### Prerequisites
 
 You need Python 3.12 or later. The `all` extra includes Polars, which cannot be installed on free-threaded Python (3.14t, 3.15t).
@@ -123,7 +125,7 @@ Production-ready async connection pooling:
 from pyhdb_rs.aio import ConnectionPoolBuilder
 
 pool = (ConnectionPoolBuilder()
-    .url("hdbsql://user:pass@host:30015")
+    .url("hdbsqls://user:pass@host:30015")
     .max_size(20)
     .tls(TlsConfig.with_system_roots())
     .network_group("production")

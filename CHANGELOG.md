@@ -49,6 +49,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Requests are refused when tenancy is enabled but no tenant schema resolves, and `TenantResolver::create_schema_filter` is removed (#606)
   - `AuthState::new` applies an enabled tenant config; `AuthError::UnknownTenant` is new and `JwtClaims` cannot be built with a struct literal (#606)
 - **`pyhdb-rs`**: cancelling or timing out a `pyhdb_rs.aio` call that waits for the server closes its connection, and a pool replaces it; a call still waiting its turn at `close()` raises `OperationalError` (#606)
+- **`hdbconnect-mcp`**
+  - `use_mozillas_root_certificates` and `insecure_omit_server_certificate_check` accept no value or `true`; `=false` no longer switches them on (#620)
+  - A database in the URL path is used instead of being ignored; a contradicting or empty `db` is refused (#620)
+  - A connection URL with a fragment is refused (#620)
 
 ### Added
 
@@ -71,6 +75,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`hdbconnect-mcp`**: a bare `hdbsqls://` URL is accepted and trusts the bundled Mozilla roots, as in `pyhdb-rs` (#620)
+- **Docs**: connection URLs in Python documentation and examples use `hdbsqls://` (#620)
 - **`hdbconnect-arrow`**: `BigInt` comes from the `bigdecimal::num_bigint` re-export; the direct `num-bigint` dependency is removed (#599)
 - **Build**: updated tools, hardened systemd and Kubernetes samples (#550)
 - **`hdbconnect-mcp`**: HANA sessions report the application name and version; `rmcp` is built without default features; the README states what happens to running calls when stdio input closes (#568)
