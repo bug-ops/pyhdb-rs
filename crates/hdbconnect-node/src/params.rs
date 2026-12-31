@@ -4,7 +4,7 @@
 
 use hdbconnect_arrow::HanaDate;
 use hdbconnect_session::HanaError;
-use hdbconnect_session::params::{ParameterRow, Precision, SqlValue};
+use hdbconnect_session::params::{ParameterRow, SqlValue};
 use hdbconnect_session::temporal::DayTicks;
 use napi::bindgen_prelude::{BigInt, FromNapiValue, JsValue, Uint8Array, Unknown};
 use napi::{JsDate, JsString, ValueType};
@@ -14,14 +14,14 @@ use crate::options::MAX_SAFE_INTEGER;
 const MILLIS_PER_DAY: i64 = 86_400_000;
 const TICKS_PER_MILLI: i64 = 10_000;
 
-/// The parameter values of one execution.
+/// The parameter values of one execution, none of which may be cut off.
 pub fn row(values: Vec<Unknown<'_>>) -> Result<ParameterRow, HanaError> {
     values
         .into_iter()
         .enumerate()
         .map(|(index, value)| sql_value(value).map_err(|refusal| refusal.describe(index + 1)))
         .collect::<Result<Vec<_>, _>>()
-        .map(ParameterRow::from)
+        .map(|values| ParameterRow::from(values).refusing_loss())
 }
 
 /// Why a value cannot be a parameter.
@@ -124,11 +124,7 @@ fn datetime(millis: f64) -> Result<SqlValue, Refusal> {
     let date = HanaDate::from_days(days).ok_or(Refusal::DateRange)?;
     let time = DayTicks::new(millis.rem_euclid(MILLIS_PER_DAY) * TICKS_PER_MILLI)
         .ok_or(Refusal::DateRange)?;
-    Ok(SqlValue::DateTime {
-        date,
-        time,
-        precision: Precision::Refuse,
-    })
+    Ok(SqlValue::DateTime { date, time })
 }
 
 #[cfg(test)]
@@ -153,7 +149,7 @@ mod tests {
     fn a_date_is_read_as_utc() {
         assert_matches!(
             datetime(-1.0),
-            Ok(SqlValue::DateTime { date, time, precision: Precision::Refuse })
+            Ok(SqlValue::DateTime { date, time })
                 if date.days() == -1 && time.ticks() == 863_999_990_000
         );
         assert_matches!(datetime(f64::NAN), Err(Refusal::InvalidDate));

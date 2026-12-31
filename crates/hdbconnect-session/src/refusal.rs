@@ -20,6 +20,10 @@ pub enum BindRefusal {
     /// Text whose number overflows the floating-point parameter.
     #[error("number is out of range for the floating-point parameter")]
     FloatOutOfRange,
+    /// A number with more digits than the `DECIMAL` parameter holds, under
+    /// [`Precision::Refuse`](crate::params::Precision::Refuse).
+    #[error("number cannot be stored exactly in the DECIMAL parameter")]
+    InexactDecimal,
     /// The `DECIMAL` parameter rejects the number, see [`DecimalBindError`].
     #[error(transparent)]
     Decimal(#[from] DecimalBindError),
@@ -79,6 +83,10 @@ mod tests {
             (
                 BindRefusal::InexactReal,
                 "number cannot be stored exactly in a REAL parameter",
+            ),
+            (
+                BindRefusal::InexactDecimal,
+                "number cannot be stored exactly in the DECIMAL parameter",
             ),
             (
                 BindRefusal::FloatOutOfRange,

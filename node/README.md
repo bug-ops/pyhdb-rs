@@ -74,7 +74,7 @@ Autocommit is on by default. Calls on one connection run on the server in the or
 
 ## Parameters
 
-`null`, `boolean`, `number`, `bigint`, `string`, `Uint8Array` and `Date`, bound to `?` and copied at the time of the call. A value the column cannot hold exactly is refused. Use `bigint` for 64-bit integers beyond `Number.MAX_SAFE_INTEGER`.
+`null`, `boolean`, `number`, `bigint`, `string`, `Uint8Array` and `Date`, bound to `?` and copied at the time of the call. A value the column cannot hold exactly is refused; a number with more decimals than a `DECIMAL` column, such as `0.1 + 0.2` for two of them, must be rounded first, for example with `value.toFixed(2)`. Use `bigint` for 64-bit integers beyond `Number.MAX_SAFE_INTEGER`.
 
 A `Date` binds as UTC. It is refused where the column would cut it off: pass `'YYYY-MM-DD'` to `DATE`, `'HH:MM:SS'` to `TIME`, and `'YYYY-MM-DD HH:MM:SS'` to `SECONDDATE` if the `Date` has milliseconds.
 
@@ -92,7 +92,7 @@ console.log(pool.status); // { size, available, maxSize }
 await pool.close();
 ```
 
-`close()` on a pooled connection rolls back uncommitted work and returns the session. The next borrower gets autocommit on. Session variables set by SQL are not reset.
+`close()` on a pooled connection rolls back uncommitted work and returns the session. The next borrower gets autocommit on. Session state set by SQL statements, such as session variables, the isolation level and temporary tables, is not reset: the next borrower of the session sees it.
 
 ## Timeouts and closing
 
@@ -121,12 +121,13 @@ Every failure is a `HanaError` with `code` (`InterfaceError`, `OperationalError`
 
 Loading and computing in a frame is exact; taking values out of it is limited by the consumer library. Seen with `nodejs-polars` 0.26.2:
 
-| Column                                  | What happens                                                                   | Do this                       |
-| --------------------------------------- | ------------------------------------------------------------------------------ | ----------------------------- |
-| `Int64`                                 | `toArray`, `toRecords` lose precision above 2^53; `get` returned a wrong value | Cast to a string column first |
-| Boolean, date, time, timestamp, decimal | `Series.get` throws                                                            | Use `toArray` or `toRecords`  |
-| Decimal, binary                         | Cannot be converted to JavaScript values                                       | Cast first                    |
-| Timestamp                               | A JavaScript `Date` drops digits below a millisecond                           | Cast to a string column first |
+| Column                         | What happens                                                                   | Do this                                                          |
+| ------------------------------ | ------------------------------------------------------------------------------ | ---------------------------------------------------------------- |
+| `Int64`                        | `toArray`, `toRecords` lose precision above 2^53; `get` returned a wrong value | Cast to a string column first                                    |
+| Boolean, date, time, timestamp | `Series.get` throws                                                            | Use `toArray` or `toRecords`                                     |
+| Decimal                        | Cannot be converted to JavaScript values                                       | Cast to a string column first                                    |
+| Binary                         | Cannot be converted to JavaScript values, and cannot be cast to one that can   | Read the chunk with `apache-arrow`, which returns a `Uint8Array` |
+| Timestamp                      | A JavaScript `Date` drops digits below a millisecond                           | Cast to a string column first                                    |
 
 ## Copies
 

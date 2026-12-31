@@ -3,7 +3,7 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use arrow_array::RecordBatch;
+use arrow_array::{Array, RecordBatch};
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{ArrowError, DataType, Schema};
 use hdbconnect_arrow::SchemaMapper;
@@ -119,9 +119,27 @@ fn reject_decimal256(schema: &Schema) -> Result<(), HanaError> {
         })
 }
 
+/// At least the length of the stream of `batch`, so that it is written without growing: on macOS
+/// the regions that a growing `Vec` leaves behind stay resident.
+fn chunk_capacity(schema: &Schema, batch: Option<&RecordBatch>) -> Result<usize, ArrowError> {
+    // The message framing, and per column its description and the padding of its buffers.
+    let framing: usize = schema
+        .fields()
+        .iter()
+        .map(|field| 512 + field.name().len())
+        .sum();
+    batch
+        .into_iter()
+        .flat_map(RecordBatch::columns)
+        .try_fold(1024 + framing, |total, column| {
+            Ok(total + column.to_data().get_slice_memory_size()?)
+        })
+}
+
 /// One complete IPC stream holding `batch`, or the schema alone.
 fn encode(schema: &Schema, batch: Option<&RecordBatch>) -> Result<Vec<u8>, ArrowError> {
-    let mut writer = StreamWriter::try_new(Vec::new(), schema)?;
+    let buffer = Vec::with_capacity(chunk_capacity(schema, batch)?);
+    let mut writer = StreamWriter::try_new(buffer, schema)?;
     if let Some(batch) = batch {
         writer.write(batch)?;
     }
@@ -236,7 +254,7 @@ impl QueryResult {
 mod tests {
     use std::sync::Arc;
 
-    use arrow_array::Int32Array;
+    use arrow_array::{ArrayRef, Int32Array, StringArray};
     use arrow_ipc::reader::StreamReader;
     use arrow_schema::Field;
 
@@ -261,6 +279,27 @@ mod tests {
         let (decoded, batches) = read(&encode(&schema, None).unwrap());
         assert_eq!(decoded, schema);
         assert_eq!(batches, [] as [RecordBatch; 0]);
+    }
+
+    #[test]
+    fn a_chunk_is_written_without_growing_its_buffer() {
+        for (columns, rows) in [(1, 0), (1, 1), (10, 4096), (2000, 3)] {
+            let (fields, arrays): (Vec<_>, Vec<ArrayRef>) = (0..columns)
+                .map(|index| {
+                    let name = format!("{index:0>127}");
+                    let values = (0..rows).map(|row| (row % 2 == 0).then(|| "x".repeat(row % 40)));
+                    let array: ArrayRef = Arc::new(values.collect::<StringArray>());
+                    (Field::new(name, DataType::Utf8, true), array)
+                })
+                .unzip();
+            let schema = Arc::new(Schema::new(fields));
+            let batch = RecordBatch::try_new(Arc::clone(&schema), arrays).unwrap();
+            for batch in [Some(&batch), None] {
+                let chunk = encode(&schema, batch).unwrap();
+                let capacity = chunk_capacity(&schema, batch).unwrap();
+                assert_eq!(chunk.capacity(), capacity, "{columns} x {rows}");
+            }
+        }
     }
 
     #[test]

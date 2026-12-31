@@ -8,12 +8,13 @@ use crate::refusal::BindRefusal;
 use crate::target::{Binding, ParameterType, ValueClass};
 use crate::temporal::DayTicks;
 
-/// What a datetime does where the parameter type cannot hold it exactly.
+/// What a value does where the parameter type cannot hold it exactly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Precision {
-    /// Drop what does not fit: the time for `DATE`, the fraction for `TIME` and `SECONDDATE`.
+    /// Drop what does not fit: the time for `DATE`, the fraction for `TIME` and `SECONDDATE`,
+    /// the digits beyond the scale or precision of a `DECIMAL`.
     CutOff,
-    /// Refuse the value and name the string form to pass instead.
+    /// Refuse the value.
     Refuse,
 }
 
@@ -52,8 +53,6 @@ pub enum SqlValue {
         date: HanaDate,
         /// The time of that day.
         time: DayTicks,
-        /// What happens where the parameter type cannot hold the value exactly.
-        precision: Precision,
     },
 }
 
@@ -127,28 +126,53 @@ impl Serialize for BoundValue {
 
 /// The values of one execution, in placeholder order, as the caller gave them.
 #[derive(Debug, Clone)]
-pub struct ParameterRow(Vec<SqlValue>);
+pub struct ParameterRow {
+    values: Vec<SqlValue>,
+    precision: Precision,
+}
 
+/// A row whose values are cut to what their parameters hold, see [`Precision::CutOff`].
 impl From<Vec<SqlValue>> for ParameterRow {
     fn from(values: Vec<SqlValue>) -> Self {
-        Self(values)
+        Self {
+            values,
+            precision: Precision::CutOff,
+        }
     }
 }
 
 impl ParameterRow {
+    /// The same row, refused where a parameter cannot hold one of its values exactly, see
+    /// [`Precision::Refuse`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hdbconnect_session::params::{ParameterRow, SqlValue};
+    ///
+    /// let row = ParameterRow::from(vec![SqlValue::String("2.999".into())]).refusing_loss();
+    /// assert_eq!(row.len(), 1);
+    /// ```
+    #[must_use]
+    pub const fn refusing_loss(mut self) -> Self {
+        self.precision = Precision::Refuse;
+        self
+    }
+
     /// The row as the IN parameters of the prepared statement take it, one value each.
     ///
     /// The server splits the values of a batch by the parameters alone, so a row of another
     /// length is refused here: it would shift the values of the rows after it.
     pub(crate) fn bound_to(self, parameters: &[ParameterType]) -> Result<BoundRow, HanaError> {
-        if self.0.len() != parameters.len() {
+        if self.values.len() != parameters.len() {
             return Err(HanaError::programming(format!(
                 "statement has {} parameters but the row has {} values",
                 parameters.len(),
-                self.0.len()
+                self.values.len()
             )));
         }
-        self.0
+        let precision = self.precision;
+        self.values
             .into_iter()
             .zip(parameters)
             .enumerate()
@@ -166,7 +190,7 @@ impl ParameterRow {
                     }
                 })?;
                 binding
-                    .bind(value)
+                    .bind(value, precision)
                     .map_err(|problem| HanaError::data(format!("parameter {position}: {problem}")))
             })
             .collect::<Result<_, _>>()
@@ -175,12 +199,12 @@ impl ParameterRow {
 
     /// Number of values.
     pub const fn len(&self) -> usize {
-        self.0.len()
+        self.values.len()
     }
 
     /// Whether the row holds no value.
     pub const fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.values.is_empty()
     }
 }
 
@@ -325,7 +349,6 @@ mod tests {
         let datetime = SqlValue::DateTime {
             date: HanaDate::MIN,
             time: DayTicks::MIDNIGHT,
-            precision: Precision::CutOff,
         };
 
         assert_eq!(

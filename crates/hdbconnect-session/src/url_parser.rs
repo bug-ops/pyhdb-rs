@@ -60,7 +60,7 @@ struct UrlOptions {
 }
 
 impl UrlOptions {
-    /// Errors name the option, never its value.
+    /// Errors name a known option only, and never its value.
     fn parse(url: &url::Url) -> Result<Self, HanaError> {
         let mut options = Self::default();
         for (key, value) in url.query_pairs() {
@@ -103,7 +103,7 @@ impl UrlOptions {
                     flag()?;
                     options.no_compression = true;
                 }
-                _ => return Err(HanaError::interface(format!("unknown URL option: {key}"))),
+                _ => return Err(HanaError::interface("unknown URL option")),
             }
         }
         Ok(options)
@@ -364,12 +364,14 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unknown_option_naming_key_but_not_value() {
-        let error = ParsedConnectionUrl::parse("hdbsql://u:p@h?passwrd=topsecret")
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("passwrd"));
-        assert!(!error.contains("topsecret"));
+    fn an_unknown_option_is_refused_without_quoting_the_url() {
+        for url in [
+            "hdbsql://u:p@h?passwrd=topsecret",
+            "hdbsql://u:p@h?topsecret",
+        ] {
+            let error = ParsedConnectionUrl::parse(url).unwrap_err().to_string();
+            assert_eq!(error, "InterfaceError: unknown URL option", "{url}");
+        }
     }
 
     #[test]

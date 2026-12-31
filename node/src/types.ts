@@ -11,6 +11,7 @@ export type TlsOptions =
 export interface ConnectionOptions {
   /** A `hdbsql://` or `hdbsqls://` URL with credentials. */
   readonly url: string;
+  /** How the server is verified; without it the URL decides. */
   readonly tls?: TlsOptions;
   /** Rows per fetch from the server. */
   readonly fetchSize?: number;
@@ -72,7 +73,9 @@ export interface Connection extends AsyncDisposable {
   executeBatch(sql: string, rows: readonly (readonly ParameterValue[])[]): Promise<number>;
   /** Calls a procedure with IN parameters and returns its result sets in server order. */
   call(name: string, params?: readonly ParameterValue[], options?: QueryOptions): Promise<Result[]>;
+  /** Commits the current transaction, after the calls made before this one. */
   commit(): Promise<void>;
+  /** Rolls the current transaction back, after the calls made before this one. */
   rollback(): Promise<void>;
   /** Closes the session, or returns it to its pool; uncommitted work is not kept. */
   close(): Promise<void>;
@@ -80,13 +83,17 @@ export interface Connection extends AsyncDisposable {
 
 /** Occupancy of a {@link Pool}. */
 export interface PoolStatus {
+  /** Sessions the pool holds now, lent and idle. */
   readonly size: number;
+  /** Idle sessions ready to be lent. */
   readonly available: number;
+  /** The configured largest number of sessions. */
   readonly maxSize: number;
 }
 
 /** Sessions kept open for reuse. */
 export interface Pool {
+  /** The occupancy at the moment of reading. */
   readonly status: PoolStatus;
   /** Lends a session with autocommit on; `close()` on it returns it. */
   acquire(): Promise<Connection>;

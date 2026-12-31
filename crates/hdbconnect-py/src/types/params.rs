@@ -2,7 +2,7 @@
 
 use hdbconnect_arrow::HanaDate;
 use hdbconnect_session::HanaError;
-use hdbconnect_session::params::{ParameterBatch, ParameterRow, Precision, SqlValue};
+use hdbconnect_session::params::{ParameterBatch, ParameterRow, SqlValue};
 use hdbconnect_session::refusal::BindRefusal;
 use hdbconnect_session::temporal::{DayTicks, NANOS_PER_TICK, ORDINAL_OF_EPOCH};
 use pyo3::PyTypeInfo;
@@ -249,11 +249,7 @@ fn python_to_sql(obj: &Bound<'_, PyAny>) -> Result<SqlValue, ConversionError> {
             return Ok(SqlValue::Null);
         }
         let (date, time) = python_datetime(obj)?;
-        return Ok(SqlValue::DateTime {
-            date,
-            time,
-            precision: Precision::CutOff,
-        });
+        return Ok(SqlValue::DateTime { date, time });
     }
     if obj.is_instance(&PyDate::type_object(py))? {
         return Ok(SqlValue::Date(python_date(obj)?));

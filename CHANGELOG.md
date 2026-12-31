@@ -78,6 +78,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`hdbconnect-mcp`**: a bare `hdbsqls://` URL is accepted and trusts the bundled Mozilla roots, as in `pyhdb-rs` (#620)
 - **Docs**: connection URLs in Python documentation and examples use `hdbsqls://` (#620)
+- **`pyhdb-rs`**: the error for an unknown connection URL option no longer names the option (#579)
 - **`hdbconnect-arrow`**: `BigInt` comes from the `bigdecimal::num_bigint` re-export; the direct `num-bigint` dependency is removed (#599)
 - **Build**: updated tools, hardened systemd and Kubernetes samples (#550)
 - **`hdbconnect-mcp`**: HANA sessions report the application name and version; `rmcp` is built without default features; the README states what happens to running calls when stdio input closes (#568)
@@ -94,6 +95,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`pyhdb-rs`**: a very large batch size no longer aborts the process (#579)
 - **Release**: publishing to crates.io no longer fails on the dependency cooldown for sibling crates (#453)
 - **CI**: wheel build failures fail the CI gate; dependabot updates `uv.lock`; released archives are attested (#550)
 - **`hdbconnect-arrow`**: conversion errors name the column; string columns no longer reserve large first buffers (#550)

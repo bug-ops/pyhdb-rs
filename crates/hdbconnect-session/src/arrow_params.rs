@@ -348,11 +348,7 @@ fn timestamp(value: i64, unit: TimeUnit) -> Result<SqlValue, BindRefusal> {
     let ticks = seconds.rem_euclid(SECONDS_PER_DAY) * TICKS_PER_SECOND + nanos / NANOS_PER_TICK;
     // The ticks of a valid second and sub-second part are always within one day.
     let time = DayTicks::new(ticks).ok_or(BindRefusal::DateOutOfRange)?;
-    Ok(SqlValue::DateTime {
-        date,
-        time,
-        precision: Precision::CutOff,
-    })
+    Ok(SqlValue::DateTime { date, time })
 }
 
 /// Memory a converted value holds: the value itself and what it allocates.
@@ -662,7 +658,7 @@ fn convert_row(
                 |problem: BindRefusal| HanaError::data(problem.to_string()).in_column(&column.name);
             let value = column.layout.value(array.as_ref(), row).map_err(refused)?;
             // Converted before it is measured: the text of a float can be long.
-            let value = binding.bind(value).map_err(refused)?;
+            let value = binding.bind(value, Precision::CutOff).map_err(refused)?;
             size = size.saturating_add(held_size(&value));
             Ok(value)
         })
@@ -995,7 +991,7 @@ mod tests {
 
     #[test]
     fn numbers_reach_floating_parameters_only_exactly() {
-        let apply = |target: Target, value: SqlValue| target.apply(value);
+        let apply = |target: Target, value: SqlValue| target.apply(value, Precision::CutOff);
         assert_matches!(
             apply(Target::Double, SqlValue::Int(1 << 53)),
             Ok(BoundValue::Float(_))

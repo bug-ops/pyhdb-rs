@@ -8,6 +8,9 @@ import type { ConnectOptions, PoolOptions, QueryOptions, TlsOptions } from "./ty
 /** The keys of a type, each required to appear, so that the list cannot fall behind. */
 type Keys<T> = Readonly<Record<keyof T, true>>;
 
+/** The keys of a type that hold a number. */
+type Numbers<T> = { [Key in keyof T]-?: NonNullable<T[Key]> extends number ? Key : never }[keyof T];
+
 const CONNECT_KEYS: Keys<ConnectOptions> = {
   url: true,
   tls: true,
@@ -31,6 +34,25 @@ const QUERY_KEYS: Keys<QueryOptions> = {
   floatingDecimalScale: true,
   decimalRounding: true,
   timestampUnit: true,
+};
+
+const CONNECT_NUMBERS: Keys<Pick<ConnectOptions, Numbers<ConnectOptions>>> = {
+  fetchSize: true,
+  readTimeoutMs: true,
+  connectTimeoutMs: true,
+};
+
+const POOL_NUMBERS: Keys<Pick<PoolOptions, Numbers<PoolOptions>>> = {
+  fetchSize: true,
+  readTimeoutMs: true,
+  maxSize: true,
+  acquireTimeoutMs: true,
+};
+
+const QUERY_NUMBERS: Keys<Pick<QueryOptions, Numbers<QueryOptions>>> = {
+  batchSize: true,
+  maxLobBytes: true,
+  floatingDecimalScale: true,
 };
 
 const TLS_KEYS: { readonly [Mode in TlsOptions["mode"]]: Keys<Extract<TlsOptions, { mode: Mode }>> } = {
@@ -58,6 +80,15 @@ function keys(value: unknown, allowed: object, what: string): asserts value is o
 function oneOf(value: unknown, allowed: readonly string[], name: string): void {
   if (value !== undefined && !allowed.some((choice) => choice === value)) {
     refuse(`${name} must be one of ${allowed.join(", ")}`);
+  }
+}
+
+/** Refuses a value of another type, which the addon would describe in terms of its own types. */
+function numbers(options: object, names: object): void {
+  for (const [name, value] of Object.entries(options)) {
+    if (Object.hasOwn(names, name) && value !== undefined && typeof value !== "number") {
+      refuse(`${name} must be a number`);
+    }
   }
 }
 
@@ -100,12 +131,14 @@ function connectionOptions(options: ConnectOptions | PoolOptions): void {
 
 export function connectOptions(options: ConnectOptions): ConnectOptions {
   keys(options, CONNECT_KEYS, "connect");
+  numbers(options, CONNECT_NUMBERS);
   connectionOptions(options);
   return options;
 }
 
 export function poolOptions(options: PoolOptions): PoolOptions {
   keys(options, POOL_KEYS, "pool");
+  numbers(options, POOL_NUMBERS);
   connectionOptions(options);
   return options;
 }
@@ -113,6 +146,7 @@ export function poolOptions(options: PoolOptions): PoolOptions {
 export function queryOptions(options: QueryOptions | undefined): QueryOptions | undefined {
   if (options !== undefined) {
     keys(options, QUERY_KEYS, "query");
+    numbers(options, QUERY_NUMBERS);
     oneOf(options.decimalRounding, ["exact", "halfEven"], "decimalRounding");
     oneOf(options.timestampUnit, ["nanosecond", "microsecond"], "timestampUnit");
   }

@@ -98,12 +98,13 @@ description = "cargo-deny policy check"
 run = "cargo deny check"
 
 [tasks."audit:lockfiles"]
-description = "Audit the lockfiles that cargo deny check does not read: fuzz, examples/arrow-readme and python/uv.lock"
+description = "Audit the lockfiles that cargo deny check does not read: fuzz, examples/arrow-readme, python/uv.lock and node/package-lock.json"
 run = [
   "cargo deny --manifest-path fuzz/Cargo.toml --all-features check -D yanked advisories sources",
   # -A wildcard: the path dependency has no version, which would break on every release.
   "cargo deny --manifest-path examples/arrow-readme/Cargo.toml --all-features check -D yanked -A wildcard advisories bans sources",
   "uv audit --locked --preview-features audit-command",
+  "npm --prefix node audit --package-lock-only",
 ]
 
 [tasks."tool-drift"]
