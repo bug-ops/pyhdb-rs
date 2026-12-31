@@ -1,6 +1,7 @@
 /** Shared helpers of the offline tests: the HANA stand-in of `tests/e2e` and small utilities. */
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -25,13 +26,21 @@ export function temporaryDirectory(t) {
 
 /** Start a stand-in that lives as long as the test `t`. */
 export async function startStandin(t, { certificates } = {}) {
-  const directory = temporaryDirectory(t);
+  const directory = mkdtempSync(join(tmpdir(), "pyhdb-rs-standin-"));
   const logPath = join(directory, "requests.jsonl");
   writeFileSync(logPath, "");
   const args = [join(E2E_DIR, "hana_standin.py"), "--port", "0", "--log", logPath];
   if (certificates) args.push("--tls-cert", certificates.server, "--tls-key", certificates.key);
   const child = spawn(PYTHON, args, { stdio: ["ignore", "pipe", "inherit"] });
-  t.after(() => child.kill("SIGKILL"));
+  // One hook: Windows cannot remove the open log, and a failed hook skips the ones after it.
+  t.after(async () => {
+    if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
+      const exited = once(child, "exit");
+      child.kill("SIGKILL");
+      await exited;
+    }
+    rmSync(directory, { recursive: true, force: true, maxRetries: 5 });
+  });
   const port = await new Promise((resolve, reject) => {
     createInterface({ input: child.stdout }).once("line", (line) => {
       resolve(Number(line.split(" ")[1]));
@@ -42,7 +51,7 @@ export async function startStandin(t, { certificates } = {}) {
   const text = () => readFileSync(logPath, "utf8");
   const entries = () =>
     text()
-      .split("\n")
+      .split(/\r?\n/)
       .filter((line) => line.endsWith("}"))
       .map((line) => JSON.parse(line));
   return {
