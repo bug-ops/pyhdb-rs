@@ -47,26 +47,14 @@ impl PySessionSource {
 
     pub(crate) fn commit<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         self.run(py, move |lease| async move {
-            let connection = lease.session().connection().map_err(PyHdbError::from)?;
-            lease
-                .session()
-                .exchange(connection.commit())
-                .await
-                .map_err(PyHdbError::from)?
-                .map_err(PyHdbError::from)?;
+            lease.session().commit().await.map_err(PyHdbError::from)?;
             Ok(())
         })
     }
 
     pub(crate) fn rollback<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         self.run(py, move |lease| async move {
-            let connection = lease.session().connection().map_err(PyHdbError::from)?;
-            lease
-                .session()
-                .exchange(connection.rollback())
-                .await
-                .map_err(PyHdbError::from)?
-                .map_err(PyHdbError::from)?;
+            lease.session().rollback().await.map_err(PyHdbError::from)?;
             Ok(())
         })
     }

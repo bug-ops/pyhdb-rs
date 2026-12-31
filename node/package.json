@@ -28,7 +28,7 @@
   },
   "scripts": {
     "build": "npm run build:native && npm run build:ts",
-    "build:native": "napi build --platform --manifest-path ../crates/hdbconnect-node/Cargo.toml --output-dir native --no-js",
+    "build:native": "napi build --platform --manifest-path ../crates/hdbconnect-node/Cargo.toml --output-dir native --no-js --no-const-enum",
     "build:ts": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "lint": "biome check .",

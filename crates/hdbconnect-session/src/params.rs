@@ -8,6 +8,15 @@ use crate::refusal::BindRefusal;
 use crate::target::{Binding, ParameterType, ValueClass};
 use crate::temporal::DayTicks;
 
+/// What a datetime does where the parameter type cannot hold it exactly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Precision {
+    /// Drop what does not fit: the time for `DATE`, the fraction for `TIME` and `SECONDDATE`.
+    CutOff,
+    /// Refuse the value and name the string form to pass instead.
+    Refuse,
+}
+
 /// One parameter as the caller gave it, before it is matched to the type of its placeholder.
 ///
 /// It cannot be serialized: a date or datetime reaches the driver only as the raw integer of
@@ -43,6 +52,8 @@ pub enum SqlValue {
         date: HanaDate,
         /// The time of that day.
         time: DayTicks,
+        /// What happens where the parameter type cannot hold the value exactly.
+        precision: Precision,
     },
 }
 
@@ -314,6 +325,7 @@ mod tests {
         let datetime = SqlValue::DateTime {
             date: HanaDate::MIN,
             time: DayTicks::MIDNIGHT,
+            precision: Precision::CutOff,
         };
 
         assert_eq!(

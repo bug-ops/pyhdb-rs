@@ -7,7 +7,7 @@ use std::fmt::Display;
 use hdbconnect_arrow::{DecimalParameter, float_text_overflows};
 use hdbconnect_async::{ParameterDescriptor, TypeId};
 
-use super::params::{BoundValue, SqlValue};
+use super::params::{BoundValue, Precision, SqlValue};
 use super::refusal::BindRefusal;
 use super::temporal::{
     DayTicks, daydate_raw, iso_date, iso_datetime, longdate_raw, seconddate_raw, secondtime_raw,
@@ -214,27 +214,54 @@ impl Target {
                 in_range(TypeId::REAL, &v)?;
                 Ok(BoundValue::String(v))
             }
-            (Self::DayDate, SqlValue::Date(date) | SqlValue::DateTime { date, .. }) => {
+            (Self::DayDate, SqlValue::Date(date)) => Ok(BoundValue::DayDate(daydate_raw(date))),
+            (
+                Self::DayDate,
+                SqlValue::DateTime {
+                    date,
+                    time,
+                    precision,
+                },
+            ) => {
+                if precision == Precision::Refuse && time != DayTicks::MIDNIGHT {
+                    return Err(BindRefusal::TimeOfDayInDate);
+                }
                 Ok(BoundValue::DayDate(daydate_raw(date)))
             }
             (Self::SecondDate, SqlValue::Date(date)) => Ok(BoundValue::SecondDate(seconddate_raw(
                 date,
                 DayTicks::MIDNIGHT,
             ))),
-            (Self::SecondDate, SqlValue::DateTime { date, time }) => {
+            (
+                Self::SecondDate,
+                SqlValue::DateTime {
+                    date,
+                    time,
+                    precision,
+                },
+            ) => {
+                if precision == Precision::Refuse && !time.is_whole_second() {
+                    return Err(BindRefusal::FractionInSecondDate);
+                }
                 Ok(BoundValue::SecondDate(seconddate_raw(date, time)))
             }
             (Self::LongDate, SqlValue::Date(date)) => {
                 Ok(BoundValue::LongDate(longdate_raw(date, DayTicks::MIDNIGHT)))
             }
-            (Self::LongDate, SqlValue::DateTime { date, time }) => {
+            (Self::LongDate, SqlValue::DateTime { date, time, .. }) => {
                 Ok(BoundValue::LongDate(longdate_raw(date, time)))
             }
-            (Self::SecondTime, SqlValue::DateTime { time, .. }) => {
-                Ok(BoundValue::SecondTime(secondtime_raw(time)))
-            }
+            (
+                Self::SecondTime,
+                SqlValue::DateTime {
+                    time, precision, ..
+                },
+            ) => match precision {
+                Precision::CutOff => Ok(BoundValue::SecondTime(secondtime_raw(time))),
+                Precision::Refuse => Err(BindRefusal::DateInTime),
+            },
             (Self::TemporalText, SqlValue::Date(date)) => iso_date(date).map(BoundValue::String),
-            (Self::TemporalText, SqlValue::DateTime { date, time }) => {
+            (Self::TemporalText, SqlValue::DateTime { date, time, .. }) => {
                 iso_datetime(date, time).map(BoundValue::String)
             }
             (_, value) => value.into_bound(),
@@ -411,12 +438,50 @@ mod tests {
     }
 
     #[test]
+    fn a_datetime_that_would_be_cut_off_can_be_refused() {
+        let datetime = |time| SqlValue::DateTime {
+            date: HanaDate::MIN,
+            time,
+            precision: Precision::Refuse,
+        };
+        let refusal = |time, parameter: TypeId| {
+            Binding::of(ValueClass::DateTime, parameter.into())
+                .unwrap()
+                .bind(datetime(time))
+                .err()
+        };
+        let midnight = DayTicks::MIDNIGHT;
+        let whole = DayTicks::from_clock(1, 2, 3, 0).unwrap();
+        let fraction = DayTicks::from_clock(1, 2, 3, 1).unwrap();
+        assert_eq!(refusal(midnight, TypeId::DAYDATE), None);
+        assert_eq!(refusal(whole, TypeId::SECONDDATE), None);
+        assert_eq!(refusal(fraction, TypeId::LONGDATE), None);
+        assert_eq!(refusal(fraction, TypeId::NVARCHAR), None);
+        assert_eq!(
+            refusal(whole, TypeId::DAYDATE),
+            Some(BindRefusal::TimeOfDayInDate)
+        );
+        assert_eq!(
+            refusal(fraction, TypeId::SECONDDATE),
+            Some(BindRefusal::FractionInSecondDate)
+        );
+        assert_eq!(
+            refusal(midnight, TypeId::SECONDTIME),
+            Some(BindRefusal::DateInTime)
+        );
+    }
+
+    #[test]
     fn dates_and_datetimes_meet_every_parameter_type() {
         // 1500-03-01 of the proleptic Gregorian calendar, which HANA labels 1500-02-20.
         let day = HanaDate::from_days(-171_605).unwrap();
         let time = DayTicks::from_clock(0, 0, 0, 123_456).unwrap();
         let date = SqlValue::Date(day);
-        let datetime = SqlValue::DateTime { date: day, time };
+        let datetime = SqlValue::DateTime {
+            date: day,
+            time,
+            precision: Precision::CutOff,
+        };
         let (daydate, index) = (547_560, 547_559_i64);
         for parameter in ALL_TYPE_IDS {
             for value in [&date, &datetime] {

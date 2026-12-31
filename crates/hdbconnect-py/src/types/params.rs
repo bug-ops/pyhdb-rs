@@ -2,7 +2,7 @@
 
 use hdbconnect_arrow::HanaDate;
 use hdbconnect_session::HanaError;
-use hdbconnect_session::params::{ParameterBatch, ParameterRow, SqlValue};
+use hdbconnect_session::params::{ParameterBatch, ParameterRow, Precision, SqlValue};
 use hdbconnect_session::refusal::BindRefusal;
 use hdbconnect_session::temporal::{DayTicks, NANOS_PER_TICK, ORDINAL_OF_EPOCH};
 use pyo3::PyTypeInfo;
@@ -249,7 +249,11 @@ fn python_to_sql(obj: &Bound<'_, PyAny>) -> Result<SqlValue, ConversionError> {
             return Ok(SqlValue::Null);
         }
         let (date, time) = python_datetime(obj)?;
-        return Ok(SqlValue::DateTime { date, time });
+        return Ok(SqlValue::DateTime {
+            date,
+            time,
+            precision: Precision::CutOff,
+        });
     }
     if obj.is_instance(&PyDate::type_object(py))? {
         return Ok(SqlValue::Date(python_date(obj)?));
@@ -319,7 +323,7 @@ mod tests {
             assert_matches!(make("date", &[9999, 12, 31]), SqlValue::Date(day) if day == HanaDate::MAX);
             assert_matches!(
                 make("datetime", &[2023, 12, 30, 1, 2, 3, 400_000]),
-                SqlValue::DateTime { date, time }
+                SqlValue::DateTime { date, time, .. }
                     if date.days() == 19_721 && time.ticks() == 37_234_000_000
             );
         });

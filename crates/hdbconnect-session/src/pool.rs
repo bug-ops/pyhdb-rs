@@ -10,6 +10,10 @@
 //! connecting and resetting.
 //!
 //! Each pooled connection has its own prepared statement cache.
+//!
+//! A borrower may [`detach`] a session on which a database exchange does not end. Such a
+//! session is never lent again, and while as many of them as the pool size still run no
+//! replacement is opened, so open sessions stay below twice the pool size.
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -59,6 +63,24 @@ pub type PooledObject = Object<HanaConnectionManager>;
 #[derive(Debug)]
 pub struct HanaConnectionManager {
     spec: ConnectSpec,
+    max_size: usize,
+    /// Number of [`Detached`] sessions that still run.
+    detached: watch::Sender<usize>,
+}
+
+/// A session taken out of its pool while a database exchange on it may still be in flight.
+///
+/// Drop it once nothing of the session runs any more: while it lives it counts against the
+/// pool.
+#[derive(Debug)]
+pub struct Detached {
+    count: watch::Sender<usize>,
+}
+
+impl Drop for Detached {
+    fn drop(&mut self) {
+        self.count.send_modify(|count| *count -= 1);
+    }
 }
 
 async fn current_schema(connection: &Connection) -> Result<String, HanaError> {
@@ -84,6 +106,7 @@ async fn reset(pooled: &PooledSession, config: &ConnectionConfiguration) -> Resu
         .await;
     connection.rollback().await?;
     connection.set_auto_commit(true).await;
+    pooled.session.reset_transaction_state();
     connection
         .statement(set_schema_statement(&pooled.schema))
         .await?;
@@ -97,6 +120,10 @@ impl Manager for HanaConnectionManager {
     type Error = HanaError;
 
     async fn create(&self) -> Result<Self::Type, Self::Error> {
+        // Fails only without a sender, and the manager owns it.
+        let mut detached = self.detached.subscribe();
+        // The guard it returns is not `Send`; it fails only without a sender, which is `self`.
+        drop(detached.wait_for(|count| *count < self.max_size).await);
         let session = self.spec.connect().await?;
         let schema = current_schema(&*session.connection()?).await?;
         Ok(PooledSession {
@@ -137,10 +164,14 @@ pub type Pool = deadpool::managed::Pool<HanaConnectionManager>;
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn new_pool(spec: ConnectSpec, max_size: NonZeroUsize) -> Result<Pool, HanaError> {
-    Pool::builder(HanaConnectionManager { spec })
-        .max_size(max_size.get())
-        .build()
-        .map_err(|e| HanaError::operational(e.to_string()))
+    Pool::builder(HanaConnectionManager {
+        spec,
+        max_size: max_size.get(),
+        detached: watch::Sender::new(0),
+    })
+    .max_size(max_size.get())
+    .build()
+    .map_err(|e| HanaError::operational(e.to_string()))
 }
 
 /// Why no connection was acquired.
@@ -170,7 +201,8 @@ pub async fn acquire(pool: &Pool, timeout: Duration) -> Result<PooledObject, Acq
 /// One borrow of a pool object.
 #[derive(Debug)]
 pub struct Lease {
-    object: PooledObject,
+    /// `None` once the object was taken out of the pool by [`detach`].
+    object: Mutex<Option<PooledObject>>,
     released: watch::Sender<bool>,
 }
 
@@ -181,7 +213,7 @@ pub type PooledSlot = Arc<Mutex<Option<Arc<Lease>>>>;
 pub fn lend(slot: &PooledSlot, object: PooledObject) {
     release(slot);
     *slot.lock() = Some(Arc::new(Lease {
-        object,
+        object: Mutex::new(Some(object)),
         released: watch::Sender::new(false),
     }));
 }
@@ -192,6 +224,27 @@ pub fn release(slot: &PooledSlot) {
     if let Some(lease) = lease {
         lease.released.send_replace(true);
     }
+}
+
+/// End the borrow and take the session out of its pool for good, closing it.
+///
+/// For a session on which a database exchange does not end: the pool may open a replacement
+/// right away. Operations that still hold the session keep its connection alive until they
+/// finish. Returns what keeps counting it against the pool, `None` if the borrow had already
+/// ended.
+pub fn detach(slot: &PooledSlot) -> Option<Detached> {
+    let lease = slot.lock().take()?;
+    lease.released.send_replace(true);
+    let object = lease.object.lock().take()?;
+    let detached = Object::pool(&object).map(|pool| {
+        let count = pool.manager().detached.clone();
+        count.send_modify(|count| *count += 1);
+        Detached { count }
+    });
+    // Counted first: taking the object frees the permit a replacement waits for.
+    let pooled = Object::take(object);
+    pooled.session.close();
+    detached
 }
 
 /// Tells a stream that its connection may no longer be used.
@@ -210,8 +263,8 @@ pub enum SessionSource {
     Pooled(PooledSlot),
 }
 
-/// A session in use. A pooled one is not handed out again while this exists.
-#[derive(Debug)]
+/// A session in use. A pooled one is not handed out again while this or a clone exists.
+#[derive(Debug, Clone)]
 pub struct SessionRef {
     session: Arc<Session>,
     lease: Option<Arc<Lease>>,
@@ -225,8 +278,10 @@ impl SessionRef {
 
     /// Keep a pooled session whose client info changed from being lent again.
     pub fn mark_client_info_changed(&self) {
-        if let Some(lease) = &self.lease {
-            lease.object.mark_client_info_changed();
+        if let Some(lease) = &self.lease
+            && let Some(object) = lease.object.lock().as_ref()
+        {
+            object.mark_client_info_changed();
         }
     }
 
@@ -253,12 +308,16 @@ impl SessionSource {
                 lease: None,
             }),
             Self::Pooled(slot) => {
-                let lease = slot
+                let returned = || HanaError::operational("connection returned to pool");
+                let lease = slot.lock().clone().ok_or_else(returned)?;
+                let session = lease
+                    .object
                     .lock()
-                    .clone()
-                    .ok_or_else(|| HanaError::operational("connection returned to pool"))?;
+                    .as_ref()
+                    .map(|object| Arc::clone(object.session()))
+                    .ok_or_else(returned)?;
                 Ok(SessionRef {
-                    session: Arc::clone(lease.object.session()),
+                    session,
                     lease: Some(lease),
                 })
             }

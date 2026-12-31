@@ -29,6 +29,18 @@ pub enum BindRefusal {
     /// An Arrow `Date64` value that is not a whole number of days.
     #[error("DATE value is not at midnight")]
     DateNotMidnight,
+    /// A datetime with a time of day, bound to `DATE` under
+    /// [`Precision::Refuse`](crate::params::Precision::Refuse).
+    #[error("DATE cannot hold a time of day; pass a 'YYYY-MM-DD' string")]
+    TimeOfDayInDate,
+    /// A datetime bound to `TIME` under [`Precision::Refuse`](crate::params::Precision::Refuse):
+    /// its date would be dropped.
+    #[error("a date and time cannot be bound to TIME; pass an 'HH:MM:SS' string")]
+    DateInTime,
+    /// A datetime with a fraction of a second, bound to `SECONDDATE` under
+    /// [`Precision::Refuse`](crate::params::Precision::Refuse).
+    #[error("SECONDDATE cannot hold a fraction of a second; pass a 'YYYY-MM-DD HH:MM:SS' string")]
+    FractionInSecondDate,
     /// An Arrow time with a sub-second part, which HANA `TIME` cannot hold.
     #[error("TIME has second precision")]
     TimeNotWholeSeconds,

@@ -20,6 +20,9 @@ async function pooled(t, options = {}) {
 
 const rows = async (connection) => values(await connection.query("SELECT * FROM ROWS_3"), "N");
 
+// The pool reads the schema once per new session, to restore it on reuse (006 FR-005).
+const statements = (standin) => standin.trace().filter((sql) => sql !== "SELECT CURRENT_SCHEMA FROM DUMMY");
+
 describe("createPool", () => {
   it("does no network I/O", async (t) => {
     const { standin, pool } = await pooled(t);
@@ -80,7 +83,7 @@ describe("Pool", () => {
     connection.autocommit = false;
     await connection.execute("INSERT INTO T VALUES (1)");
     await connection.close();
-    assert.deepEqual(standin.trace(), ["INSERT INTO T VALUES (1)", "ROLLBACK"]);
+    assert.deepEqual(statements(standin), ["INSERT INTO T VALUES (1)", "ROLLBACK"]);
   });
 
   it("refuses new acquisitions after close while lent connections keep working", async (t) => {
@@ -115,7 +118,7 @@ describe("Pool", () => {
       const { standin, pool } = await pooled(t, { maxSize: 2 });
       const connection = await pool.acquire();
       start(connection, sql).catch(() => {});
-      const sent = () => (sql.startsWith("SELECT") ? standin.requests(MESSAGE.fetch) : standin.trace());
+      const sent = () => (sql.startsWith("SELECT") ? standin.requests(MESSAGE.fetch) : statements(standin));
       await waitFor(() => sent().length === 1);
       await within(8000, connection.close());
       const next = await pool.acquire();
@@ -151,7 +154,7 @@ describe("Pool", () => {
     await connection.execute("INSERT INTO T VALUES (1)");
     connection.autocommit = true;
     await connection.close();
-    assert.deepEqual(standin.trace(), ["INSERT INTO T VALUES (1)", "ROLLBACK"]);
+    assert.deepEqual(statements(standin), ["INSERT INTO T VALUES (1)", "ROLLBACK"]);
   });
 
   it("rolls back on close after a failed commit", async (t) => {
@@ -162,6 +165,6 @@ describe("Pool", () => {
     connection.autocommit = true;
     await assert.rejects(connection.commit(), hanaError(undefined, { serverCode: 129 }));
     await connection.close();
-    assert.deepEqual(standin.trace(), ["INSERT INTO FAILCOMMIT VALUES (1)", "COMMIT", "ROLLBACK"]);
+    assert.deepEqual(statements(standin), ["INSERT INTO FAILCOMMIT VALUES (1)", "COMMIT", "ROLLBACK"]);
   });
 });

@@ -36,8 +36,9 @@ use hdbconnect_session::pool::SessionRef;
 use hdbconnect_session::session::Executed;
 use hdbconnect_session::session::{SlotHandle, no_result_set};
 #[cfg(feature = "async")]
-use hdbconnect_session::stream::BatchReceiver;
-use hdbconnect_session::stream::{BatchStream, ReaderConfig, StreamError};
+use hdbconnect_session::stream::{
+    BatchReceiver, BatchStream, ReaderConfig, ResultStatement, Start, StreamError,
+};
 use parking_lot::Mutex;
 use pyo3::prelude::*;
 use pyo3::types::PyCapsule;
@@ -162,7 +163,14 @@ impl PyRecordBatchReader {
         let Some(result_set) = single_result_set(outcome)? else {
             return Ok(Self::empty());
         };
-        let receiver = BatchReceiver::spawn(lease, result_set, statement, config)?;
+        let receiver = BatchReceiver::spawn(
+            lease,
+            result_set,
+            statement.map(|statement| ResultStatement::Cached(Box::new(statement))),
+            config,
+            Start::Immediately,
+            (),
+        )?;
         Ok(Self::from_reader(Box::new(AsyncStreamingReader(receiver))))
     }
 }

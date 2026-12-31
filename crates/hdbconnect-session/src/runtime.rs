@@ -92,6 +92,18 @@ pub fn block_on<F: Future>(f: F) -> Result<F::Output, HanaError> {
     sync_rt().block_on(contain(f))
 }
 
+/// Run `future` on the shared runtime without waiting for it.
+///
+/// Dropping the handle does not stop the task. The future is not contained: wrap it in
+/// [`contain`] where a driver panic must become an error.
+pub fn spawn<F>(future: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    sync_rt().spawn(future)
+}
+
 /// Owns a driver value and drops it inside a tokio runtime context.
 ///
 /// The `Drop` impls of the driver's connection, result set and statement call

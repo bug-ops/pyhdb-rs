@@ -46,6 +46,7 @@ multiple_crate_versions = "allow"
 anyhow = "1.0"
 arrow-array = "60.1.0"
 arrow-buffer = "60.1.0"
+arrow-ipc = "60.1.0"
 arrow-schema = "60.1.0"
 async-trait = "0.1"
 aws-lc-rs = { version = "1.18.2", default-features = false }

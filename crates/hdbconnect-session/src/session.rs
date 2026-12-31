@@ -286,6 +286,9 @@ pub struct Session {
     cache: Option<Mutex<StatementCache>>,
     /// Handed to the driver before each statement, so that setting it never blocks.
     autocommit: AtomicBool,
+    /// Set from the moment a statement is sent with autocommit off until the server ends the
+    /// transaction; the current autocommit value does not tell that.
+    transaction_open: AtomicBool,
     /// Set when a statement may have changed the schema, until the pool resets the session.
     schema_dirty: AtomicBool,
     schema_generation: AtomicU64,
@@ -306,6 +309,7 @@ impl Session {
             connection: Mutex::new(Some(InRuntime::new(connection))),
             cache: cache_size.map(|capacity| Mutex::new(PreparedStatementCache::new(capacity))),
             autocommit: AtomicBool::new(true),
+            transaction_open: AtomicBool::new(false),
             schema_dirty: AtomicBool::new(false),
             schema_generation: AtomicU64::new(0),
             turn: AsyncMutex::new(()),
@@ -366,11 +370,62 @@ impl Session {
         Ok(reply)
     }
 
-    /// The connection, configured for sending a statement.
-    async fn statement_connection(&self) -> Result<InRuntime<Connection>, HanaError> {
+    /// The connection, configured for sending a statement, and the autocommit value it got.
+    async fn statement_connection(&self) -> Result<(InRuntime<Connection>, bool), HanaError> {
         let connection = self.connection()?;
-        connection.set_auto_commit(self.autocommit()).await;
-        Ok(connection)
+        let autocommit = self.autocommit();
+        connection.set_auto_commit(autocommit).await;
+        Ok((connection, autocommit))
+    }
+
+    fn statement_sent(&self, autocommit: bool) {
+        if !autocommit {
+            self.transaction_open.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn statement_succeeded(&self, autocommit: bool) {
+        if autocommit {
+            self.transaction_open.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// Whether uncommitted work may be left on the server: a statement was sent with autocommit
+    /// off, and no commit, rollback or autocommitted statement has succeeded since.
+    pub fn transaction_may_be_open(&self) -> bool {
+        self.transaction_open.load(Ordering::SeqCst)
+    }
+
+    /// Commit the current transaction.
+    ///
+    /// # Errors
+    ///
+    /// An operational error on a closed session, or the server's error.
+    pub async fn commit(&self) -> Result<(), HanaError> {
+        let connection = self.connection()?;
+        // Boxed: the driver future is large and would be copied into every caller.
+        self.exchange(Box::pin(connection.commit())).await??;
+        self.transaction_open.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Roll the current transaction back.
+    ///
+    /// # Errors
+    ///
+    /// An operational error on a closed session, or the server's error.
+    pub async fn rollback(&self) -> Result<(), HanaError> {
+        let connection = self.connection()?;
+        self.exchange(Box::pin(connection.rollback())).await??;
+        self.transaction_open.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Forget the transaction state of the previous borrower of a pooled session, after the
+    /// pool has rolled back.
+    pub(crate) fn reset_transaction_state(&self) {
+        self.autocommit.store(true, Ordering::SeqCst);
+        self.transaction_open.store(false, Ordering::SeqCst);
     }
 
     /// Whether [`Session::close`] was called.
@@ -515,9 +570,11 @@ impl Session {
         sql: &str,
         parameters: Option<ParameterRow>,
     ) -> Result<Executed, HanaError> {
-        let connection = self.statement_connection().await?;
+        let (connection, autocommit) = self.statement_connection().await?;
         let Some(parameters) = parameters else {
+            self.statement_sent(autocommit);
             let response = self.exchange(connection.statement(sql)).await??;
+            self.statement_succeeded(autocommit);
             let outcome = StatementOutcome::from(response);
             if matches!(outcome, StatementOutcome::Success) {
                 self.schema_may_have_changed();
@@ -537,9 +594,11 @@ impl Session {
                 return Err(error);
             }
         };
+        self.statement_sent(autocommit);
         let response = self
             .exchange(checked_out.statement.execute(&bound))
             .await??;
+        self.statement_succeeded(autocommit);
         Ok(self.settle(response.into(), checked_out))
     }
 
@@ -549,7 +608,7 @@ impl Session {
         sql: &str,
         batch: ParameterBatch,
     ) -> Result<Executed, HanaError> {
-        let connection = self.statement_connection().await?;
+        let (connection, autocommit) = self.statement_connection().await?;
         let mut checked_out = self.check_out(&connection, sql).await?;
         let types = in_parameters(&checked_out.statement);
         let rows = batch.into_rows();
@@ -564,10 +623,12 @@ impl Session {
                 .add_batch(&bound)
                 .map_err(|error| HanaError::from(error).in_row(index + 1))?;
         }
+        self.statement_sent(autocommit);
         let response = self
             .exchange(checked_out.statement.execute_batch())
             .await?
             .map_err(|error| map_batch_error(&error, 0, row_count))?;
+        self.statement_succeeded(autocommit);
         let outcome = StatementOutcome::from(response);
         let per_row = outcome.row_counts(row_count);
         Ok(Executed {
@@ -593,7 +654,7 @@ impl Session {
                 per_row: Some(RowCounts::empty()),
             });
         }
-        let connection = self.statement_connection().await?;
+        let (connection, autocommit) = self.statement_connection().await?;
         let mut checked_out = self.check_out(&connection, sql).await?;
         let bound = stream.bind(
             checked_out
@@ -640,10 +701,12 @@ impl Session {
             }
             // The driver holds its own serialized copy of the rows.
             drop(batch);
+            self.statement_sent(autocommit);
             let response = self
                 .exchange(checked_out.statement.execute_batch())
                 .await?
                 .map_err(|error| map_batch_error(&error, earlier_rows, row_count))?;
+            self.statement_succeeded(autocommit);
             let outcome = StatementOutcome::from(response);
             per_row = per_row
                 .zip(outcome.row_counts(row_count))

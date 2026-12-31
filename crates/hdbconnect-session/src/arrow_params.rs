@@ -24,7 +24,7 @@ use hdbconnect_async::ParameterDescriptor;
 use serde_db::ser::to_params;
 
 use crate::error::HanaError;
-use crate::params::{BoundBatch, BoundRow, BoundValue, SqlValue};
+use crate::params::{BoundBatch, BoundRow, BoundValue, Precision, SqlValue};
 use crate::refusal::BindRefusal;
 use crate::target::{Binding, ParameterType, ValueClass};
 use crate::temporal::DayTicks;
@@ -348,7 +348,11 @@ fn timestamp(value: i64, unit: TimeUnit) -> Result<SqlValue, BindRefusal> {
     let ticks = seconds.rem_euclid(SECONDS_PER_DAY) * TICKS_PER_SECOND + nanos / NANOS_PER_TICK;
     // The ticks of a valid second and sub-second part are always within one day.
     let time = DayTicks::new(ticks).ok_or(BindRefusal::DateOutOfRange)?;
-    Ok(SqlValue::DateTime { date, time })
+    Ok(SqlValue::DateTime {
+        date,
+        time,
+        precision: Precision::CutOff,
+    })
 }
 
 /// Memory a converted value holds: the value itself and what it allocates.
@@ -1039,7 +1043,7 @@ mod tests {
         assert!(time(SECONDS_PER_DAY, TimeUnit::Second).is_err());
         assert_matches!(
             timestamp(-100, TimeUnit::Nanosecond),
-            Ok(SqlValue::DateTime { date, time })
+            Ok(SqlValue::DateTime { date, time, .. })
                 if date.days() == -1 && time.ticks() == 863_999_999_999
         );
         assert!(timestamp(1, TimeUnit::Nanosecond).is_err());

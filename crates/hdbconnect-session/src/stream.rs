@@ -14,12 +14,12 @@ use hdbconnect_arrow::{
 };
 use hdbconnect_async::{HdbError, ResultSet};
 use thiserror::Error;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::error::HanaError;
 use crate::pool::{Revocation, SessionRef};
 use crate::runtime::{InRuntime, contain};
-use crate::session::{CheckedOut, RowSource};
+use crate::session::{CheckedOut, RowSource, Session};
 
 /// Settings of one Arrow result stream.
 #[derive(Debug, Clone)]
@@ -120,14 +120,45 @@ impl BatchStream {
     }
 }
 
+/// When the task of a [`BatchReceiver`] starts to fetch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Start {
+    /// As soon as it is spawned.
+    Immediately,
+    /// With the first read, so that a result nobody reads fetches nothing.
+    OnFirstRead,
+}
+
+/// What happens to the prepared statement behind a result once the task is done with it.
+#[derive(Debug)]
+pub enum ResultStatement {
+    /// Returned to the statement cache after the result was read to the end.
+    Cached(Box<CheckedOut>),
+    /// Shared by the results of one call: dropped with the last of them, never cached, so
+    /// that nothing runs it again while a sibling still reads.
+    Shared(Arc<CheckedOut>),
+}
+
+impl ResultStatement {
+    fn complete(self, session: &Session) {
+        match self {
+            Self::Cached(statement) => session.check_in(*statement),
+            Self::Shared(statement) => drop(statement),
+        }
+    }
+}
+
 /// Batches of one result set, fetched ahead by a task of their own.
 ///
 /// The task keeps [`CHANNEL_BUFFER_SIZE`](Self::CHANNEL_BUFFER_SIZE) batches ready. It
 /// stops, releasing the result set, when the receiver is dropped, the connection is closed
-/// or a pooled connection is released. Reading after one of the latter two fails.
+/// or a pooled connection is released. A fetch in flight is finished first: it is never
+/// cancelled. Reading after the connection was closed or released fails.
 pub struct BatchReceiver {
     /// `None` marks a complete result; a channel closed without it was interrupted.
     receiver: mpsc::Receiver<Option<BatchResult>>,
+    /// Taken by the first read of a result spawned with [`Start::OnFirstRead`].
+    start: Option<oneshot::Sender<()>>,
     revocation: Revocation,
     schema: SchemaRef,
     finished: bool,
@@ -146,37 +177,57 @@ impl BatchReceiver {
     pub const CHANNEL_BUFFER_SIZE: usize = 4;
 
     /// Spawns the producer task; must be called inside a tokio runtime.
+    ///
+    /// `guard` is dropped when the task has released the result set, so it tells a caller
+    /// when no database exchange of this result can be in flight any more.
     pub fn spawn(
         lease: SessionRef,
         result_set: InRuntime<ResultSet>,
-        statement: Option<CheckedOut>,
+        statement: Option<ResultStatement>,
         config: ReaderConfig,
+        start: Start,
+        guard: impl Send + 'static,
     ) -> Result<Self, HanaError> {
         let (mut stream, schema) = BatchStream::new(&result_set, config)?;
         let (sender, receiver) = mpsc::channel(Self::CHANNEL_BUFFER_SIZE);
+        let (first_read, started) = oneshot::channel();
+        let start = match start {
+            Start::Immediately => {
+                let _nobody_waits_yet = first_read.send(());
+                None
+            }
+            Start::OnFirstRead => Some(first_read),
+        };
         let revocation = lease.revocation();
         let mut revoked = revocation.signal.clone();
 
         tokio::task::spawn(async move {
+            // Locals drop in reverse order, so the guard goes last.
+            let guard = guard;
             // The lease is held until the result set is dropped, so a pooled connection
             // is not reset while it is still being read.
+            let lease = lease;
             let mut result_set = result_set;
             let mut complete = false;
-            while !*revoked.borrow_and_update() {
+            if !wait_for_start(started, &sender, revoked.clone()).await {
+                return;
+            }
+            while !*revoked.borrow_and_update() && !sender.is_closed() {
                 // Fetches take turns with the other requests; a closed session fails the
                 // stream.
+                let stop = || *revoked.borrow() || sender.is_closed();
                 let item = match lease.session().turn().await {
-                    Ok(_turn) => contain(stream.next_batch(&mut *result_set, || *revoked.borrow()))
+                    Ok(_turn) => contain(stream.next_batch(&mut *result_set, stop))
                         .await
                         .unwrap_or_else(|e| Some(Err(e.into()))),
                     Err(error) => Some(Err(error.into())),
                 };
-                if *revoked.borrow() {
+                if *revoked.borrow() || sender.is_closed() {
                     break;
                 }
                 let Some(item) = item else {
                     if let Some(statement) = statement {
-                        lease.session().check_in(statement);
+                        statement.complete(lease.session());
                     }
                     complete = true;
                     break;
@@ -188,6 +239,7 @@ impl BatchReceiver {
             }
             drop(result_set);
             drop(lease);
+            drop(guard);
             if complete {
                 // Fails only if the consumer is gone.
                 let _consumer_gone = sender.send(None).await;
@@ -196,6 +248,7 @@ impl BatchReceiver {
 
         Ok(Self {
             receiver,
+            start,
             revocation,
             schema,
             finished: false,
@@ -212,12 +265,44 @@ impl BatchReceiver {
     /// Blocks the thread and therefore panics in an async context: the caller must be a
     /// thread of the host language or of `spawn_blocking`.
     pub fn blocking_next(&mut self) -> Option<BatchResult> {
-        if self.finished {
+        if !self.begin_read() {
             return None;
         }
-        if !*self.revocation.signal.borrow()
-            && let Some(message) = self.receiver.blocking_recv()
-        {
+        let received = if *self.revocation.signal.borrow() {
+            None
+        } else {
+            self.receiver.blocking_recv()
+        };
+        self.end_read(received.ok_or(ChannelEnded))
+    }
+
+    /// Like [`blocking_next`](Self::blocking_next), for an async caller.
+    pub async fn next(&mut self) -> Option<BatchResult> {
+        if !self.begin_read() {
+            return None;
+        }
+        let received = if *self.revocation.signal.borrow() {
+            None
+        } else {
+            self.receiver.recv().await
+        };
+        self.end_read(received.ok_or(ChannelEnded))
+    }
+
+    /// Whether there is anything left to read; starts a task that waits for the first read.
+    fn begin_read(&mut self) -> bool {
+        if let Some(start) = self.start.take() {
+            // Fails only if the task has already given up, which the channel then tells.
+            let _task_gone = start.send(());
+        }
+        !self.finished
+    }
+
+    fn end_read(
+        &mut self,
+        received: Result<Option<BatchResult>, ChannelEnded>,
+    ) -> Option<BatchResult> {
+        if let Ok(message) = received {
             self.finished = !matches!(message, Some(Ok(_)));
             return message;
         }
@@ -228,6 +313,23 @@ impl BatchReceiver {
             "result stream was interrupted"
         };
         Some(Err(HanaError::operational(reason).into()))
+    }
+}
+
+/// No message will come: the session was closed or returned, or the producer ended early.
+struct ChannelEnded;
+
+/// Returns `false` if the consumer is gone or the session was closed before the first read.
+async fn wait_for_start(
+    started: oneshot::Receiver<()>,
+    sender: &mpsc::Sender<Option<BatchResult>>,
+    mut closed: watch::Receiver<bool>,
+) -> bool {
+    tokio::select! {
+        biased;
+        _ = closed.wait_for(|closed| *closed) => false,
+        () = sender.closed() => false,
+        start = started => start.is_ok(),
     }
 }
 

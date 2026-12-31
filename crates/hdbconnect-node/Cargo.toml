@@ -20,9 +20,16 @@ workspace = true
 
 # Dependencies sorted ALPHABETICALLY
 [dependencies]
+arrow-array = { workspace = true }
+arrow-ipc = { workspace = true }
+arrow-schema = { workspace = true }
+hdbconnect-arrow = { workspace = true }
 hdbconnect-session = { workspace = true }
+hdbconnect_async = { workspace = true }
 napi = { workspace = true, features = ["dyn-symbols", "napi8"] }
 napi-derive = { workspace = true }
+parking_lot = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 
 [build-dependencies]
 napi-build = { workspace = true }

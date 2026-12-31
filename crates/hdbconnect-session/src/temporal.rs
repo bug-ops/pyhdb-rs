@@ -62,6 +62,11 @@ impl DayTicks {
         self.0
     }
 
+    /// Whether the time has no fraction of a second.
+    pub(crate) const fn is_whole_second(self) -> bool {
+        self.0 % TICKS_PER_SECOND == 0
+    }
+
     const fn whole_seconds(self) -> i64 {
         self.0 / TICKS_PER_SECOND
     }

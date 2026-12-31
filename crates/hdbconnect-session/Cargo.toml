@@ -31,7 +31,7 @@ serde = { workspace = true }
 serde_db = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 url = { workspace = true }
 
 [dev-dependencies]
