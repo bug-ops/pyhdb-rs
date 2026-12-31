@@ -15,8 +15,8 @@ zizmor = "1.33"
 actionlint = "1.7"
 lean = "4.36.0"
 node = "24"
-bun = "1.5"
-deno = "2.9"
+"aqua:oven-sh/bun" = "1.5"
+"aqua:denoland/deno" = "2.9"
 
 [env]
 UV_PYTHON = "3.12"

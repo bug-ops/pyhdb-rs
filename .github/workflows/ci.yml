@@ -636,7 +636,7 @@ jobs:
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       - uses: ./.github/actions/setup-mise
         with:
-          install-args: ${{ runner.os == 'Linux' && 'node python bun deno' || 'node python' }}
+          install-args: ${{ runner.os == 'Linux' && 'node python aqua:oven-sh/bun aqua:denoland/deno' || 'node python' }}
       - name: Build the package
         run: mise run node:build
         env:
