@@ -1,0 +1,28 @@
+[package]
+name = "hdbconnect-node"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Node.js addon of the pyhdb-rs TypeScript package"
+publish = false # Shipped inside the npm package, not published on its own
+readme = "README.md"
+keywords = ["sap", "hana", "database", "nodejs", "napi"]
+categories = ["database", "api-bindings"]
+
+[lib]
+crate-type = ["cdylib"]
+
+[lints]
+workspace = true
+
+# Dependencies sorted ALPHABETICALLY
+[dependencies]
+hdbconnect-session = { workspace = true }
+napi = { workspace = true, features = ["dyn-symbols", "napi8"] }
+napi-derive = { workspace = true }
+
+[build-dependencies]
+napi-build = { workspace = true }

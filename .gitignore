@@ -30,6 +30,10 @@ build/
 venv/
 .python-version
 
+# Node
+node/native/
+node/node_modules/
+
 # Testing
 .coverage
 coverage.xml

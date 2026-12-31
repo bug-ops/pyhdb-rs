@@ -1,0 +1,58 @@
+{
+  "name": "pyhdb-rs",
+  "version": "0.7.0",
+  "private": true,
+  "description": "SAP HANA results as Apache Arrow IPC streams for Node.js",
+  "license": "Apache-2.0 OR MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/bug-ops/pyhdb-rs.git",
+    "directory": "node"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "native"
+  ],
+  "napi": {
+    "binaryName": "pyhdb-rs"
+  },
+  "scripts": {
+    "build": "npm run build:native && npm run build:ts",
+    "build:native": "napi build --platform --manifest-path ../crates/hdbconnect-node/Cargo.toml --output-dir native --no-js",
+    "build:ts": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "lint": "biome check .",
+    "format": "biome format --write .",
+    "test": "node --test test/*.test.mjs"
+  },
+  "peerDependencies": {
+    "apache-arrow": ">=20 <22",
+    "nodejs-polars": ">=0.25.1 <0.27"
+  },
+  "peerDependenciesMeta": {
+    "apache-arrow": {
+      "optional": true
+    },
+    "nodejs-polars": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.12",
+    "@napi-rs/cli": "^3.13.0",
+    "@types/node": "^24.19.5",
+    "apache-arrow": "^21.2.0",
+    "nodejs-polars": "^0.26.2",
+    "typescript": "^7.1.2"
+  }
+}

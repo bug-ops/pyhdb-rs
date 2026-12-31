@@ -2,7 +2,8 @@
 
 Run ``python hana_standin.py [--port 0] [--log requests.jsonl] [--tls-cert C --tls-key K]``.
 The first line on stdout is ``listening <port>``. SIGUSR1 drops every open session.
-Any user name and password are accepted. Compression is switched off, and parameter rows
+Any user name and password are accepted, except that a user name containing ``FAILLOGIN``
+is refused with server error 10. Compression is switched off, and parameter rows
 that do not match the placeholders are refused.
 
 Statements are answered by the case-insensitive markers they contain:
@@ -31,6 +32,7 @@ Statements are answered by the case-insensitive markers they contain:
 ``DROP_CONN``       the connection is closed instead of answering
 ``DROPFETCH``       the connection is closed on the first fetch
 ``FAILFETCH``       server error on the first fetch
+``STALLFETCH``      the first fetch is never answered
 ``SLOWFETCH``       every fetch is answered after 100 ms
 ``SLEEP_<ms>``      delayed answer
 ``AFFECT_<n>``      DML reports ``n`` affected rows
@@ -47,6 +49,8 @@ Statements are answered by the case-insensitive markers they contain:
 ``DATEPARAM``       placeholders are described, in turn, as DAYDATE, SECONDDATE and LONGDATE;
                     bound values are decoded from the raw integers as the proleptic
                     Gregorian instant they count
+``TIMEPARAM``       placeholders are described as SECONDTIME instead of INTEGER
+``BIGINTPARAM``     placeholders are described as BIGINT instead of INTEGER
 ``MIXPARAM``        placeholders are described, in turn, as NVARCHAR, DOUBLE, DECIMAL,
                     BOOLEAN, DAYDATE, LONGDATE, VARBINARY, NCLOB and BLOB
 ``FAILCOMMIT``      the next COMMIT of this session is a server error
@@ -189,6 +193,7 @@ class Cursor:
     drop_on_fetch: bool = False
     fail_on_fetch: bool = False
     slow_fetch: bool = False
+    stall_fetch: bool = False
 
 
 @dataclass(frozen=True)
@@ -701,6 +706,10 @@ def _parameter_metadata(sql: str) -> bytes:
         type_id = TypeId.LONGDATE
     elif "REALPARAM" in upper:
         type_id = TypeId.REAL
+    elif "TIMEPARAM" in upper:
+        type_id = TypeId.SECONDTIME
+    elif "BIGINTPARAM" in upper:
+        type_id = TypeId.BIGINT
     elif "SYS." in upper:
         type_id = TypeId.NVARCHAR
     dates = (TypeId.DAYDATE, TypeId.SECONDDATE, TypeId.LONGDATE)
@@ -857,6 +866,8 @@ class Session:
                 return FunctionCode.NIL, []
             case MessageType.FETCH_NEXT:
                 cursor_id = struct.unpack("<Q", request.body(PartKind.RESULTSET_ID))[0]
+                if self.cursors[cursor_id].stall_fetch:
+                    await asyncio.Event().wait()
                 if self.cursors[cursor_id].slow_fetch:
                     await asyncio.sleep(0.1)
                 return self._fetch(request)
@@ -877,6 +888,8 @@ class Session:
         data = request.body(PartKind.AUTHENTICATION)
         user, _ = _read_length_prefixed(data, 2)
         self.log.write(session=self.session_id, event="login", user=user.decode())
+        if b"FAILLOGIN" in user:
+            raise ServerError(10, "authentication failed", b"28000")
         challenge = _auth_fields([b"S" * 16, b"N" * 48])
         fields = _auth_fields([b"SCRAMSHA256", challenge])
         return FunctionCode.NIL, [_part(PartKind.AUTHENTICATION, fields)]
@@ -1035,6 +1048,7 @@ class Session:
             drop_on_fetch="DROPFETCH" in upper,
             fail_on_fetch="FAILFETCH" in upper,
             slow_fetch="SLOWFETCH" in upper,
+            stall_fetch="STALLFETCH" in upper,
         )
         return FunctionCode.SELECT, [
             _part(PartKind.RESULTSET_METADATA, _metadata(columns), len(columns)),
