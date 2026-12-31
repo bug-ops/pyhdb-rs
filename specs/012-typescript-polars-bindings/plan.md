@@ -31,7 +31,7 @@ related:
 5. **Decimal256 guard** (FR-009). After `SchemaMapper` and before the producer task starts, any `Decimal256` field gives a `ProgrammingError` naming the column and `floatingDecimalScale`.
 6. **Stream.** The producer task and its 4-batch channel are shared. Python keeps the blocking iterator, Node awaits. A chunk is encoded when it is requested. Bound: 4 queued batches, one being built, one being encoded (FR-005).
 7. **ESM only.** The Node 24 floor can `require()` ES modules, so there is no CommonJS build.
-8. **Own loader.** The generated napi loader falls back to unowned `pyhdb-rs-<platform>` npm names. Ours loads only the bundled `native/pyhdb-rs.<triple>.node`, picks musl when `process.report` has no `glibcVersionRuntime`, and names the platform when unsupported. `package.json` stays `"private": true` and lists no `optionalDependencies`.
+8. **Own loader.** The generated napi loader falls back to unowned `pyhdb-rs-<platform>` npm names. Ours loads only the bundled `native/pyhdb-rs.<triple>.node` and names the platform when unsupported. On Linux it tries the musl binary, then the gnu one: glibc cannot load a musl addon, and detection through `process.report` needs an extra Deno permission. `package.json` stays `"private": true` and lists no `optionalDependencies`.
 
 ### Component Diagram
 
@@ -50,19 +50,19 @@ graph TD
 - `crates/hdbconnect-session` (new, `publish = false`): `error`, `runtime`, `url_parser`, `tls`, `connect_spec`, `session`, `statement`, `prepared_cache`, `params`, `target`, `temporal`, `refusal`, `arrow_params`, `procedure`, `stream`, `pool`. `init()` installs the `aws-lc-rs` provider and the panic hook once per process (worker threads load the addon again).
 - `crates/hdbconnect-py`: pyclasses, Python value conversion, exceptions, `future_into_py`, capsule export.
 - `crates/hdbconnect-node` (new, cdylib, `publish = false`): `connect`, `connection`, `result`, `pool`, `options`, `params`, `error`, `promise`.
-- `node/`: `src/`, `test/`, `package.json`, `package-lock.json`, `.npmrc` (`min-release-age=7`), `biome.json`, `tsconfig.json`, `README.md`. Git-ignored: `native/`, `dist/`, `node_modules/`.
+- `node/`: `src/`, `test/`, `test-types/`, `scripts/smoke.mjs`, `package.json`, `package-lock.json`, `.npmrc` (`min-release-age=7`), `biome.json`, `tsconfig.json`, `README.md`. Git-ignored: `native/`, `dist/`, `node_modules/`.
 - New workspace dependencies: `arrow-ipc` 60.1, `napi` 3.17 (no default features; `dyn-symbols`, `napi8`), `napi-derive` 3.8, `napi-build` 2.7. They enter the root manifest in the commit that adds `hdbconnect-node`, not earlier (`unused_workspace_dependencies` is denied).
 - npm development dependencies: `@napi-rs/cli`, `typescript`, `@biomejs/biome`, `@types/node@24` and both peers.
 
 ### Extraction rules
 
-- Python behaviour, exception classes and message texts do not change. The orphan rule forbids `From<HanaError> for PyErr`, so `PyHdbError` becomes a local wrapper with `From<HanaError>` and `From<HdbError>`.
+- Python behaviour, exception classes and message texts do not change, with two approved exceptions: the error for an unknown URL option no longer names the option, and `BuilderFactory::from_config` in `hdbconnect-arrow` preallocates at most the default batch size, so a very large batch size no longer aborts. The orphan rule forbids `From<HanaError> for PyErr`, so `PyHdbError` becomes a local wrapper with `From<HanaError>` and `From<HdbError>`.
 - Text that names the Python API stays in Python: `statement.rs` (`Cursor.callproc()`), `connect_spec.rs`, `pool.rs` (including `connection_timeout must be > 0` and the acquisition timeout message), `types/params.rs` ("bind a date, time or datetime value"), `executemany_arrow()` in `session.rs` and `arrow_params.rs`. For several result sets the shared crate returns the list and each binding decides. The acquisition timeout becomes a typed error carrying the `Duration`.
 - The stream error stays typed (`Fetch(HdbError)`, `Convert(ArrowConversionError)`, `Interrupted(HanaError)`). Its `Display` equals today's text for Python; Node converts it to `HanaError`.
 - `RowCounts` loses its cached tuple (Python keeps it), `ConnectSpecBuilder` takes driver types instead of `Py*` types, and the Python-only methods of `SessionSource` move to a local wrapper.
 - `arrow_params.rs` is split: `from_python`, `import_reader` and every `pyo3_arrow` import stay in `hdbconnect-py`; the rest takes a `Box<dyn RecordBatchReader + Send>` and moves. The ingest loop `Session::execute_arrow_batches` needs private session functions, which leaving it in Python would make public.
 - `reset()` in `pool.rs` also restores the session autocommit flag, not only the driver flag. Without it the Node setter would leak autocommit off to the next borrower.
-- Update `fuzz/`, `fuzz/Cargo.lock` and the path named in the header of `hdbconnect-formal-tests/tests/raw_encoding.rs`. Use `git mv` and keep file names.
+- Update `fuzz/` (`fuzz_connection_url` targets the new crate, so `fuzz.yml` no longer sets up libpython), `fuzz/Cargo.lock` and the path named in the header of `hdbconnect-formal-tests/tests/raw_encoding.rs`. Use `git mv` and keep file names.
 - No module listed in `formal/trace.yaml` changes.
 
 ## 3. Data Model
@@ -74,6 +74,7 @@ graph TD
 | `SessionSource`, `Lease`, `Revocation` | Moved; one native connection class serves direct and pooled sessions |
 | `TlsOptions` | Union on `mode`: `systemRoots`, `certificates {pem}`, `directory {path}`, `insecure` |
 | `ParameterValue` | `null \| boolean \| number \| bigint \| string \| Uint8Array \| Date` |
+| `ParameterRow`, `Precision` | Values of one execution and what happens to a value the parameter cannot hold exactly: `CutOff` or `Refuse` (section 5) |
 | `QueryOptions` | `batchSize` (65536), `maxLobBytes`, `floatingDecimalScale` (no default), `decimalRounding: "exact" \| "halfEven"`, `timestampUnit: "nanosecond" \| "microsecond"` |
 
 ### Error classification
@@ -97,6 +98,7 @@ Signatures and behaviour are in section 12. Chunks are returned as `Buffer`, not
 - A turn is taken after validation, so a refused call never holds one. It ends when its guard drops, so an error or panic does not block the queue.
 - A plain tokio `Mutex` is not enough: it orders by first poll, not by call. A chain of `oneshot` guards does.
 - **After its turn arrives a task checks the closed signal again before it touches the driver** (`tokio::select!` with `biased` and the closed branch first). A waiting call that gives up on close drops its guard and hands the turn to the next one while the stalled statement is still running; without the check a `commit` behind a rejected statement could run.
+- `close()` sets the closing flag on the JavaScript thread, before its task is spawned, so a call made right after it is refused.
 - `autocommit` is read when the method is called and travels with the call. The task stores it in the session once its turn comes.
 - Reading a result takes no turn, so it can interleave with later statements, as in Python.
 
@@ -104,7 +106,7 @@ Signatures and behaviour are in section 12. Chunks are returned as `Buffer`, not
 
 A database exchange is never cancelled: a cancelled exchange requires the connection to be discarded ([[006-python-async-and-pool/spec|006]] FR-007). A stalled exchange is abandoned instead.
 
-- **Result close, early loop exit, garbage collection**: the receiver is dropped. The producer also checks `sender.is_closed()` before each row, stops after the fetch in flight and drops the result set. The connection stays usable. If that fetch is stalled the next statement waits for it, until `readTimeoutMs` if set; `Connection.close()` is the way out.
+- **Result close, early loop exit, garbage collection**: the receiver is dropped. The producer also checks `sender.is_closed()` before each row, stops after the fetch in flight and drops the result set. The fetch task also stops when the receiver is dropped during a fetch; Python readers share this. The connection stays usable. If that fetch is stalled the next statement waits for it, until `readTimeoutMs` if set; `Connection.close()` is the way out.
 - **Connection close**: pending reads and calls that have not started reject at once with `OperationalError`. A running statement or fetch gets a 5 s grace period (a constant). If it finishes, its promise settles normally and a pooled object returns to the pool. If not, the promise rejects saying that the outcome is unknown; a pooled object is detached with deadpool's `Object::take`; the abandoned session ends with the server's answer, the read timeout or a socket error.
 - `close()` resolves when the object is returned or detached, or when the direct session is closed.
 - `Lease` keeps its object in `Mutex<Option<Object>>`. The Node side runs each operation in its own task and lets the promise wait on "task finished" or "abandoned", so the task itself is never dropped. Python's release path does not change.
@@ -127,7 +129,13 @@ Without a read timeout an abandoned session may never end. The pool therefore co
 
 ### Parameters (FR-024)
 
-`SqlValue::DateTime` gets a third field, an enum "cut off" or "refuse". Python and the Arrow path pass "cut off", so their behaviour does not change; Node passes "refuse". A field, not a new variant: `Target::apply` ends in a catch-all arm that would accept a new variant silently. With "refuse", `Target::apply` returns a `BindRefusal` (`DataError`) naming the string form (`'YYYY-MM-DD'`, `'HH:MM:SS'`) and never the value. The driver passes strings for these types to the server unchanged. `TIMESTAMP` and character parameters hold a `Date` exactly.
+`ParameterRow` carries a `Precision` (`CutOff` or `Refuse`) for all its values. A row starts as `CutOff` (Python, and the Arrow path); the Node binding calls `ParameterRow::refusing_loss()` on every row. `Binding::bind` hands it to `Target::apply` and to the DECIMAL check. It is an argument, not a new `SqlValue` variant, because `Target::apply` ends in a catch-all arm that would accept a new variant silently.
+
+With `Refuse`, a value that `DATE`, `TIME`, `SECONDDATE` or a `DECIMAL` type cannot hold exactly gives a `BindRefusal` (`DataError`) that never contains the value; date and time refusals name the string form to pass (`'YYYY-MM-DD'`, `'HH:MM:SS'`). The driver passes strings for these types to the server unchanged. `TIMESTAMP` and character parameters hold a `Date` exactly.
+
+### Chunk encoding
+
+The IPC buffer of a chunk is allocated once, so it never grows: 1 KiB plus 512 bytes and the name length per column, plus the batch data. Growing it made macOS retain the freed regions, and peak memory rose with the result size for large chunks.
 
 ### TLS and connecting (FR-028, FR-029)
 
@@ -141,6 +149,8 @@ Without a read timeout an abandoned session may never end. The pool therefore co
 - Credentials never appear in errors, `util.inspect`, string conversion or JSON (NFR-SEC-002).
 - Unknown option keys are refused: a misspelt `tls` on `hdbsql://` would otherwise connect without TLS.
 - Values are bound, procedure names are validated as identifiers, and driver panics are contained as `DataError` with file and line only.
+- The error for an unknown URL option quotes nothing from the URL, in Node and Python.
+- `audit:lockfiles` also audits `node/package-lock.json`; its job in `security.yml` installs Node.
 - npm publishing, and its classical registry signatures, are not part of this change.
 
 ## 7. Testing Strategy
@@ -165,8 +175,9 @@ Targeted tests (the stand-in gets a `STALLFETCH` directive, whose first fetch is
 
 ### CI
 
-- `.config/mise`: `node = "24"`, `bun`, `deno`, a `node26` environment, refreshed locks; tasks `node:build`, `lint:node`, `test:node`, added to `ci`.
-- `ci.yml`, both jobs in `ci-gate`: `test-node` (ubuntu, macos, windows: build once, test on Node 24 and 26; lint, type check, Bun and Deno smoke tests on ubuntu) and `build-node` (release build of the 7 targets).
+- `.config/mise`: `node = "24"`, `bun`, `deno`, a `node26` environment, refreshed locks; tasks `node:build`, `lint:node`, `test:node`, `test:node-runtimes`, added to `ci`, and `test:node-lowest-peers`.
+- `tool-drift.py` compares Node with the `node@24` line, not the newest one; `RELEASE_LINES` is changed by hand when the Node floor moves.
+- `ci.yml`, both jobs in `ci-gate`: `test-node` (ubuntu, macos, windows: build once, test on Node 24 and 26; lint, type check, Bun and Deno smoke tests and the lowest supported peers on ubuntu) and `build-node` (release build of the 7 targets).
 - Linux targets build in `manylinux_2_28` and `musllinux_1_2` containers on native runners through `build-linux-binary.sh`, extended with a package argument and the musl rustup checksums. musl needs `-C target-feature=-crt-static`. darwin-x64 is cross-built and not load-tested.
 - Also `dependabot.yml` (npm, 7-day cooldown), `labeler.yml`, `codecov.yml`. `release.yml` is unchanged; `publish-crates.sh` skips `publish = false` crates.
 - The formal CI jobs run because `Cargo.toml`, `Cargo.lock`, `ci.yml` and `.config/mise/*` are formal paths.
@@ -177,17 +188,7 @@ The data path copies at least at encode and at decode; it is never described as 
 
 ## 9. Rollout Plan
 
-One pull request with seven commits, each building, linting and passing its tests on its own:
-
-1. `docs(specs)`: spec 012, this plan, tasks, index, constitution crate table
-2. `refactor(py)`: separate the core from PyO3 inside `hdbconnect-py`; no file moves
-3. `refactor`: move the separated files to `crates/hdbconnect-session`
-4. `feat(node)`: `hdbconnect-node` and `node/` with `connect`, `query`, parameters, streaming, TLS, errors, turns, direct-connection stopping; `test-node` on ubuntu
-5. `feat(node)`: `execute`, `executeBatch`, transactions, `call`, pool, `reset()` autocommit fix
-6. `ci`: 7-target builds, macOS and Windows legs, Node 26, Bun and Deno
-7. `docs`: `node/README.md`, root `README.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, ticked tasks
-
-Commits 1 to 4 are sequential; 5 and 6 can run in parallel; 7 comes last. FR-016 already shipped in #587.
+One pull request. Its commits, in order: specs; the extraction of `hdbconnect-session` (separation and move in one commit); the acceptance tests with API stubs; the Node package (streaming, DML, procedures, transactions and pool in one commit); CI, including the `test-node` job on all three systems; documentation; then the fixes found in validation and review. FR-016 already shipped in #587.
 
 ## 10. Constitution Compliance
 
@@ -217,10 +218,10 @@ All methods reject with `HanaError`, which carries `serverCode` when the server 
 | Item | Preconditions | Postconditions |
 |------|---------------|----------------|
 | `connect({url, tls?, fetchSize?, readTimeoutMs?, connectTimeoutMs = 30000})` | `hdbsql(s)` URL with credentials | Open connection, autocommit on. Errors never contain the URL or password |
-| `Connection.query(sql, params?, options?)` | One value per `?` | `Result`. Several result sets: `ProgrammingError`. No result set: the statement has run and the `Result` yields no chunk |
+| `Connection.query(sql, params?, options?)` | One value per `?` | `Result`. Several result sets: `ProgrammingError` saying that the statement ran. No result set: the statement has run and the `Result` yields no chunk |
 | `Connection.execute(sql, params?)` | One value per `?` | Affected rows, 0 for DDL. A result set gives `ProgrammingError` saying that the statement ran |
 | `Connection.executeBatch(sql, rows)` | Each row has one value per `?` | Total affected rows. A refused row sends nothing and the error names `row N`. No rows: 0, nothing sent |
-| `Connection.call(name, params?, options?)` | `proc` or `schema.proc`, IN parameters only | `Result[]` in server order, empty if none; readable in any order |
+| `Connection.call(name, params?, options?)` | `proc` or `schema.proc`, IN parameters only | `Result[]` in server order, empty if none; readable in any order. A floating `DECIMAL` without a scale: `ProgrammingError` saying that the statement ran, in `query` too |
 | `commit()`, `rollback()` | Connection open | Run in call order with the statements |
 | `autocommit` get/set | Connection open | Applies to calls made after the assignment |
 | `Connection.close()`, `[Symbol.asyncDispose]` | none | Idempotent; section 5. Uncommitted work is rolled back, or lost with a discarded session. Settles within about 5 s |

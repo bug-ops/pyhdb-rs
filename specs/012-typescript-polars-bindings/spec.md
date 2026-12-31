@@ -58,7 +58,7 @@ The data path is **not zero-copy**: it copies at least when the record batch is 
 - Writing from JavaScript DataFrames to HANA (first release)
 - Publishing to npm (a separate change; `package.json` stays private)
 - Upstream changes to `nodejs-polars`
-- Changes to the behaviour of the Python API or the MCP server (the Python internals are refactored for FR-015)
+- Changes to the behaviour of the Python API or the MCP server (the Python internals are refactored for FR-015). Two approved exceptions for the Python package: the error for an unknown connection URL option no longer names the option, and a very large batch size no longer aborts the process
 - Android and Windows arm64 builds
 - Output values of `OUT` and `INOUT` procedure parameters, as in [[005-python-dbapi/spec|005]]
 
@@ -162,13 +162,13 @@ THE SYSTEM SHALL pass query values to HANA only as bound parameters, never by SQ
 
 ### FR-008
 
-WHEN a parameter value cannot be represented exactly in its target type THE SYSTEM SHALL reject it with a typed error. This includes a JavaScript `number` that is not a safe integer bound to an integer column, and a `Date` that the target type cannot hold exactly (FR-024); `bigint` SHALL be accepted for 64-bit integers. Decimal and floating range checks SHALL be the shared ones in `hdbconnect-arrow`.
+WHEN a parameter value cannot be represented exactly in its target type THE SYSTEM SHALL reject it with a typed error. This includes a JavaScript `number` that is not a safe integer bound to an integer column, and a `Date` that the target type cannot hold exactly (FR-024); `bigint` SHALL be accepted for 64-bit integers. Decimal and floating range checks SHALL be the shared ones in `hdbconnect-arrow`. A number with more digits than a `DECIMAL` parameter holds SHALL be refused by this package; the Python package still cuts such digits off.
 
 **Priority**: must
 
 ### FR-009
 
-THE SYSTEM SHALL NOT emit `Decimal256` on the Polars path. For floating `DECIMAL` and `SMALLDECIMAL` columns it SHALL use a `Decimal128(38, scale)` mapping with the caller's `floatingDecimalScale`. There is no default scale: without it THE SYSTEM SHALL fail with a `ProgrammingError` that names the column and the option, before encoding. A value that does not fit the chosen scale SHALL fail unless the caller opted into rounding.
+THE SYSTEM SHALL NOT emit `Decimal256` on the Polars path. For floating `DECIMAL` and `SMALLDECIMAL` columns it SHALL use a `Decimal128(38, scale)` mapping with the caller's `floatingDecimalScale`. There is no default scale: without it THE SYSTEM SHALL fail with a `ProgrammingError` that names the column and the option, before encoding. The statement has run by then, and the error SHALL say so. A value that does not fit the chosen scale SHALL fail unless the caller opted into rounding.
 
 **Priority**: must
 
@@ -262,11 +262,13 @@ THE SYSTEM SHALL refuse unknown option keys and numeric options outside their ra
 | `batchSize`, `maxLobBytes` | positive safe integers |
 | `floatingDecimalScale` | integers accepted by the shared `Decimal128` mapping |
 
+A numeric option that is not a number SHALL give a `ProgrammingError` "<name> must be a number".
+
 **Priority**: must
 
 ### FR-024
 
-THE SYSTEM SHALL accept as parameter values `null`, `boolean`, `number`, `bigint`, `string`, `Uint8Array` and `Date`, and copy them at the time of the call. A safe integer binds as an integer (`-0` as 0), any other `number` as a float. A `bigint` outside 64 bits, `undefined`, an invalid `Date` and an ill-formed string SHALL be refused. A `Date` binds as UTC, and SHALL be refused with a `DataError` that names the string form to use when bound to `DATE` with a time other than UTC midnight, to `TIME` at all, or to `SECONDDATE` with milliseconds other than 0. The error SHALL NOT contain the value.
+THE SYSTEM SHALL accept as parameter values `null`, `boolean`, `number`, `bigint`, `string`, `Uint8Array` and `Date`, and copy them at the time of the call. A safe integer binds as an integer (`-0` as 0), any other `number` as a float. A `bigint` outside 64 bits, `undefined`, an invalid `Date` and an ill-formed string SHALL be refused. A `Date` binds as UTC, and SHALL be refused with a `DataError` that names the string form to use when bound to `DATE` with a time other than UTC midnight, to `TIME` at all, or to `SECONDDATE` with milliseconds other than 0. A value that a `DECIMAL` type cannot hold exactly SHALL be refused the same way (FR-008), in `query`, `execute`, `executeBatch` and `call`. The error SHALL NOT contain the value.
 
 **Priority**: must
 
@@ -278,7 +280,7 @@ THE SYSTEM SHALL make a result single-pass: a second iteration SHALL throw a `Pr
 
 ### FR-026
 
-WHEN `query` is used with a statement that has no result set THE SYSTEM SHALL run it and return a result that yields no chunk. A statement with several result sets SHALL give a `ProgrammingError`.
+WHEN `query` is used with a statement that has no result set THE SYSTEM SHALL run it and return a result that yields no chunk. A statement with several result sets SHALL give a `ProgrammingError` that says the statement ran.
 
 **Priority**: must
 
@@ -313,7 +315,7 @@ THE SYSTEM SHALL reject with a `HanaError` whose `code` is one of `InterfaceErro
 
 ### NFR-REL-001
 
-No data received from a server, and no value passed by a caller, SHALL panic the addon into a process abort or otherwise terminate the host process. Failures surface as JavaScript errors. This covers the known driver panic on out-of-range raw dates and times (#540).
+No data received from a server, and no value passed by a caller, SHALL panic the addon into a process abort or otherwise terminate the host process. Failures surface as JavaScript errors. This covers the known driver panic on out-of-range raw dates and times (#540), and a very large `batchSize`: memory reserved in advance SHALL NOT grow with the requested batch size beyond the default.
 
 ### NFR-SEC-001
 
@@ -321,7 +323,7 @@ The package SHALL enable the `aws-lc-rs` provider with `prefer-post-quantum` its
 
 ### NFR-SEC-002
 
-Credentials SHALL NOT appear in errors, logs, `util.inspect` output, string conversion or JSON serialization of any public object.
+Credentials SHALL NOT appear in errors, logs, `util.inspect` output, string conversion or JSON serialization of any public object. The error for an unknown connection URL option SHALL NOT quote anything from the URL.
 
 ### NFR-SEC-003
 
@@ -338,7 +340,7 @@ The number of copies on the result path SHALL be documented and the package SHAL
 | Target | Level |
 |--------|-------|
 | Node.js 24 LTS and 26 LTS | Supported, tested; Node 24 is the floor |
-| Bun, Deno | Best effort with smoke tests; Deno needs `--allow-ffi` plus read, env and sys permissions |
+| Bun, Deno | Best effort with smoke tests; Deno needs only `--allow-ffi` and `--allow-read` for the package; a peer library may ask for more |
 | Linux x64 and arm64 (gnu and musl), macOS x64 and arm64, Windows x64 | Prebuilt, matching `nodejs-polars` |
 | Windows arm64, Android, browsers | Not supported |
 
