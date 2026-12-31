@@ -24,6 +24,8 @@ ROOT: Final = Path(__file__).resolve().parents[2]
 COOLDOWN_DAYS: Final = 7
 # Python stays on the floor of requires-python; Lean follows the release that Aeneas is built with.
 PINNED_ON_PURPOSE: Final = frozenset({"lean", "python"})
+# Node.js stays on the oldest supported LTS line, whose releases are still followed.
+RELEASE_LINES: Final = {"node": "node@24"}
 BUILD_SCRIPT: Final = ".github/scripts/build-linux-binary.sh"
 RELEASE_WORKFLOW: Final = ".github/workflows/release.yml"
 PUBLISHER_SCRIPT: Final = ".github/scripts/fetch-mcp-publisher.sh"
@@ -133,7 +135,11 @@ def _pins() -> list[Pin]:
     )
     age = f"{COOLDOWN_DAYS}d"
     tools = [
-        Pin(tool, pinned, _output("mise", "latest", "--minimum-release-age", age, tool))
+        Pin(
+            tool,
+            pinned,
+            _output("mise", "latest", "--minimum-release-age", age, RELEASE_LINES.get(tool, tool)),
+        )
         for tool, pinned in _locked_versions().items()
         if tool not in PINNED_ON_PURPOSE
     ]
