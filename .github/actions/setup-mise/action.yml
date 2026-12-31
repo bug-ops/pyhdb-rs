@@ -16,7 +16,7 @@ runs:
   steps:
     # mise v2026.12.15; sha256 is that of the extracted binary, for the x64 Linux,
     # arm64 macOS and x64 Windows hosted runners.
-    - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+    - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
       with:
         version: 2026.12.15
         sha256: ${{ runner.os == 'Linux' && '4c77424757584f22625ded67881298f1a7131da2284ad60aab6b765f24c96b2d' || runner.os == 'macOS' && 'b49fa1881188ddc1b3e79f4667b8f1584be0749a981c4947d1b677fe20fc1ac9' || '1031dfb5ea7d261cde6c3a7c485ac9c7013997b8bb963ec407b7146707a92e66' }}
