@@ -29,13 +29,15 @@
 //!     .build())
 //! ```
 
+use hdbconnect_session::connect_spec::{ApplicationInfo, ConnectSpecBuilder, Credentials};
 use pyo3::prelude::*;
 use pyo3::types::PyType;
 
 use crate::config::PyConnectionConfig;
-use crate::connect_spec::{ApplicationInfo, ConnectSpecBuilder, Credentials};
+use crate::connect_spec::apply_config;
 use crate::connection::wrapper::PyConnection;
 use crate::cursor_holdability::PyCursorHoldability;
+use crate::error::PyHdbError;
 use crate::tls::PyTlsConfig;
 
 /// Implements a builder: the `#[pymethods]` that both builders share, plus its own `build`.
@@ -85,7 +87,7 @@ macro_rules! builder_methods {
             #[classmethod]
             fn from_url(_cls: &Bound<'_, PyType>, url: &str) -> PyResult<Self> {
                 Ok(Self {
-                    spec: ConnectSpecBuilder::from_url(url)?,
+                    spec: ConnectSpecBuilder::from_url(url).map_err(PyHdbError::from)?,
                     autocommit: true,
                 })
             }
@@ -185,7 +187,7 @@ macro_rules! builder_methods {
             ///     ```
             #[pyo3(text_signature = "(self, config)")]
             fn config(mut slf: PyRefMut<'_, Self>, config: PyConnectionConfig) -> PyRefMut<'_, Self> {
-                slf.spec.config = Some(config);
+                apply_config(&mut slf.spec, &config);
                 slf
             }
 
@@ -222,7 +224,7 @@ macro_rules! builder_methods {
                 mut slf: PyRefMut<'_, Self>,
                 holdability: PyCursorHoldability,
             ) -> PyRefMut<'_, Self> {
-                slf.spec.holdability = Some(holdability);
+                slf.spec.holdability = Some(holdability.into());
                 slf
             }
 
@@ -406,11 +408,13 @@ builder_methods!(
     fn build<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         use crate::async_support::AsyncPyConnection;
 
-        let spec = self.spec.build()?;
+        let spec = crate::connect_spec::build_spec(&self.spec)?;
         let autocommit = self.autocommit;
         crate::async_support::future_into_py(py, async move {
-            let session = spec.connect().await?;
-            session.set_autocommit(autocommit)?;
+            let session = spec.connect().await.map_err(PyHdbError::from)?;
+            session
+                .set_autocommit(autocommit)
+                .map_err(PyHdbError::from)?;
             Ok(AsyncPyConnection::new(session))
         })
     }

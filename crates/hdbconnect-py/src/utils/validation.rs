@@ -2,15 +2,10 @@
 
 use std::time::Duration;
 
+pub use hdbconnect_session::VALIDATION_QUERY;
 use pyo3::prelude::*;
 
 use crate::error::PyHdbError;
-
-/// Lightweight validation query for connection health checks.
-///
-/// SAP HANA's `DUMMY` table is equivalent to Oracle's `DUAL` - a special
-/// single-row, single-column table designed for this purpose.
-pub const VALIDATION_QUERY: &str = "SELECT 1 FROM DUMMY";
 
 /// Validates that a u32 parameter is positive (greater than 0).
 ///

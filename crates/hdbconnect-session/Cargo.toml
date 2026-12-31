@@ -1,0 +1,39 @@
+[package]
+name = "hdbconnect-session"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Connection core shared by the language bindings of pyhdb-rs"
+publish = false # Linked into the bindings, not published on its own
+readme = "README.md"
+keywords = ["sap", "hana", "database", "arrow"]
+categories = ["database"]
+
+[lints]
+workspace = true
+
+# Dependencies sorted ALPHABETICALLY
+[dependencies]
+arrow-array = { workspace = true }
+arrow-buffer = { workspace = true }
+arrow-schema = { workspace = true }
+deadpool = { workspace = true, features = ["managed"] }
+hdbconnect-arrow = { workspace = true }
+hdbconnect_async = { workspace = true }
+lru = { workspace = true }
+parking_lot = { workspace = true }
+percent-encoding = { workspace = true }
+rustls = { workspace = true, features = ["aws-lc-rs", "prefer-post-quantum"] }
+serde = { workspace = true }
+serde_db = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
+url = { workspace = true }
+
+[dev-dependencies]
+arrow-array = { workspace = true, features = ["ffi"] }
+proptest = { workspace = true }

@@ -4,27 +4,28 @@
 
 use std::sync::Arc;
 
+use hdbconnect_session::arrow_params::ArrowParameterStream;
+use hdbconnect_session::params::{ParameterBatch, ParameterRow};
+use hdbconnect_session::session::{Executed, Ingested, Session};
+use hdbconnect_session::statement::{StatementOutcome, total_row_count};
 use parking_lot::Mutex;
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyTuple};
 
 use super::future_into_py;
-use super::session_source::SessionSource;
+use super::session_source::PySessionSource;
 use crate::cursor::description::ColumnDescription;
 use crate::error::PyHdbError;
-use crate::session::{Executed, Ingested, Session};
-use crate::statement::{
-    RowCounts, StatementOutcome, build_description, description_list, total_row_count,
-};
-use crate::types::arrow_params::ArrowParameterStream;
-use crate::types::params::{ParameterBatch, ParameterRow};
+use crate::statement::{RowCountTuple, build_description, description_list};
+use crate::types::FromPython;
+use crate::types::arrow_params::ingest_statement;
 use crate::utils::procedure_call;
 
 /// What the cursor remembers about the last executed statement.
 struct LastStatement {
     description: Option<Vec<ColumnDescription>>,
     rowcount: i64,
-    per_row: Option<Arc<RowCounts>>,
+    per_row: Option<Arc<RowCountTuple>>,
 }
 
 impl Default for LastStatement {
@@ -52,7 +53,7 @@ fn settle(session: &Session, executed: Executed) -> LastStatement {
         StatementOutcome::RowCount(counts) => LastStatement {
             description: None,
             rowcount: total_row_count(counts),
-            per_row: per_row.map(Arc::new),
+            per_row: per_row.map(|counts| Arc::new(counts.into())),
         },
         StatementOutcome::Success | StatementOutcome::Multiple(_) => LastStatement::default(),
     };
@@ -66,7 +67,7 @@ fn settle(session: &Session, executed: Executed) -> LastStatement {
 /// Cursor of the async API.
 #[pyclass(name = "AsyncCursor", module = "pyhdb_rs._core")]
 pub struct AsyncPyCursor {
-    source: SessionSource,
+    source: PySessionSource,
     last: Arc<Mutex<LastStatement>>,
     #[pyo3(get, set)]
     arraysize: usize,
@@ -82,7 +83,7 @@ impl std::fmt::Debug for AsyncPyCursor {
 }
 
 impl AsyncPyCursor {
-    pub(crate) fn new(source: SessionSource) -> Self {
+    pub(crate) fn new(source: PySessionSource) -> Self {
         Self {
             source,
             last: Arc::default(),
@@ -102,8 +103,12 @@ impl AsyncPyCursor {
     ) -> PyResult<Bound<'py, PyAny>> {
         let last = Arc::clone(&self.last);
         self.source.run(py, |lease| async move {
-            let executed = lease.session.execute(&sql, parameters).await?;
-            *last.lock() = settle(&lease.session, executed);
+            let executed = lease
+                .session()
+                .execute(&sql, parameters)
+                .await
+                .map_err(PyHdbError::from)?;
+            *last.lock() = settle(lease.session(), executed);
             Ok(())
         })
     }
@@ -164,8 +169,12 @@ impl AsyncPyCursor {
         let batch = ParameterBatch::from_python(sequence)?;
         let last = Arc::clone(&self.last);
         self.source.run(py, |lease| async move {
-            let executed = lease.session.execute_batch(&sql, batch).await?;
-            *last.lock() = settle(&lease.session, executed);
+            let executed = lease
+                .session()
+                .execute_batch(&sql, batch)
+                .await
+                .map_err(PyHdbError::from)?;
+            *last.lock() = settle(lease.session(), executed);
             Ok(())
         })
     }
@@ -190,12 +199,16 @@ impl AsyncPyCursor {
         let stream = ArrowParameterStream::from_python(data)?;
         let last = Arc::clone(&self.last);
         self.source.run(py, |lease| async move {
-            let Ingested { rowcount, per_row } =
-                lease.session.execute_arrow_batches(&sql, stream).await?;
+            let statement = ingest_statement(&sql)?;
+            let Ingested { rowcount, per_row } = lease
+                .session()
+                .execute_arrow_batches(statement, stream)
+                .await
+                .map_err(PyHdbError::from)?;
             *last.lock() = LastStatement {
                 description: None,
                 rowcount,
-                per_row: per_row.map(Arc::new),
+                per_row: per_row.map(|counts| Arc::new(counts.into())),
             };
             Ok(())
         })
@@ -220,10 +233,14 @@ impl AsyncPyCursor {
         let inputs = parameters.map(Bound::unbind);
         let last = Arc::clone(&self.last);
         self.source.run(py, |lease| async move {
-            let executed = lease.session.execute(&sql, row).await?;
+            let executed = lease
+                .session()
+                .execute(&sql, row)
+                .await
+                .map_err(PyHdbError::from)?;
             *last.lock() = LastStatement {
                 description: None,
-                ..settle(&lease.session, executed)
+                ..settle(lease.session(), executed)
             };
             Ok(inputs)
         })

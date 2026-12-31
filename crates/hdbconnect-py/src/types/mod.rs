@@ -3,10 +3,16 @@
 pub(crate) mod arrow_params;
 pub mod conversion;
 pub(crate) mod params;
-pub mod prepared_cache;
-pub(crate) mod refusal;
-pub(crate) mod target;
-pub(crate) mod temporal;
 
 pub use conversion::hana_value_to_python;
-pub use prepared_cache::{CacheStatistics, PreparedStatementCache};
+use pyo3::prelude::*;
+
+/// Conversion of a Python object into a type of the shared crate, which the orphan rule
+/// keeps from having such a method of its own.
+pub(crate) trait FromPython: Sized {
+    /// What a refused object is reported as.
+    type Error;
+
+    /// Convert `obj`; nothing has been sent to the server if this fails.
+    fn from_python(obj: &Bound<'_, PyAny>) -> Result<Self, Self::Error>;
+}

@@ -4,7 +4,7 @@ use hdbconnect_arrow::DecimalBindError;
 
 /// A refusal to bind a value to a parameter.
 ///
-/// The message of each variant reaches Python unchanged as the text of a `DataError`; it
+/// The message of each variant reaches the caller unchanged as the text of a `DataError`; it
 /// never quotes the refused value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum BindRefusal {

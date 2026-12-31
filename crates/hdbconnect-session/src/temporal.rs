@@ -9,7 +9,7 @@
 //! - `SECONDDATE`: `index * 86_400 + second of day + 1`
 //! - `LONGDATE`: `index * 864_000_000_000 + 100 ns tick of day + 1`
 //!
-//! The Python `date(1, 1, 1)` is the first day of the proleptic Gregorian calendar and binds
+//! The date 0001-01-01 is the first day of the proleptic Gregorian calendar and binds
 //! the `DAYDATE` raw value 3, which HANA shows as `0001-01-03` on its Julian calendar.
 
 use arrow_array::temporal_conversions::date32_to_datetime;
@@ -35,6 +35,7 @@ const TICKS_PER_DAY: i64 = SECONDS_PER_DAY * TICKS_PER_SECOND;
 pub struct DayTicks(i64);
 
 impl DayTicks {
+    /// The start of a day.
     pub const MIDNIGHT: Self = Self(0);
 
     /// `None` unless `ticks` is within one day.
@@ -56,6 +57,7 @@ impl DayTicks {
         ))
     }
 
+    /// Ticks since midnight.
     pub const fn ticks(self) -> i64 {
         self.0
     }
@@ -143,7 +145,7 @@ pub fn iso_date(date: HanaDate) -> Result<String, BindRefusal> {
 /// `YYYY-MM-DDTHH:MM:SS[.FFFFFF[F]]` of the proleptic Gregorian calendar.
 ///
 /// The fraction is left out when zero and has six digits unless the value is finer than a
-/// microsecond, so a Python `datetime` reads back as its own `isoformat()`.
+/// microsecond, which is the ISO 8601 form host languages print themselves.
 pub fn iso_datetime(date: HanaDate, time: DayTicks) -> Result<String, BindRefusal> {
     let (hour, minute, second, microsecond) = time.clock();
     let fraction = time.ticks() % TICKS_PER_SECOND;

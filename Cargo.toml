@@ -58,6 +58,7 @@ deadpool = { version = "0.13", default-features = false }
 dhat = "0.3"
 futures-core = "0.3.34"
 hdbconnect-arrow = { path = "crates/hdbconnect-arrow", version = "0.7.0" }
+hdbconnect-session = { path = "crates/hdbconnect-session", version = "0.7.0" }
 hdbconnect_async = "0.33"
 hyper = "1.12"
 hyper-util = "0.1.21"

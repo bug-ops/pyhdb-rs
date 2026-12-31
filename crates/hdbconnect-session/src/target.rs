@@ -1,6 +1,6 @@
 //! Matching bound values against the parameter types of a prepared statement.
 //!
-//! Shared by the row-wise methods and `executemany_arrow`, so both apply the same rules.
+//! Shared by row-wise execution and Arrow ingest, so both apply the same rules.
 
 use std::fmt::Display;
 
@@ -12,7 +12,7 @@ use super::refusal::BindRefusal;
 use super::temporal::{
     DayTicks, daydate_raw, iso_date, iso_datetime, longdate_raw, seconddate_raw, secondtime_raw,
 };
-use crate::error::PyHdbError;
+use crate::error::HanaError;
 
 /// What the binding rules need to know about a parameter of a prepared statement.
 #[derive(Debug, Clone, Copy)]
@@ -46,13 +46,13 @@ pub struct Unbindable {
 
 impl Unbindable {
     /// The error for a date or datetime, which names the type and never the value.
-    pub(crate) fn refusal(self, subject: &str) -> PyHdbError {
+    pub(crate) fn refusal(self, subject: &str) -> HanaError {
         let noun = match self.class {
             ValueClass::Date => "a date",
             ValueClass::DateTime => "a datetime",
             _ => "a value",
         };
-        PyHdbError::data(format!(
+        HanaError::data(format!(
             "{subject}: {noun} cannot be bound to a {:?} parameter",
             self.parameter
         ))

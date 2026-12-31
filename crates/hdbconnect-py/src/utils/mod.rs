@@ -4,9 +4,8 @@
 //! connection implementations to eliminate code duplication.
 
 mod procedure;
-pub mod url_parser;
 pub mod validation;
 
+pub use hdbconnect_session::url_parser::{ClientLocale, ParsedConnectionUrl};
 pub(crate) use procedure::procedure_call;
-pub use url_parser::{ClientLocale, ParsedConnectionUrl};
 pub use validation::{VALIDATION_QUERY, parse_timeout_secs, validate_positive_u32};

@@ -1615,9 +1615,29 @@ name = "hdbconnect-py"
 version = "0.7.0"
 dependencies = [
  "arrow-array",
- "arrow-buffer",
  "arrow-schema",
  "codspeed-criterion-compat",
+ "hdbconnect-arrow",
+ "hdbconnect-session",
+ "hdbconnect_async",
+ "parking_lot 0.13.0",
+ "proptest",
+ "pyo3",
+ "pyo3-arrow",
+ "pyo3-async-runtimes",
+ "rustls",
+ "thiserror 2.0.24",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "hdbconnect-session"
+version = "0.7.0"
+dependencies = [
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-schema",
  "deadpool",
  "hdbconnect-arrow",
  "hdbconnect_async",
@@ -1625,9 +1645,6 @@ dependencies = [
  "parking_lot 0.13.0",
  "percent-encoding",
  "proptest",
- "pyo3",
- "pyo3-arrow",
- "pyo3-async-runtimes",
  "rustls",
  "serde",
  "serde_db",
