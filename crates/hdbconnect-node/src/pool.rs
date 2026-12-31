@@ -19,8 +19,11 @@ use crate::promise::settle;
 #[napi(object, object_from_js = false)]
 #[derive(Debug)]
 pub struct PoolState {
+    /// Sessions the pool holds now, lent and idle.
     pub size: u32,
+    /// Idle sessions ready to be lent.
     pub available: u32,
+    /// The configured largest number of sessions.
     pub max_size: u32,
 }
 
@@ -54,6 +57,7 @@ fn count(value: usize) -> u32 {
 
 #[napi]
 impl NativePool {
+    /// The occupancy at the moment of reading.
     #[napi(getter, catch_unwind)]
     pub fn status(&self) -> PoolState {
         let status = self.pool.status();

@@ -54,6 +54,8 @@ Leaving the loop early, or `result.close()`, stops the fetching and keeps the co
 | `decimalRounding`      | `"exact"`      | `"halfEven"` rounds digits beyond the scale instead of failing                                                                                          |
 | `timestampUnit`        | `"nanosecond"` | `"microsecond"` for dates outside 1677 to 2262                                                                                                          |
 
+A chunk is bounded by rows only, so wide rows give large chunks; lower `batchSize` for them.
+
 ## Statements and transactions
 
 ```typescript

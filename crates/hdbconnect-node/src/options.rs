@@ -38,10 +38,15 @@ pub enum TlsInput {
 #[napi(object, object_to_js = false)]
 #[derive(Debug)]
 pub struct ConnectInput {
+    /// Connection URL with credentials.
     pub url: String,
+    /// Replaces what the URL says about TLS.
     pub tls: Option<TlsInput>,
+    /// Rows per fetch from the server.
     pub fetch_size: Option<f64>,
+    /// Time limit of one server answer; 0 means none.
     pub read_timeout_ms: Option<f64>,
+    /// Time limit of the connection attempt.
     pub connect_timeout_ms: Option<f64>,
 }
 
@@ -49,11 +54,17 @@ pub struct ConnectInput {
 #[napi(object, object_to_js = false)]
 #[derive(Debug)]
 pub struct PoolInput {
+    /// Connection URL with credentials.
     pub url: String,
+    /// Replaces what the URL says about TLS.
     pub tls: Option<TlsInput>,
+    /// Rows per fetch from the server.
     pub fetch_size: Option<f64>,
+    /// Time limit of one server answer; 0 means none.
     pub read_timeout_ms: Option<f64>,
+    /// Largest number of lent and idle connections.
     pub max_size: Option<f64>,
+    /// Time limit of one acquisition.
     pub acquire_timeout_ms: Option<f64>,
 }
 
@@ -61,7 +72,9 @@ pub struct PoolInput {
 #[napi(string_enum = "camelCase")]
 #[derive(Debug)]
 pub enum RoundingInput {
+    /// Refuse a value with more digits.
     Exact,
+    /// Round to the nearest, ties to even.
     HalfEven,
 }
 
@@ -69,7 +82,9 @@ pub enum RoundingInput {
 #[napi(string_enum = "camelCase")]
 #[derive(Debug)]
 pub enum TimestampUnitInput {
+    /// Arrow timestamps in nanoseconds.
     Nanosecond,
+    /// Arrow timestamps in microseconds.
     Microsecond,
 }
 
@@ -77,25 +92,35 @@ pub enum TimestampUnitInput {
 #[napi(object, object_to_js = false)]
 #[derive(Debug, Default)]
 pub struct QueryInput {
+    /// Largest number of rows per chunk.
     pub batch_size: Option<f64>,
+    /// A larger LOB fails the read.
     pub max_lob_bytes: Option<f64>,
+    /// Scale of the columns whose `DECIMAL` has no fixed one.
     pub floating_decimal_scale: Option<f64>,
+    /// What happens to digits beyond the scale.
     pub decimal_rounding: Option<RoundingInput>,
+    /// Unit of the timestamp columns.
     pub timestamp_unit: Option<TimestampUnitInput>,
 }
 
 /// What `connect` needs.
 #[derive(Debug)]
 pub struct ConnectSettings {
+    /// How to open the session.
     pub builder: ConnectSpecBuilder,
+    /// Time limit of the connection attempt.
     pub timeout: Duration,
 }
 
 /// What `createPool` needs.
 #[derive(Debug)]
 pub struct PoolSettings {
+    /// How to open each session.
     pub builder: ConnectSpecBuilder,
+    /// Largest number of lent and idle connections.
     pub max_size: NonZeroUsize,
+    /// Time limit of one acquisition.
     pub acquire_timeout: Duration,
 }
 

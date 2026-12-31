@@ -166,11 +166,14 @@ impl Core {
         })
     }
 
+    /// Refuse every call from now on; `true` for the first closer, which `close` must be told.
+    fn begin_close(&self) -> bool {
+        self.closing
+            .send_if_modified(|closing| !std::mem::replace(closing, true))
+    }
+
     /// Close the session, or return it to its pool. Settles within about the grace period.
-    async fn close(self: Arc<Self>) {
-        let first = self
-            .closing
-            .send_if_modified(|closing| !std::mem::replace(closing, true));
+    async fn close(self: Arc<Self>, first: bool) {
         if !first {
             let mut closed = self.closed.subscribe();
             // Fails only without a sender, and `self` owns one.
@@ -235,7 +238,8 @@ impl Core {
         let core = Arc::clone(self);
         spawn(async move {
             turn.wait().await;
-            core.close().await;
+            let first = core.begin_close();
+            core.close(first).await;
         });
     }
 }
@@ -248,6 +252,7 @@ pub struct NativeConnection {
 }
 
 impl NativeConnection {
+    /// The connection over `source`, with autocommit on.
     pub fn new(source: SessionSource) -> Self {
         Self {
             core: Core::new(source),
@@ -299,6 +304,7 @@ fn affected_rows(outcome: StatementOutcome) -> Result<i64, HanaError> {
 )]
 #[napi]
 impl NativeConnection {
+    /// Whether the calls made from now on commit by themselves.
     #[napi(getter, catch_unwind)]
     pub fn autocommit(&self, env: Env) -> napi::Result<bool> {
         thrown(env, self.core.ensure_open())?;
@@ -401,6 +407,7 @@ impl NativeConnection {
         })
     }
 
+    /// Commits the current transaction.
     #[napi(catch_unwind, ts_return_type = "Promise<void>")]
     pub fn commit<'env>(&self, env: &'env Env) -> napi::Result<Object<'env>> {
         thrown(*env, self.core.ensure_open())?;
@@ -409,6 +416,7 @@ impl NativeConnection {
         })
     }
 
+    /// Rolls the current transaction back.
     #[napi(catch_unwind, ts_return_type = "Promise<void>")]
     pub fn rollback<'env>(&self, env: &'env Env) -> napi::Result<Object<'env>> {
         thrown(*env, self.core.ensure_open())?;
@@ -417,11 +425,14 @@ impl NativeConnection {
         })
     }
 
+    /// Refuses further calls at once; resolves when the session is closed or back in its pool.
     #[napi(catch_unwind, ts_return_type = "Promise<void>")]
     pub fn close<'env>(&self, env: &'env Env) -> napi::Result<Object<'env>> {
         let core = Arc::clone(&self.core);
+        // Set here: a call made right after this one must already find the connection closed.
+        let first = core.begin_close();
         settle(env, async move {
-            core.close().await;
+            core.close(first).await;
             Ok(())
         })
     }
