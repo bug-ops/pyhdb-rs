@@ -132,6 +132,22 @@ pub enum ConfigError {
     #[error("no certificate found in {0}")]
     NoCertificates(String),
 
+    /// A URL option that is set by its presence was given a value other than `true`.
+    #[error("URL option {0} takes no value")]
+    FlagWithValue(&'static str),
+
+    /// The `db` option of the connection URL is empty.
+    #[error("URL option db needs a value")]
+    EmptyDatabase,
+
+    /// The connection URL holds an unencoded `#`.
+    #[error("the connection URL has a fragment; write '#' as %23")]
+    UrlFragment,
+
+    /// The path and the `db` option of the connection URL name different databases.
+    #[error("URL option db conflicts with the database in the URL path")]
+    DatabaseConflict,
+
     /// The certificate directory cannot be written into a connection URL.
     #[error("the temporary directory is not UTF-8")]
     NonUtf8TempDir,

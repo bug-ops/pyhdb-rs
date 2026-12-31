@@ -43,8 +43,10 @@ Or use VS Code with the Jupyter extension.
 Before running notebooks, set your HANA connection details:
 
 ```bash
-export HANA_TEST_URI="hdbsql://user:password@host:39017"
+export HANA_TEST_URI="hdbsqls://user:password@host:39017"
 ```
+
+`hdbsqls://` encrypts the connection and trusts the bundled Mozilla roots; for your own certificate authority, see [TLS certificates](../../python/README.md#tls-certificates).
 
 Notebooks 01 to 04 read `HANA_TEST_URI`. Other notebooks read separate variables such as `HANA_USER` and `HANA_PASSWORD`, or need the connection settings edited in the cells.
 
@@ -82,7 +84,7 @@ Production-ready async pools:
 from pyhdb_rs.aio import ConnectionPoolBuilder
 
 pool = (ConnectionPoolBuilder()
-    .url("hdbsql://user:pass@host:30015")
+    .url("hdbsqls://user:pass@host:30015")
     .max_size(20)
     .tls(TlsConfig.with_system_roots())
     .build())
@@ -122,7 +124,7 @@ pool = (ConnectionPoolBuilder()
 import pyhdb_rs
 import polars as pl
 
-conn = pyhdb_rs.connect("hdbsql://user:pass@host:30015")
+conn = pyhdb_rs.connect("hdbsqls://user:pass@host:30015")
 reader = conn.execute_arrow("SELECT * FROM customers")
 df = pl.DataFrame(reader)
 ```
@@ -145,7 +147,7 @@ conn = (ConnectionBuilder()
 from pyhdb_rs.aio import ConnectionPoolBuilder
 
 pool = (ConnectionPoolBuilder()
-    .url("hdbsql://user:pass@host:30015")
+    .url("hdbsqls://user:pass@host:30015")
     .max_size(10)
     .build())
 
@@ -183,7 +185,7 @@ async with pool.acquire() as conn:
 
 Check your connection string format:
 ```
-hdbsql://[USER[:PASSWORD]@]HOST[:PORT][?db=TENANT]
+hdbsqls://[USER[:PASSWORD]@]HOST[:PORT][?db=TENANT]
 ```
 
 ### TLS Certificate Issues

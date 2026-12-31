@@ -228,7 +228,7 @@ class ConnectionBuilder:
             .build())
 
         # From URL with TLS override
-        conn = (ConnectionBuilder.from_url("hdbsql://user:pass@host:30015")
+        conn = (ConnectionBuilder.from_url("hdbsqls://user:pass@host:30015")
             .tls(TlsConfig.from_certificate(cert_pem))
             .build())
     """
@@ -246,9 +246,10 @@ class ConnectionBuilder:
 
         The URL provides initial values that can be overridden with builder methods.
         If the URL scheme is `hdbsqls://`, TLS with system roots is automatically enabled.
+        For your own certificate authority see "TLS certificates" in the package README.
 
         Args:
-            url: Connection URL in format `hdbsql://user:pass@host:port[/database]`
+            url: Connection URL in format `hdbsqls://user:pass@host:port[/database]`
 
         Returns:
             ConnectionBuilder initialized with URL values.
@@ -259,7 +260,7 @@ class ConnectionBuilder:
         Example::
 
             # Parse URL, then override TLS
-            builder = (ConnectionBuilder.from_url("hdbsql://user:pass@host:30015")
+            builder = (ConnectionBuilder.from_url("hdbsqls://user:pass@host:30015")
                 .tls(TlsConfig.from_certificate(cert_pem)))
         """
         ...
@@ -474,9 +475,10 @@ class AsyncConnectionBuilder:
 
         The URL provides initial values that can be overridden with builder methods.
         If the URL scheme is `hdbsqls://`, TLS with system roots is automatically enabled.
+        For your own certificate authority see "TLS certificates" in the package README.
 
         Args:
-            url: Connection URL in format `hdbsql://user:pass@host:port[/database]`
+            url: Connection URL in format `hdbsqls://user:pass@host:port[/database]`
 
         Returns:
             AsyncConnectionBuilder initialized with URL values.
@@ -775,7 +777,7 @@ class ConnectionConfig:
             lob_read_length=10_000_000, # 10MB LOB chunks
             read_timeout=60.0,          # 60 second timeout
         )
-        conn = connect("hdbsql://...", config=config)
+        conn = connect("hdbsqls://...", config=config)
     """
 
     DEFAULT_FETCH_SIZE: int
@@ -1012,7 +1014,7 @@ class Connection:
 
     Example::
 
-        conn = pyhdb_rs.connect("hdbsql://user:pass@host:30015")
+        conn = pyhdb_rs.connect("hdbsqls://user:pass@host:30015")
         cursor = conn.cursor()
         cursor.execute("SELECT * FROM DUMMY")
         print(cursor.fetchone())
@@ -1099,7 +1101,9 @@ class Connection:
         """Create a new connection.
 
         Args:
-            url: Connection URL in format hdbsql://user:pass@host:port
+            url: Connection URL in format hdbsqls://user:pass@host:port. It trusts the
+                bundled Mozilla roots; for your own certificate authority see "TLS
+                certificates" in the package README. hdbsql:// connects without TLS.
 
         Raises:
             InterfaceError: If URL is invalid
@@ -1789,7 +1793,9 @@ def connect(
     """Connect to a SAP HANA database.
 
     Args:
-        url: Connection URL in format hdbsql://user:pass@host:port
+        url: Connection URL in format hdbsqls://user:pass@host:port. It trusts the
+            bundled Mozilla roots; for your own certificate authority see "TLS
+            certificates" in the package README. hdbsql:// connects without TLS.
         config: Optional connection configuration for tuning performance
 
     Returns:
@@ -1801,11 +1807,11 @@ def connect(
 
     Example::
 
-        conn = pyhdb_rs.connect("hdbsql://SYSTEM:password@localhost:39017")
+        conn = pyhdb_rs.connect("hdbsqls://SYSTEM:password@hana.example.com:39017")
 
         # With configuration
         config = ConnectionConfig(fetch_size=50000, read_timeout=60.0)
-        conn = pyhdb_rs.connect("hdbsql://...", config=config)
+        conn = pyhdb_rs.connect("hdbsqls://...", config=config)
     """
     ...
 
@@ -2152,7 +2158,7 @@ class ConnectionPoolBuilder:
     Example::
 
         pool = (ConnectionPoolBuilder()
-            .url("hdbsql://user:pass@host:30015")
+            .url("hdbsqls://user:pass@host:30015")
             .max_size(20)
             .network_group("ha-group")
             .build())
@@ -2166,7 +2172,9 @@ class ConnectionPoolBuilder:
         """Set the connection URL.
 
         Args:
-            url: Connection URL in format hdbsql://user:pass@host:port
+            url: Connection URL in format hdbsqls://user:pass@host:port. It trusts the
+                bundled Mozilla roots; for your own certificate authority see "TLS
+                certificates" in the package README. hdbsql:// connects without TLS.
 
         Returns:
             Self for method chaining.

@@ -132,6 +132,7 @@ class MessageType(IntEnum):
     DROP_STATEMENT = 70
     FETCH_NEXT = 71
     DISCONNECT = 77
+    DB_CONNECT_INFO = 82
 
 
 class PartKind(IntEnum):

@@ -34,8 +34,8 @@ const UNREAD_CONFIG_WARNING: &str =
     reason = "independent command line flags"
 )]
 struct Args {
-    /// HANA connection URL (hdbsql://host:port); give the credentials with `HANA_USER` and
-    /// `HANA_PASSWORD_FILE`
+    /// HANA connection URL (hdbsqls://host:port[/database]); give the credentials with
+    /// `HANA_USER` and `HANA_PASSWORD_FILE`
     #[arg(short, long)]
     url: Option<String>,
 

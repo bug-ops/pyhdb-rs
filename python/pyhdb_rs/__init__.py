@@ -5,12 +5,15 @@ A Rust-based driver providing:
 - Native Apache Arrow support for zero-copy data transfer
 - Thread-safe connection sharing
 
+``hdbsqls://`` encrypts the connection and trusts the bundled Mozilla roots; for your
+own certificate authority see "TLS certificates" in the package README.
+
 Basic usage::
 
     from pyhdb_rs import ConnectionBuilder
     import polars as pl
 
-    conn = ConnectionBuilder.from_url("hdbsql://user:pass@host:39017").build()
+    conn = ConnectionBuilder.from_url("hdbsqls://user:pass@host:39017").build()
     reader = conn.execute_arrow("SELECT * FROM SALES_ITEMS")
     df = pl.DataFrame(reader)
     conn.close()
