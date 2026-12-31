@@ -31,7 +31,7 @@ This project adheres to the Contributor Covenant code of conduct. By participati
 ### Prerequisites
 
 - Rust 1.100+ (see `rust-version` in Cargo.toml for MSRV); `rust-toolchain.toml` selects the `stable` channel with clippy, and rustup manages Rust, not mise
-- [mise](https://mise.jdx.dev) installs the pinned Python, uv, cargo-nextest, cargo-deny, cargo-llvm-cov, cargo-hack, zizmor, actionlint and Lean from `.config/mise/` (locked per platform) and runs the project tasks (`mise tasks`)
+- [mise](https://mise.jdx.dev) installs the pinned Python, uv, cargo-nextest, cargo-deny, cargo-llvm-cov, cargo-hack, zizmor, actionlint, Node.js, Bun, Deno and Lean from `.config/mise/` (locked per platform) and runs the project tasks (`mise tasks`)
 - maturin, ruff, mypy and pytest are pinned in `python/uv.lock` and run through uv
 
 ### Installation
@@ -175,6 +175,21 @@ cargo llvm-cov --workspace --all-features --exclude hdbconnect-py
 ```
 
 The same checks run as mise tasks: `mise run test:rust`, `mise run test:rust-py`, `mise run test:doc`, `mise run test:python` (after `mise run wheel:build` and `mise run py:install-wheel`) and `mise run coverage:rust`. Python benchmarks run with `mise run bench:python`. `mise run doc:docsrs` builds the docs of `hdbconnect-arrow` and `hdbconnect-mcp` as docs.rs does, with every feature, and needs the nightly toolchain.
+
+### Node.js package
+
+`node/` holds the TypeScript layer, `crates/hdbconnect-node` the addon behind it. The tests run against the HANA stand-in of `tests/e2e`, so they need Python and the `openssl` CLI, but no database.
+
+```bash
+mise run node:build          # npm ci, the addon and the TypeScript layer
+mise run lint:node           # Biome and type checks
+mise run test:node           # node --test
+mise run test:node-runtimes  # smoke test on Bun and Deno
+```
+
+`mise run test:node-lowest-peers` reads the output with the lowest supported `nodejs-polars` and `apache-arrow`; run `npm ci` in `node/` afterwards to get the locked versions back.
+
+`MISE_ENV=node26 mise run test:node` runs the tests on Node.js 26. After a change to the addon, `npm run build` in `node/` rebuilds it.
 
 ### End-to-end tests
 

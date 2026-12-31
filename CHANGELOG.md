@@ -56,6 +56,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`pyhdb-rs` (npm)**: TypeScript and JavaScript package for Node.js yielding Arrow IPC streams, with DML, procedures, transactions and pooling; not yet published (#579)
 - **Specs**: draft specification for an opt-in microsecond Arrow timestamp unit (#523)
 - **`hdbconnect-arrow`**: `TimestampUnit::Microsecond`, `ArrowTypeOptions` and `Identifier` (#550)
 - **`pyhdb-rs`**: `ArrowConfig(timestamp_unit=)`, `execute_arrow(parameters=)`, sync `ConnectionBuilder.autocommit`, NumPy and pandas parameter values (#550)
