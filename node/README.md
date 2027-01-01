@@ -2,7 +2,7 @@
 
 SAP HANA results as Apache Arrow IPC streams, without SAP client libraries. A native addon over the same Rust core as the `pyhdb_rs` Python package.
 
-**Note:** the package is not published to npm yet, and it has not been run against a real SAP HANA. Its tests run against a protocol stand-in.
+**Note:** the package has not been run against a real SAP HANA. Its tests run against a protocol stand-in.
 
 ## Requirements
 
@@ -11,9 +11,19 @@ SAP HANA results as Apache Arrow IPC streams, without SAP client libraries. A na
 - Deno needs `--allow-ffi` and `--allow-read`; a peer library may ask for more.
 - [`nodejs-polars`](https://www.npmjs.com/package/nodejs-polars) (`>=0.25.1 <0.27`) and [`apache-arrow`](https://www.npmjs.com/package/apache-arrow) (`>=20 <22`) are optional peers, to read the chunks.
 
+## Install
+
+Install from npm once a version is released, otherwise build from source.
+
+```bash
+npm install pyhdb-rs
+```
+
+The registry signatures and the provenance of an npm package are classical ECDSA, with no post-quantum option ([#609](https://github.com/bug-ops/pyhdb-rs/issues/609)).
+
 ## Build from source
 
-A Rust toolchain is required.
+A Rust toolchain is required. `npm run build` gives the optimized release addon and takes several minutes; `npm run build:dev` is the faster development build.
 
 ```bash
 cd node

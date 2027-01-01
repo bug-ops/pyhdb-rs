@@ -1,5 +1,5 @@
 # The tool pins of .config/mise, the mise version of setup-mise and the release pins (rustup, Rust,
-# the manylinux, BuildKit and SBOM scanner images, mcp-publisher) have no update bot. This report
+# the quay.io/pypa, BuildKit and SBOM scanner images, mcp-publisher) have no update bot. This report
 # fails when one of them is behind, so that the drift is noticed.
 name: Tool drift
 

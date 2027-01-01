@@ -24,11 +24,19 @@ def old_vs_new_connection() -> None:
 
     # NEW STYLE (recommended)
     print("\nNew style (v0.3.0 - recommended):")
-    conn_new = ConnectionBuilder().host("host").port(30015).credentials("user", "pass").build()
+    conn_new = (
+        ConnectionBuilder()
+        .host("host")
+        .port(30015)
+        .credentials("user", "pass")
+        .tls(TlsConfig.with_system_roots())
+        .build()
+    )
     print("  conn = (ConnectionBuilder()")
     print("      .host('host')")
     print("      .port(30015)")
     print("      .credentials('user', 'pass')")
+    print("      .tls(TlsConfig.with_system_roots())")
     print("      .build())")
     conn_new.close()
 
@@ -110,6 +118,7 @@ def cursor_holdability_new() -> None:
         .host("hana.example.com")
         .credentials("SYSTEM", "password")
         .cursor_holdability(CursorHoldability.CommitAndRollback)
+        .tls(TlsConfig.with_system_roots())
         .build()
     )
 
@@ -117,6 +126,7 @@ def cursor_holdability_new() -> None:
     print("      .host('hana.example.com')")
     print("      .credentials('SYSTEM', 'password')")
     print("      .cursor_holdability(CursorHoldability.CommitAndRollback)")
+    print("      .tls(TlsConfig.with_system_roots())")
     print("      .build())")
 
     print("\nVariants:")
@@ -140,6 +150,7 @@ def network_group_new() -> None:
         .host("hana-ha.example.com")
         .credentials("SYSTEM", "password")
         .network_group("production")
+        .tls(TlsConfig.with_system_roots())
         .build()
     )
 
@@ -147,6 +158,7 @@ def network_group_new() -> None:
     print("      .host('hana-ha.example.com')")
     print("      .credentials('SYSTEM', 'password')")
     print("      .network_group('production')")
+    print("      .tls(TlsConfig.with_system_roots())")
     print("      .build())")
 
     print("\nUseful for:")

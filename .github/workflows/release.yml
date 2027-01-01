@@ -15,7 +15,8 @@ permissions:
   contents: read
 
 jobs:
-  # The tag, crate version, sample Deployment and server.json must agree; a dry run only warns.
+  # The tag, crate version, sample Deployment, server.json and the npm manifests must agree; a dry
+  # run only warns.
   verify-version:
     name: Verify release version
     runs-on: ubuntu-latest
@@ -50,6 +51,11 @@ jobs:
           if ! jq -e --arg version "$version" --arg image "$image" \
             '.version == $version and [.packages[].identifier] == [$image]' server.json >/dev/null; then
             mismatch "server.json must have version $version and name the image $image"
+          fi
+          if ! jq -e --arg version "$version" '.version == $version' node/package.json >/dev/null ||
+            ! jq -e --arg version "$version" '[.version, .packages[""].version] == [$version, $version]' \
+              node/package-lock.json >/dev/null; then
+            mismatch "node/package.json and node/package-lock.json must have version $version"
           fi
 
   build-wheels:
@@ -134,6 +140,8 @@ jobs:
           working-directory: python
           command: sdist
           args: --out dist
+      - name: Check the licenses in the sdist
+        run: python3 .github/scripts/check-package-licenses.py python/dist/*.tar.gz
       - name: Upload sdist
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -150,15 +158,14 @@ jobs:
       matrix:
         include:
           # Linux glibc: built natively inside manylinux_2_28 (the glibc floor of the binary).
-          # The digest is the pin, the tag says which image it names.
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             archive: tar.gz
-            image: quay.io/pypa/manylinux_2_28_x86_64:2026.12.19-1@sha256:70ef1f19865cfe172f19bc340a8937d119f29a00822803ae3f1880a6e5ae4de7
+            in-image: true
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             archive: tar.gz
-            image: quay.io/pypa/manylinux_2_28_aarch64:2026.12.19-1@sha256:1f465d74b21124b939ef162897c89b92d97d287e3e82480618edd5a9ae5126a6
+            in-image: true
           # Linux x86_64 (musl - static binary)
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
@@ -177,7 +184,6 @@ jobs:
             archive: zip
     env:
       TARGET: ${{ matrix.target }}
-      IMAGE: ${{ matrix.image }}
       ARCHIVE: hdbconnect-mcp-${{ matrix.target }}.${{ matrix.archive }}
       BINARY_NAME: ${{ matrix.os == 'windows-latest' && 'hdbconnect-mcp.exe' || 'hdbconnect-mcp' }}
     steps:
@@ -185,7 +191,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3 # v1.3.0
-        if: "!matrix.image"
+        if: "!matrix.in-image"
         with:
           targets: ${{ matrix.target }}
           cache: false # published binaries are built without caches
@@ -197,14 +203,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y musl-tools
       - name: Build binary (manylinux_2_28 image)
-        if: matrix.image
-        run: docker run --rm -v "$PWD:/io" -w /io "$IMAGE" bash .github/scripts/build-linux-binary.sh "$TARGET"
+        if: matrix.in-image
+        run: .github/scripts/build-in-image.sh "$TARGET" hdbconnect-mcp
       - name: Build binary
-        if: "!matrix.image"
+        if: "!matrix.in-image"
         shell: bash
         run: cargo build --locked --release -p hdbconnect-mcp --features http,auth --target "$TARGET"
       - name: Smoke test on the oldest supported distributions
-        if: matrix.image
+        if: matrix.in-image
         run: |
           for distro in debian:12 ubuntu:22.04 rockylinux:9; do
             echo "$distro"
@@ -522,6 +528,131 @@ jobs:
           # Sibling crates may have been published seconds ago, by this run or the one it repeats;
           # Cargo.lock still pins third-party versions.
           CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE: allow
+
+  # No job of the release or of another publisher needs the npm jobs, so that npm cannot block it.
+  build-node:
+    name: Build Node.js addon (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+          - os: macos-latest
+            target: x86_64-apple-darwin
+          # Also uploads the type declarations: a Linux leg does not generate them.
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            types: true
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/build-node
+        with:
+          target: ${{ matrix.target }}
+          cache: false
+      - name: Upload the addon
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: node-addon-${{ matrix.target }}
+          path: |
+            node/native/*.node
+            ${{ matrix.types && 'node/native/index.d.ts' || '' }}
+          if-no-files-found: error
+          retention-days: 3
+
+  pack-npm:
+    name: Pack the npm package
+    needs: [build-node]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-mise
+        with:
+          install-args: node
+      - name: Download the addons
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: node-addon-*
+          path: node/native
+          merge-multiple: true
+      - name: Pack, check and install the package
+        working-directory: node
+        env:
+          MISE_EXEC_AUTO_INSTALL: "false"
+        # The one install is of the tarball built here, which is what is under test.
+        run: | # zizmor: ignore[adhoc-packages]
+          set -euo pipefail
+          # On PATH for the consumer project too, which is outside the mise configuration.
+          PATH="$(dirname "$(mise which node)"):$PATH"
+          npm ci
+          npm run build:ts
+          expected=$(printf 'native/pyhdb-rs.%s.node\n' darwin-arm64 darwin-x64 linux-arm64-gnu \
+            linux-arm64-musl linux-x64-gnu linux-x64-musl win32-x64-msvc)
+          found=$(printf '%s\n' native/*.node | LC_ALL=C sort)
+          if [[ $found != "$expected" ]]; then
+            echo "::error::native/ must hold exactly the seven addons, found: ${found//$'\n'/ }"
+            exit 1
+          fi
+          # Private only in the tree, where it stops a local npm publish.
+          npm pkg delete private
+          tarball=$PWD/$(npm pack --silent)
+          python3 ../.github/scripts/check-package-licenses.py "$tarball"
+          mkdir "$RUNNER_TEMP/consumer"
+          cd "$RUNNER_TEMP/consumer"
+          npm init --yes >/dev/null
+          npm install "$tarball"
+          node --input-type=module --eval 'await import("pyhdb-rs")'
+      - name: Upload the package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-package
+          path: node/*.tgz
+          if-no-files-found: error
+          retention-days: 3
+
+  publish-npm:
+    name: Publish to npm
+    if: github.event_name == 'push' && vars.NPM_PUBLISH == 'true' && !contains(github.ref_name, '-')
+    needs: [verify-version, pack-npm]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # An environment of its own, so that no other publishing identity can publish to npm.
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write # trusted publishing and provenance, no stored token
+    env:
+      # Nothing but Node.js is downloaded in a job that can request a publishing token.
+      MISE_EXEC_AUTO_INSTALL: "false"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-mise
+        with:
+          install-args: node
+      - name: Download the package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-package
+          path: ${{ runner.temp }}/npm
+      - name: Publish
+        run: mise exec -- .github/scripts/publish-npm.sh "$RUNNER_TEMP"/npm/pyhdb-rs-*.tgz
 
   create-release:
     name: Create GitHub Release

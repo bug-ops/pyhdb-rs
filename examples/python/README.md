@@ -114,6 +114,7 @@ conn = (ConnectionBuilder()
     .host("hana-ha.example.com")
     .credentials("SYSTEM", "password")
     .network_group("production")
+    .tls(TlsConfig.with_system_roots())
     .build())
 ```
 
@@ -122,6 +123,7 @@ conn = (ConnectionBuilder()
 Production-ready async connection pooling:
 
 ```python
+from pyhdb_rs import TlsConfig
 from pyhdb_rs.aio import ConnectionPoolBuilder
 
 pool = (ConnectionPoolBuilder()

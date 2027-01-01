@@ -22,6 +22,7 @@ async def basic_async_connection() -> None:
         .port(30015)
         .credentials("SYSTEM", "password")
         .database("SYSTEMDB")
+        .tls(TlsConfig.with_system_roots())
         .build()
     )
 
@@ -34,7 +35,7 @@ async def basic_async_connection() -> None:
 
 
 async def async_with_tls() -> None:
-    """Async connection with TLS configuration."""
+    """Async connection that trusts your own certificate authority."""
     print("\nAsync Connection with TLS")
     print("-" * 50)
 
@@ -42,7 +43,7 @@ async def async_with_tls() -> None:
         AsyncConnectionBuilder()
         .host("hana.example.com")
         .credentials("SYSTEM", "password")
-        .tls(TlsConfig.with_system_roots())
+        .tls(TlsConfig.from_directory("/etc/hana/certs"))
         .autocommit(True)
         .build()
     )

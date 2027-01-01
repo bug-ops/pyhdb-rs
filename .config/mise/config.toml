@@ -271,9 +271,9 @@ run = [
 ]
 
 [tasks."node:build"]
-description = "Install the locked npm dependencies and build the Node.js addon and package"
+description = "Install the locked npm dependencies and build the Node.js addon (dev profile) and package"
 dir = "{{config_root}}/node"
-run = ["npm ci", "npm run build"]
+run = ["npm ci", "npm run build:dev"]
 
 [tasks."lint:node"]
 description = "Biome and the type checks of the Node.js package (needs node:build)"

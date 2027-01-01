@@ -132,3 +132,7 @@ runs:
           ls -l dist
           exit 1
         fi
+    - name: Check the licenses in the wheels
+      shell: bash
+      working-directory: python
+      run: '"$(command -v python3 || command -v python)" ../.github/scripts/check-package-licenses.py dist/*.whl'

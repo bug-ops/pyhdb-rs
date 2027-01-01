@@ -31,7 +31,7 @@ related:
 5. **Decimal256 guard** (FR-009). After `SchemaMapper` and before the producer task starts, any `Decimal256` field gives a `ProgrammingError` naming the column and `floatingDecimalScale`.
 6. **Stream.** The producer task and its 4-batch channel are shared. Python keeps the blocking iterator, Node awaits. A chunk is encoded when it is requested. Bound: 4 queued batches, one being built, one being encoded (FR-005).
 7. **ESM only.** The Node 24 floor can `require()` ES modules, so there is no CommonJS build.
-8. **Own loader.** The generated napi loader falls back to unowned `pyhdb-rs-<platform>` npm names. Ours loads only the bundled `native/pyhdb-rs.<triple>.node` and names the platform when unsupported. On Linux it tries the musl binary, then the gnu one: glibc cannot load a musl addon, and detection through `process.report` needs an extra Deno permission. `package.json` stays `"private": true` and lists no `optionalDependencies`.
+8. **Own loader.** The generated napi loader falls back to unowned `pyhdb-rs-<platform>` npm names. Ours loads only the bundled `native/pyhdb-rs.<triple>.node` and names the platform when unsupported. On Linux it tries the musl binary, then the gnu one: glibc cannot load a musl addon, and detection through `process.report` needs an extra Deno permission. `pyhdb-rs` is one package holding all seven binaries and lists no `optionalDependencies`; moving to per-platform packages later needs no API change. `package.json` stays `"private": true` in the tree, where it stops a local `npm publish`; the release packing job removes the field before `npm pack`.
 
 ### Component Diagram
 
@@ -50,7 +50,7 @@ graph TD
 - `crates/hdbconnect-session` (new, `publish = false`): `error`, `runtime`, `url_parser`, `tls`, `connect_spec`, `session`, `statement`, `prepared_cache`, `params`, `target`, `temporal`, `refusal`, `arrow_params`, `procedure`, `stream`, `pool`. `init()` installs the `aws-lc-rs` provider and the panic hook once per process (worker threads load the addon again).
 - `crates/hdbconnect-py`: pyclasses, Python value conversion, exceptions, `future_into_py`, capsule export.
 - `crates/hdbconnect-node` (new, cdylib, `publish = false`): `connect`, `connection`, `result`, `pool`, `options`, `params`, `error`, `promise`.
-- `node/`: `src/`, `test/`, `test-types/`, `scripts/smoke.mjs`, `package.json`, `package-lock.json`, `.npmrc` (`min-release-age=7`), `biome.json`, `tsconfig.json`, `README.md`. Git-ignored: `native/`, `dist/`, `node_modules/`.
+- `node/`: `src/`, `test/`, `test-types/`, `scripts/smoke.mjs`, `scripts/standin.mjs`, `scripts/measure.mjs` (not packaged), `package.json`, `package-lock.json`, `.npmrc` (`min-release-age=7`), `biome.json`, `tsconfig.json`, `README.md`. Git-ignored: `native/`, `dist/`, `node_modules/`.
 - New workspace dependencies: `arrow-ipc` 60.1, `napi` 3.17 (no default features; `dyn-symbols`, `napi8`), `napi-derive` 3.8, `napi-build` 2.7. They enter the root manifest in the commit that adds `hdbconnect-node`, not earlier (`unused_workspace_dependencies` is denied).
 - npm development dependencies: `@napi-rs/cli`, `typescript`, `@biomejs/biome`, `@types/node@24` and both peers.
 
@@ -151,7 +151,8 @@ The IPC buffer of a chunk is allocated once, so it never grows: 1 KiB plus 512 b
 - Values are bound, procedure names are validated as identifiers, and driver panics are contained as `DataError` with file and line only.
 - The error for an unknown URL option quotes nothing from the URL, in Node and Python.
 - `audit:lockfiles` also audits `node/package-lock.json`; its job in `security.yml` installs Node.
-- npm publishing, and its classical registry signatures, are not part of this change.
+- Publishing (NFR-SEC-003): `pack-npm` builds and checks the tarball without `id-token`; `publish-npm` alone has `id-token: write`, downloads that tarball and runs `.github/scripts/publish-npm.sh`. Both publish gates and the environment are described in the spec.
+- npm signatures, provenance and the token request are classical (#609).
 
 ## 7. Testing Strategy
 
@@ -176,15 +177,16 @@ Targeted tests (the stand-in gets a `STALLFETCH` directive, whose first fetch is
 ### CI
 
 - `.config/mise`: `node = "24"`, `bun`, `deno`, a `node26` environment, refreshed locks; tasks `node:build`, `lint:node`, `test:node`, `test:node-runtimes`, added to `ci`, and `test:node-lowest-peers`.
-- `tool-drift.py` compares Node with the `node@24` line, not the newest one; `RELEASE_LINES` is changed by hand when the Node floor moves.
+- `tool-drift.py` reads every `.config/mise/mise*.lock` and compares each locked Node with the line of its own major, so there is no hand-kept list of release lines. It also reports an old tag of any `quay.io/pypa` image pinned under `.github/`; the pins live in `.github/scripts/build-in-image.sh`.
 - `ci.yml`, both jobs in `ci-gate`: `test-node` (ubuntu, macos, windows: build once, test on Node 24 and 26; lint, type check, Bun and Deno smoke tests and the lowest supported peers on ubuntu) and `build-node` (release build of the 7 targets).
-- Linux targets build in `manylinux_2_28` and `musllinux_1_2` containers on native runners through `build-linux-binary.sh`, extended with a package argument and the musl rustup checksums. musl needs `-C target-feature=-crt-static`. darwin-x64 is cross-built and not load-tested.
-- Also `dependabot.yml` (npm, 7-day cooldown), `labeler.yml`, `codecov.yml`. `release.yml` is unchanged; `publish-crates.sh` skips `publish = false` crates.
+- Linux targets build in `manylinux_2_28` and `musllinux_1_2` containers on native runners: `build-in-image.sh` selects the image and runs `build-linux-binary.sh`, extended with a package argument and the musl rustup checksums. CI and the release share one composite action, `.github/actions/build-node`. musl needs `-C target-feature=-crt-static`. darwin-x64 is cross-built and not load-tested.
+- Also `dependabot.yml` (npm, 7-day cooldown), `labeler.yml`, `codecov.yml`. `publish-crates.sh` skips `publish = false` crates.
+- `release.yml`: `verify-version` also compares the versions in `node/package.json` and `node/package-lock.json`; `build-node` builds the 7 targets without caches (the `aarch64-apple-darwin` leg also uploads the type declarations); `pack-npm` requires exactly the 7 binaries, packs, checks the license texts and imports the installed tarball; `publish-npm` is gated as in NFR-SEC-003. A manual run is a dry run that publishes nothing.
 - The formal CI jobs run because `Cargo.toml`, `Cargo.lock`, `ci.yml` and `.config/mise/*` are formal paths.
 
 ## 8. Performance Considerations
 
-The data path copies at least at encode and at decode; it is never described as zero-copy (NFR-PERF-001). Throughput and peak memory measurements belong to the publishing change.
+The data path copies at least at encode and at decode; it is never described as zero-copy (NFR-PERF-001). Throughput and peak memory are measured with `node/scripts/measure.mjs`; the results are in NFR-PERF-001.
 
 ## 9. Rollout Plan
 

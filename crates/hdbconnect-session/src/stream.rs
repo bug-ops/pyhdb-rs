@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 use std::task::Poll;
+use std::time::Duration;
 
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
@@ -129,6 +130,32 @@ pub enum Start {
     OnFirstRead,
 }
 
+/// What a release or close of the connection does to a fetch then in flight.
+///
+/// A dropped receiver alone never abandons a fetch: its connection is still in use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InFlight {
+    /// The fetch is finished first, however long the server takes.
+    Finish,
+    /// The fetch gets this long to finish. After that it is dropped and the session closed,
+    /// so a hung server does not keep a pool slot.
+    AbandonAfter(Duration),
+}
+
+impl InFlight {
+    /// Resolves once a fetch in flight is to be abandoned.
+    async fn expired(self, mut revoked: watch::Receiver<bool>) {
+        match self {
+            Self::Finish => std::future::pending().await,
+            Self::AbandonAfter(grace) => {
+                // An error means the sender is gone, which revokes too.
+                drop(revoked.wait_for(|revoked| *revoked).await);
+                tokio::time::sleep(grace).await;
+            }
+        }
+    }
+}
+
 /// What happens to the prepared statement behind a result once the task is done with it.
 #[derive(Debug)]
 pub enum ResultStatement {
@@ -152,8 +179,8 @@ impl ResultStatement {
 ///
 /// The task keeps [`CHANNEL_BUFFER_SIZE`](Self::CHANNEL_BUFFER_SIZE) batches ready. It
 /// stops, releasing the result set, when the receiver is dropped, the connection is closed
-/// or a pooled connection is released. A fetch in flight is finished first: it is never
-/// cancelled. Reading after the connection was closed or released fails.
+/// or a pooled connection is released. [`InFlight`] tells what then happens to a fetch in
+/// flight. Reading after the connection was closed or released fails.
 pub struct BatchReceiver {
     /// `None` marks a complete result; a channel closed without it was interrupted.
     receiver: mpsc::Receiver<Option<BatchResult>>,
@@ -178,14 +205,16 @@ impl BatchReceiver {
 
     /// Spawns the producer task; must be called inside a tokio runtime.
     ///
-    /// `guard` is dropped when the task has released the result set, so it tells a caller
-    /// when no database exchange of this result can be in flight any more.
+    /// `guard` is dropped when the task has released the result set. With
+    /// [`InFlight::Finish`] it tells a caller that no fetch of this result is in flight any
+    /// more.
     pub fn spawn(
         lease: SessionRef,
         result_set: InRuntime<ResultSet>,
         statement: Option<ResultStatement>,
         config: ReaderConfig,
         start: Start,
+        in_flight: InFlight,
         guard: impl Send + 'static,
     ) -> Result<Self, HanaError> {
         let (mut stream, schema) = BatchStream::new(&result_set, config)?;
@@ -217,9 +246,16 @@ impl BatchReceiver {
                 // stream.
                 let stop = || *revoked.borrow() || sender.is_closed();
                 let item = match lease.session().turn().await {
-                    Ok(_turn) => contain(stream.next_batch(&mut *result_set, stop))
-                        .await
-                        .unwrap_or_else(|e| Some(Err(e.into()))),
+                    Ok(_turn) => {
+                        // Boxed: the driver future is too large to be moved around by value.
+                        let fetch = Box::pin(contain(stream.next_batch(&mut *result_set, stop)));
+                        let abandon = in_flight.expired(revoked.clone());
+                        let Some(fetched) = lease.session().fetch_or_abandon(fetch, abandon).await
+                        else {
+                            break;
+                        };
+                        fetched.unwrap_or_else(|e| Some(Err(e.into())))
+                    }
                     Err(error) => Some(Err(error.into())),
                 };
                 if *revoked.borrow() || sender.is_closed() {
@@ -354,6 +390,22 @@ async fn send_unless_closed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_a_revocation_starts_the_clock_of_a_fetch_in_flight() {
+        const GRACE: Duration = Duration::from_millis(10);
+        const LONG: Duration = Duration::from_millis(200);
+        let (revoke, revoked) = watch::channel(false);
+        let abandon = |in_flight: InFlight| {
+            let expired = in_flight.expired(revoked.clone());
+            async move { tokio::time::timeout(LONG, expired).await.is_ok() }
+        };
+
+        assert!(!abandon(InFlight::AbandonAfter(GRACE)).await);
+        revoke.send_replace(true);
+        assert!(abandon(InFlight::AbandonAfter(GRACE)).await);
+        assert!(!abandon(InFlight::Finish).await);
+    }
 
     #[test]
     fn a_stream_error_reads_as_its_cause() {

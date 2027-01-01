@@ -17,6 +17,7 @@ use std::mem::DropGuard;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use hdbconnect_async::{Connection, HdbResult, HdbReturnValue, PreparedStatement, ResultSet, Row};
 use parking_lot::Mutex;
@@ -34,6 +35,10 @@ use crate::tls::TrustDir;
 
 /// Most rows one single-row fetch reads, so that most such fetches need no blocking call.
 const READ_AHEAD: usize = 256;
+/// Read timeout of the requests that clean up after an abandoned fetch.
+const ABANDONED_READ_TIMEOUT: Duration = Duration::from_secs(1);
+/// Most time spent waiting for the driver's connection lock to set it.
+const ABANDONED_LOCK_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// Rows of a result, one at a time.
 pub trait RowSource: Send {
@@ -368,6 +373,36 @@ impl Session {
         let reply = request.await;
         DropGuard::dismiss(abandoned);
         Ok(reply)
+    }
+
+    /// Await a fetch of a stream, giving up on it once `abandon` resolves.
+    ///
+    /// The caller holds the turn. Giving up drops the fetch, closes the session, whose next
+    /// request would otherwise get the reply left behind, and returns `None`.
+    pub(crate) async fn fetch_or_abandon<T>(
+        &self,
+        fetch: impl Future<Output = T>,
+        abandon: impl Future<Output = ()>,
+    ) -> Option<T> {
+        // Cloned first: a closed session has none to give.
+        let connection = self.connection().ok();
+        let reply = tokio::select! {
+            biased;
+            reply = fetch => Some(reply),
+            () = abandon => None,
+        };
+        if reply.is_none() {
+            // Dropping the result set sends a close request, which a hung server never
+            // answers. Setting the timeout takes the driver's connection lock, which such a
+            // request of another result may hold, hence the bound.
+            if let Some(connection) = connection {
+                let shorten = connection.set_read_timeout(Some(ABANDONED_READ_TIMEOUT));
+                // Best effort: the session is closed whether or not this worked.
+                drop(tokio::time::timeout(ABANDONED_LOCK_TIMEOUT, shorten).await);
+            }
+            self.close();
+        }
+        reply
     }
 
     /// The connection, configured for sending a statement, and the autocommit value it got.

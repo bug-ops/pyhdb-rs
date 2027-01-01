@@ -47,6 +47,8 @@ allow = [
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# A path-only dev-dependency on an unpublished crate has no version.
+allow-wildcard-paths = true
 highlight = "all"
 deny = [
     # No post-quantum key exchange; use aws-lc-rs.

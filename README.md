@@ -95,7 +95,7 @@ Now ask Claude: *"Show me the top 10 customers by revenue from VBAK/VBAP"* — i
 | Package | Use Case | Install |
 |---------|----------|---------|
 | [**pyhdb_rs**](python/README.md) | Python analytics, ETL pipelines, ML feature extraction | `pip install pyhdb_rs` |
-| [**pyhdb-rs for Node.js**](node/README.md) | TypeScript and JavaScript, Arrow results for Polars | not published yet, build from source |
+| [**pyhdb-rs for Node.js**](node/README.md) | TypeScript and JavaScript, Arrow results for Polars | `npm install pyhdb-rs` once a version is released, otherwise [build from source](node/README.md#build-from-source) |
 | [**hdbconnect-mcp**](crates/hdbconnect-mcp/README.md) | AI assistants, natural language queries, schema exploration | `cargo install hdbconnect-mcp` |
 | [**hdbconnect-arrow**](crates/hdbconnect-arrow/README.md) | Rust applications, custom Arrow integrations | `cargo add hdbconnect-arrow` |
 

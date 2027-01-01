@@ -21,14 +21,18 @@
   },
   "files": [
     "dist",
-    "native"
+    "native",
+    "LICENSE-APACHE",
+    "LICENSE-MIT"
   ],
   "napi": {
     "binaryName": "pyhdb-rs"
   },
   "scripts": {
     "build": "npm run build:native && npm run build:ts",
-    "build:native": "napi build --platform --manifest-path ../crates/hdbconnect-node/Cargo.toml --output-dir native --no-js --no-const-enum",
+    "build:dev": "npm run build:native:dev && npm run build:ts",
+    "build:native": "npm run build:native:dev -- --release",
+    "build:native:dev": "napi build --platform --manifest-path ../crates/hdbconnect-node/Cargo.toml --output-dir native --no-js --no-const-enum",
     "build:ts": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "lint": "biome check .",

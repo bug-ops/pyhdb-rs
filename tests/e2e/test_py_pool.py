@@ -77,6 +77,61 @@ asyncio.run(asyncio.wait_for(main(), 15))
     )
 
 
+def test_release_frees_the_slot_while_another_result_waits_to_close(standin: Server) -> None:
+    """The close request of the other result takes the driver's lock and is never answered."""
+    run(
+        standin.url,
+        """
+        async def main():
+            pool = aio.ConnectionPoolBuilder().url(URL).max_size(1).connection_timeout(3).build()
+            async with pool.acquire() as conn:
+                waiting = await conn.execute_arrow(
+                    "SELECT * FROM ROWS_100000", pyhdb_rs.ArrowConfig(batch_size=1000)
+                )
+                stalled = await conn.execute_arrow(
+                    "SELECT STALLFETCH FROM ROWS_100000", pyhdb_rs.ArrowConfig(batch_size=100000)
+                )
+                await asyncio.sleep(0.5)
+            async with pool.acquire() as conn:
+                assert await conn.is_valid()
+            for reader in (waiting, stalled):
+                try:
+                    await asyncio.wait_for(asyncio.to_thread(table, reader), 5)
+                except Exception as e:
+                    assert "returned to pool" in str(e), repr(e)
+                else:
+                    raise AssertionError("a released result was read to the end")
+
+        asyncio.run(asyncio.wait_for(main(), 20))
+        """,
+    )
+    assert len(standin.requests(MessageType.AUTHENTICATE)) == 2
+
+
+def test_close_ends_a_read_already_waiting_on_a_hung_fetch(standin: Server) -> None:
+    run(
+        standin.url,
+        """
+        async def main():
+            conn = await aio.connect(URL)
+            reader = await conn.execute_arrow(
+                "SELECT STALLFETCH FROM ROWS_100000", pyhdb_rs.ArrowConfig(batch_size=100000)
+            )
+            read = asyncio.create_task(asyncio.to_thread(table, reader))
+            await asyncio.sleep(0.5)
+            await conn.close()
+            try:
+                await asyncio.wait_for(read, 5)
+            except Exception as e:
+                assert "connection is closed" in str(e), repr(e)
+            else:
+                raise AssertionError("the hung fetch returned a complete result")
+
+        asyncio.run(asyncio.wait_for(main(), 20))
+        """,
+    )
+
+
 def test_connection_timeout_zero_is_rejected(standin: Server) -> None:
     run(
         standin.url,

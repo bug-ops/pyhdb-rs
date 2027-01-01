@@ -14,6 +14,7 @@ rollback is waiting for the server closes the connection: later calls on it rais
 Basic async usage (builder-first API)::
 
     import asyncio
+    from pyhdb_rs import TlsConfig
     from pyhdb_rs.aio import AsyncConnectionBuilder
     import polars as pl
 
@@ -21,6 +22,7 @@ Basic async usage (builder-first API)::
         conn = await (AsyncConnectionBuilder()
             .host("hana.example.com")
             .credentials("SYSTEM", "password")
+            .tls(TlsConfig.with_system_roots())
             .build())
 
         async with conn:

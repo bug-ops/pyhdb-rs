@@ -1,0 +1,60 @@
+name: Build Node.js addon
+description: >-
+  Build the release addon of one target into node/native/pyhdb-rs.<platform>.node. A Linux target
+  is built in its pypa image and loaded on a Node.js runtime image.
+
+inputs:
+  target:
+    description: Rust target triple.
+    required: true
+  cache:
+    description: Cache the Rust build (`true` or `false`); published binaries are built without.
+    required: false
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    - name: Build the addon in the image and load it on the runtime image
+      if: contains(inputs.target, 'linux')
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+      run: |
+        set -euo pipefail
+        case $TARGET in
+          x86_64-unknown-linux-gnu) platform=linux-x64-gnu runtime=node:24-slim ;;
+          aarch64-unknown-linux-gnu) platform=linux-arm64-gnu runtime=node:24-slim ;;
+          x86_64-unknown-linux-musl) platform=linux-x64-musl runtime=node:24-alpine ;;
+          aarch64-unknown-linux-musl) platform=linux-arm64-musl runtime=node:24-alpine ;;
+          *) echo "::error::no Node.js platform for $TARGET"; exit 1 ;;
+        esac
+        .github/scripts/build-in-image.sh "$TARGET" hdbconnect-node
+        addon=pyhdb-rs.$platform.node
+        mkdir -p node/native
+        cp "target/$TARGET/release/libhdbconnect_node.so" "node/native/$addon"
+        docker run --rm --network none -v "$PWD/node/native:/addon:ro" "$runtime" \
+          node -e 'process.dlopen({ exports: {} }, process.argv[1])' "/addon/$addon"
+    - uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3 # v1.3.0
+      if: ${{ !contains(inputs.target, 'linux') }}
+      with:
+        targets: ${{ inputs.target }}
+        cache: ${{ inputs.cache }}
+        cache-target: release
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+    - uses: ./.github/actions/setup-mise # zizmor: ignore[self-repository]
+      if: ${{ !contains(inputs.target, 'linux') }}
+      with:
+        install-args: node
+    - name: Build the addon
+      if: ${{ !contains(inputs.target, 'linux') }}
+      shell: bash
+      working-directory: node
+      env:
+        TARGET: ${{ inputs.target }}
+        MISE_EXEC_AUTO_INSTALL: "false"
+      run: |
+        set -euo pipefail
+        mise exec -- npm ci
+        mise exec -- npm run build:native -- --target "$TARGET" -- --locked

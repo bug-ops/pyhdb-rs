@@ -133,6 +133,7 @@ def multi_network_routing() -> None:
         .host("hana-ha.example.com")
         .credentials("SYSTEM", "password")
         .network_group("internal")
+        .tls(TlsConfig.with_system_roots())
         .build()
     )
 
@@ -142,6 +143,7 @@ def multi_network_routing() -> None:
         .host("hana-ha.example.com")
         .credentials("READONLY_USER", "password")
         .network_group("external")
+        .tls(TlsConfig.with_system_roots())
         .build()
     )
 
@@ -179,6 +181,7 @@ async def failover_simulation() -> None:
                 .host("hana-ha.example.com")
                 .credentials("SYSTEM", "password")
                 .network_group(network_group)
+                .tls(TlsConfig.with_system_roots())
                 .build()
             )
             await conn.close()

@@ -136,9 +136,25 @@ pub enum ConfigError {
     #[error("URL option {0} takes no value")]
     FlagWithValue(&'static str),
 
-    /// The `db` option of the connection URL is empty.
-    #[error("URL option db needs a value")]
-    EmptyDatabase,
+    /// A URL option that takes a value was given an empty one.
+    #[error("URL option {0} needs a value")]
+    EmptyValue(&'static str),
+
+    /// The connection URL holds an option that the server does not know.
+    #[error("unknown URL option")]
+    UnknownUrlOption,
+
+    /// The connection URL asks for a transport other than plain or TLS.
+    #[error("URL scheme must be hdbsql or hdbsqls")]
+    UrlScheme,
+
+    /// A TLS option was given for a connection without TLS.
+    #[error("TLS URL options require hdbsqls://")]
+    TlsOptionWithoutTls,
+
+    /// The URL asks both to verify the server certificate and not to verify it.
+    #[error("insecure_omit_server_certificate_check conflicts with trust anchor options")]
+    InsecureWithTrustAnchor,
 
     /// The connection URL holds an unencoded `#`.
     #[error("the connection URL has a fragment; write '#' as %23")]

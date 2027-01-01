@@ -43,6 +43,7 @@ cargo install --path .
 
 - A path in the HANA connection URL now selects that database (see [Tenant database](#tenant-database)); before, it was ignored. Check your URL, because this changes where the server reads and writes. A path that differs from `db`, an empty `db` and a `#` fragment stop the server.
 - `use_mozillas_root_certificates` and `insecure_omit_server_certificate_check` take no value other than `true`. A URL with, for example, `=false` switched the option on before and now stops the server.
+- The other URL options follow the rules of the Python client too (see [Connection URL](#connection-url)). `no_compression` and `client_locale_from_env` take no value other than `true`, `client_locale_from_env` now reads `LANG`, and an empty `network_group` or `client_locale` stops the server. So do an unknown option, a scheme other than `hdbsql` and `hdbsqls`, a TLS option on `hdbsql://`, and a `tls_certificate_env` variable without a PEM certificate, all at startup.
 - An unknown key in the config file stops the server.
 - `./hdbconnect-mcp.toml` in the working directory is no longer read: name the file with [`--config`](#configuration). The server warns when it finds one it does not read.
 - [`execute_sql`](#execute_sql) accepts only queries, also with `--no-read-only`, and refuses `NEXTVAL` and `FOR SHARE LOCK`.
@@ -152,19 +153,23 @@ hdbconnect-mcp --url "hdbsqls://host:39017?use_mozillas_root_certificates"
 
 HANA shows the sessions of the server as application `hdbconnect-mcp`, with its version. The application source of a session is the name of the tool that last used it.
 
+### Connection URL
+
+`hdbsql://host[:port][/database]` or, with TLS, `hdbsqls://host[:port][/database]`, read as the Python client reads it; without a port the server connects to 30015. The query takes `db`, `network_group` and `client_locale`, which need a value, `client_locale_from_env` (the locale in `LANG`) and `no_compression`, which take no value (`=true` is accepted), and the [TLS options](#tls-certificates). Any other option stops the server.
+
 ### Tenant database
 
 Name the database as the path of the URL (`hdbsqls://host:30013/TENANT`) or with `db=TENANT`, as with the Python client. If both are given and differ, or `db` is empty, the server does not start. It also refuses a URL with a fragment: write `#` as `%23`.
 
 ### TLS certificates
 
-An `hdbsqls://` URL verifies the server certificate, unless it carries `insecure_omit_server_certificate_check`: that option switches verification off, is meant for tests only and cannot be combined with the options below. Without an option it trusts the bundled Mozilla roots, as the Python client does; `use_mozillas_root_certificates` says the same explicitly. To trust your own certificate authority, add `tls_certificate_dir=<directory>` (PEM or DER files with the extension `.pem`, `.crt` or `.cer`) or `tls_certificate_env=<variable>` (a variable holding PEM text); the bundled roots are then trusted only if `use_mozillas_root_certificates` is given too. If the named sources hold no certificate and the bundled roots are not asked for, the server does not start. `use_mozillas_root_certificates` and `insecure_omit_server_certificate_check` take no value (`=true` is accepted); with any other value the server does not start.
+An `hdbsqls://` URL verifies the server certificate, unless it carries `insecure_omit_server_certificate_check`: that option switches verification off, is meant for tests only and cannot be combined with the options below. Without an option it trusts the bundled Mozilla roots, as the Python client does; `use_mozillas_root_certificates` says the same explicitly. To trust your own certificate authority, add `tls_certificate_dir=<directory>` (PEM or DER files with the extension `.pem`, `.crt` or `.cer`) or `tls_certificate_env=<variable>` (a variable holding PEM certificates); the bundled roots are then trusted only if `use_mozillas_root_certificates` is given too. A `tls_certificate_env` variable without a PEM certificate stops the server, as does a set of named sources that holds no certificate when the bundled roots are not asked for. `use_mozillas_root_certificates` and `insecure_omit_server_certificate_check` take no value (`=true` is accepted); with any other value the server does not start.
 
 ### Connection & Query
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--url` / `-u` | required | HANA connection URL (`hdbsqls://host:port[/database]`, see [Tenant database](#tenant-database) and [TLS certificates](#tls-certificates)); give the credentials with [`HANA_USER` and `HANA_PASSWORD_FILE`](#credentials) |
+| `--url` / `-u` | required | HANA connection URL (`hdbsqls://host[:port][/database]`, see [Connection URL](#connection-url)); give the credentials with [`HANA_USER` and `HANA_PASSWORD_FILE`](#credentials) |
 | `--row-limit` / `-l` | `10000` | Maximum rows per result; a tool call can lower it but not raise it |
 | `--pool-size` / `-p` | `4` | Database connection pool size |
 | `--query-timeout` | `30` | Query timeout in seconds |

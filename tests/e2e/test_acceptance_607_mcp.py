@@ -110,15 +110,19 @@ def test_option_the_python_client_accepts_is_accepted(
         assert client.result("ping")["status"] == "ok"
 
 
-@pytest.fixture
-def standin_on_default_port(tmp_path: Path) -> Iterator[conftest.Server]:
+def start_on_default_port(log: Path, *extra: str) -> Iterator[conftest.Server]:
     with socket.socket() as probe:
         probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             probe.bind(("127.0.0.1", DEFAULT_PORT))
         except OSError:
             pytest.skip(f"port {DEFAULT_PORT} is taken")
-    yield from conftest._start(tmp_path / "default.jsonl", "--port", str(DEFAULT_PORT))
+    yield from conftest._start(log, "--port", str(DEFAULT_PORT), *extra)
+
+
+@pytest.fixture
+def standin_on_default_port(tmp_path: Path) -> Iterator[conftest.Server]:
+    yield from start_on_default_port(tmp_path / "default.jsonl")
 
 
 @pytest.mark.parametrize("path", ["", "/TENANT"], ids=["bare", "database"])
@@ -144,16 +148,8 @@ def test_insecure_with_a_certificate_directory_is_refused(
 def tls_standin_on_default_port(
     tmp_path: Path, standin_certificates: conftest.Certificates
 ) -> Iterator[conftest.Server]:
-    with socket.socket() as probe:
-        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            probe.bind(("127.0.0.1", DEFAULT_PORT))
-        except OSError:
-            pytest.skip(f"port {DEFAULT_PORT} is taken")
-    yield from conftest._start(
+    yield from start_on_default_port(
         tmp_path / "default-tls.jsonl",
-        "--port",
-        str(DEFAULT_PORT),
         "--tls-cert",
         str(standin_certificates.server),
         "--tls-key",

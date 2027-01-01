@@ -78,6 +78,7 @@ updates:
       - "/"
       - "/.github/actions/setup-mise"
       - "/.github/actions/build-wheels"
+      - "/.github/actions/build-node"
     schedule:
       interval: weekly
       day: monday

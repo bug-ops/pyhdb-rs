@@ -153,7 +153,7 @@ Floating tags move after attestation, so `latest` never points at an unattested 
         "-v", "/absolute/path/to/hana-password:/run/secrets/hana-password:ro",
         "-e", "HANA_PASSWORD_FILE=/run/secrets/hana-password",
         "ghcr.io/bug-ops/hdbconnect-mcp:X.Y.Z"],
-      "env": { "HANA_URL": "hdbsql://host:39017", "HANA_USER": "REPORTING" }
+      "env": { "HANA_URL": "hdbsqls://host:39017", "HANA_USER": "REPORTING" }
     }
   }
 }
