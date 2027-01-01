@@ -88,12 +88,18 @@ impl ConnectTarget {
             return Err(ConfigError::UrlFragment.into());
         }
         let scheme = Scheme::parse(url.scheme())?;
-        let host = url
-            .host_str()
-            .ok_or_else(|| ConfigError::unusable(INVALID_URL, "missing host"))?;
+        // An IPv6 literal is bracketed in the URL; the driver takes the bare address,
+        // both for the socket and as the TLS server name.
+        let host = match url.host() {
+            Some(url::Host::Ipv6(address)) => address.to_string(),
+            _ => url
+                .host_str()
+                .ok_or_else(|| ConfigError::unusable(INVALID_URL, "missing host"))?
+                .to_string(),
+        };
         let mut params = ConnectParamsBuilder::new();
         params
-            .hostname(host)
+            .hostname(&host)
             .port(url.port().unwrap_or(DEFAULT_PORT));
         // The driver checks for missing credentials when it connects.
         if !url.username().is_empty() {
@@ -659,6 +665,13 @@ mod tests {
     }
 
     #[test]
+    fn an_ipv6_literal_reaches_the_driver_unbracketed() {
+        let params = params("hdbsqls://u:p@[::1]:1");
+        assert_eq!(params.get_hostname(), Some("::1"));
+        assert!(params.build().is_ok());
+    }
+
+    #[test]
     fn options_reach_the_driver_parameters() {
         let params = params(
             "hdbsql://u:p@h:1?network_group=g%20h&client_locale=en_US&no_compression=true\t\n ",
@@ -946,6 +959,7 @@ mod reader_parity {
             "hdbsql://u:p@h",
             "HDBSQL://u:p@h:39017/",
             "hdbsql://u:p@[::1]:1",
+            "hdbsqls://u:p@[::1]:1",
             "hdbsql://us%40er:p%40s+s%23@h/T1",
             "hdbsql://u:p@h?db=T1",
             "hdbsql://u:p@h/T1?db=T1",

@@ -206,10 +206,15 @@ impl ParsedConnectionUrl {
             url::Url::parse(url).map_err(|e| HanaError::interface(format!("invalid URL: {e}")))?;
         let scheme = ConnectScheme::parse(parsed.scheme())?;
 
-        let host = parsed
-            .host_str()
-            .ok_or_else(|| HanaError::interface("missing host in URL"))?
-            .to_string();
+        // An IPv6 literal is bracketed in the URL; the driver takes the bare address,
+        // both for the socket and as the TLS server name.
+        let host = match parsed.host() {
+            Some(url::Host::Ipv6(address)) => address.to_string(),
+            _ => parsed
+                .host_str()
+                .ok_or_else(|| HanaError::interface("missing host in URL"))?
+                .to_string(),
+        };
 
         let port = parsed.port().unwrap_or(DEFAULT_PORT);
 
@@ -276,6 +281,25 @@ mod tests {
     fn test_parse_tls_url() {
         let parsed = ParsedConnectionUrl::parse("hdbsqls://user:pass@host:30015").unwrap();
         assert_matches!(parsed.tls, Some(TlsMode::Verify(_)));
+    }
+
+    #[test]
+    fn test_parse_ipv6_host_drops_brackets() {
+        for literal in ["::1", "2001:db8::1"] {
+            let url = format!("hdbsqls://user:pass@[{literal}]:39017");
+            let parsed = ParsedConnectionUrl::parse(&url).unwrap();
+            assert_eq!(parsed.host, literal);
+            assert_eq!(parsed.port, 39017);
+            assert_matches!(parsed.tls, Some(TlsMode::Verify(_)));
+            let server_name = rustls::pki_types::ServerName::try_from(parsed.host);
+            assert!(
+                server_name.is_ok(),
+                "TLS rejects {literal:?} as a server name"
+            );
+        }
+        let parsed = ParsedConnectionUrl::parse("hdbsql://user:pass@[::1]").unwrap();
+        assert_eq!(parsed.host, "::1");
+        assert_eq!(parsed.port, DEFAULT_PORT);
     }
 
     #[test]
