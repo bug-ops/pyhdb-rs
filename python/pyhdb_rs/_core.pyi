@@ -49,12 +49,13 @@ class CursorHoldability:
 
     Example::
 
-        from pyhdb_rs import ConnectionBuilder, CursorHoldability
+        from pyhdb_rs import ConnectionBuilder, CursorHoldability, TlsConfig
 
         conn = (ConnectionBuilder()
             .host("hana.example.com")
             .credentials("SYSTEM", "password")
             .cursor_holdability(CursorHoldability.CommitAndRollback)
+            .tls(TlsConfig.with_system_roots())
             .build())
 
     Not an ``enum.Enum``: the class cannot be called, iterated or subscripted.
@@ -218,6 +219,7 @@ class ConnectionBuilder:
             .host("hana.example.com")
             .port(30015)
             .credentials("SYSTEM", "password")
+            .tls(TlsConfig.with_system_roots())
             .build())
 
         # TLS with custom certificates
@@ -417,6 +419,7 @@ class ConnectionBuilder:
                 .host("hana.example.com")
                 .credentials("SYSTEM", "password")
                 .application("OrderService", version="2.0.0", user="alice")
+                .tls(TlsConfig.with_system_roots())
                 .build())
         """
         ...
@@ -436,6 +439,7 @@ class ConnectionBuilder:
             conn = (ConnectionBuilder()
                 .host("localhost")
                 .credentials("user", "pass")
+                .tls(TlsConfig.with_system_roots())
                 .build())
         """
         ...
@@ -629,6 +633,7 @@ class AsyncConnectionBuilder:
                 .host("hana.example.com")
                 .credentials("SYSTEM", "password")
                 .application("OrderService", version="2.0.0", user="alice")
+                .tls(TlsConfig.with_system_roots())
                 .build())
         """
         ...
@@ -648,6 +653,7 @@ class AsyncConnectionBuilder:
             conn = await (AsyncConnectionBuilder()
                 .host("localhost")
                 .credentials("user", "pass")
+                .tls(TlsConfig.with_system_roots())
                 .build())
         """
         ...

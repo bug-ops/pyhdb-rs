@@ -1,9 +1,9 @@
 """Report pinned tools that are older than their newest eligible release, and fail when any is.
 
-Covers the versions locked in .config/mise/mise.lock, the mise version of the setup-mise action,
-the rustup and Rust versions of build-linux-binary.sh, the manylinux, BuildKit and SBOM scanner
-images of release.yml and the mcp-publisher version of fetch-mcp-publisher.sh. A release is
-eligible once it is as old as the Dependabot cooldown.
+Covers the versions locked in .config/mise/mise*.lock, the mise version of the setup-mise action,
+the rustup and Rust versions of build-linux-binary.sh, every quay.io/pypa image pinned under
+.github, the BuildKit and SBOM scanner images of release.yml and the mcp-publisher version of
+fetch-mcp-publisher.sh. A release is eligible once it is as old as the Dependabot cooldown.
 """
 
 from __future__ import annotations
@@ -24,12 +24,10 @@ ROOT: Final = Path(__file__).resolve().parents[2]
 COOLDOWN_DAYS: Final = 7
 # Python stays on the floor of requires-python; Lean follows the release that Aeneas is built with.
 PINNED_ON_PURPOSE: Final = frozenset({"lean", "python"})
-# Node.js stays on the oldest supported LTS line, whose releases are still followed.
-RELEASE_LINES: Final = {"node": "node@24"}
 BUILD_SCRIPT: Final = ".github/scripts/build-linux-binary.sh"
 RELEASE_WORKFLOW: Final = ".github/workflows/release.yml"
 PUBLISHER_SCRIPT: Final = ".github/scripts/fetch-mcp-publisher.sh"
-MANYLINUX_IMAGES: Final = ("manylinux_2_28_x86_64", "manylinux_2_28_aarch64")
+PYPA_IMAGE: Final = re.compile(r"quay\.io/pypa/([\w.]+):([\w.-]+)@sha256:")
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,11 +109,35 @@ def _newest_image_tag(image: str) -> str:
     return max(eligible, key=_order)
 
 
-def _locked_versions() -> dict[str, str]:
-    with (ROOT / ".config/mise/mise.lock").open("rb") as lock:
-        tools: dict[str, list[dict[str, object]]] = tomllib.load(lock)["tools"]
-    # One entry per platform variant is possible; all of them lock the same version.
-    return {tool: str(entries[0]["version"]) for tool, entries in tools.items()}
+def _locked_versions() -> list[tuple[str, str]]:
+    locked: set[tuple[str, str]] = set()
+    for path in (ROOT / ".config/mise").glob("mise*.lock"):
+        with path.open("rb") as lock:
+            tools: dict[str, list[dict[str, object]]] = tomllib.load(lock)["tools"]
+        locked.update(
+            (tool, str(entry["version"])) for tool, entries in tools.items() for entry in entries
+        )
+    return sorted(locked)
+
+
+def _release_line(tool: str, version: str) -> str:
+    # Each locked Node.js major is a supported line: follow its releases, not the newest major.
+    return f"{tool}@{version.partition('.')[0]}" if tool == "node" else tool
+
+
+def _pinned_images() -> list[tuple[str, str]]:
+    files = (
+        path
+        for path in (ROOT / ".github").rglob("*")
+        if path.is_file() and "__pycache__" not in path.parts
+    )
+    # A stray binary file, such as .DS_Store, must not stop the report.
+    texts = (path.read_text(encoding="utf-8", errors="replace") for path in files)
+    images = sorted({pin for text in texts for pin in PYPA_IMAGE.findall(text)})
+    if not images:
+        msg = "no quay.io/pypa pin under .github"
+        raise LookupError(msg)
+    return images
 
 
 def _pinned(path: str, pattern: str) -> str:
@@ -138,9 +160,9 @@ def _pins() -> list[Pin]:
         Pin(
             tool,
             pinned,
-            _output("mise", "latest", "--minimum-release-age", age, RELEASE_LINES.get(tool, tool)),
+            _output("mise", "latest", "--minimum-release-age", age, _release_line(tool, pinned)),
         )
-        for tool, pinned in _locked_versions().items()
+        for tool, pinned in _locked_versions()
         if tool not in PINNED_ON_PURPOSE
     ]
     rustup = Pin(
@@ -153,14 +175,7 @@ def _pins() -> list[Pin]:
         _pinned(BUILD_SCRIPT, r"^export RUSTUP_TOOLCHAIN=(\S+)$"),
         _newest_github_release("rust-lang/rust"),
     )
-    images = [
-        Pin(
-            image,
-            _pinned(RELEASE_WORKFLOW, rf"quay\.io/pypa/{image}:(\S+?)@sha256:"),
-            _newest_image_tag(image),
-        )
-        for image in MANYLINUX_IMAGES
-    ]
+    images = [Pin(image, tag, _newest_image_tag(image)) for image, tag in _pinned_images()]
     buildkit = Pin(
         "buildkit",
         _pinned(RELEASE_WORKFLOW, r"image=moby/buildkit:v(\S+?)@sha256:"),

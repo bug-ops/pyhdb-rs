@@ -14,6 +14,7 @@
 //!     .host("hana.example.com")
 //!     .port(30015)
 //!     .credentials("SYSTEM", "password")
+//!     .tls(TlsConfig.with_system_roots())
 //!     .build())
 //!
 //! # TLS with custom certificates
@@ -319,6 +320,7 @@ macro_rules! builder_methods {
 ///     .host("hana.example.com")
 ///     .port(30015)
 ///     .credentials("SYSTEM", "password")
+///     .tls(TlsConfig.with_system_roots())
 ///     .build())
 ///
 /// # TLS with custom certificates
@@ -357,6 +359,7 @@ builder_methods!(
     ///     conn = (ConnectionBuilder()
     ///         .host("localhost")
     ///         .credentials("user", "pass")
+    ///         .tls(TlsConfig.with_system_roots())
     ///         .build())
     ///     ```
     #[pyo3(text_signature = "(self)")]

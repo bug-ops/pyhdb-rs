@@ -27,6 +27,8 @@
 //! stream never looks like a shorter result.
 
 use std::sync::Arc;
+#[cfg(feature = "async")]
+use std::time::Duration;
 
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
@@ -37,7 +39,7 @@ use hdbconnect_session::session::Executed;
 use hdbconnect_session::session::{SlotHandle, no_result_set};
 #[cfg(feature = "async")]
 use hdbconnect_session::stream::{
-    BatchReceiver, BatchStream, ReaderConfig, ResultStatement, Start, StreamError,
+    BatchReceiver, BatchStream, InFlight, ReaderConfig, ResultStatement, Start, StreamError,
 };
 use parking_lot::Mutex;
 use pyo3::prelude::*;
@@ -47,6 +49,10 @@ use crate::error::PyHdbError;
 use crate::reader::export::{BoxedReader, export_capsule};
 #[cfg(feature = "async")]
 use crate::statement::single_result_set;
+
+/// How long a fetch may outlast the release or close of its connection.
+#[cfg(feature = "async")]
+const ABANDON_AFTER: Duration = Duration::from_secs(1);
 
 /// Streams Arrow `RecordBatches` from HANA result set.
 /// Implements `__arrow_c_stream__` for zero-copy transfer.
@@ -169,6 +175,7 @@ impl PyRecordBatchReader {
             statement.map(|statement| ResultStatement::Cached(Box::new(statement))),
             config,
             Start::Immediately,
+            InFlight::AbandonAfter(ABANDON_AFTER),
             (),
         )?;
         Ok(Self::from_reader(Box::new(AsyncStreamingReader(receiver))))

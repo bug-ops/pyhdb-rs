@@ -22,12 +22,13 @@ use pyo3::prelude::*;
 /// # Example
 ///
 /// ```python
-/// from pyhdb_rs import ConnectionBuilder, CursorHoldability
+/// from pyhdb_rs import ConnectionBuilder, CursorHoldability, TlsConfig
 ///
 /// conn = (ConnectionBuilder()
 ///     .host("hana.example.com")
 ///     .credentials("SYSTEM", "password")
 ///     .cursor_holdability(CursorHoldability.CommitAndRollback)
+///     .tls(TlsConfig.with_system_roots())
 ///     .build())
 /// ```
 #[pyclass(

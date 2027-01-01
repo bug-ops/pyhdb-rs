@@ -56,7 +56,7 @@ The data path is **not zero-copy**: it copies at least when the record batch is 
 - Browser and WebAssembly builds
 - An ORM-like or query-builder API
 - Writing from JavaScript DataFrames to HANA (first release)
-- Publishing to npm (a separate change; `package.json` stays private)
+- Per-platform npm packages and staged publishing: `pyhdb-rs` is one package with all seven binaries, published with a direct `npm publish` (#608, NFR-SEC-003)
 - Upstream changes to `nodejs-polars`
 - Changes to the behaviour of the Python API or the MCP server (the Python internals are refactored for FR-015). Two approved exceptions for the Python package: the error for an unknown connection URL option no longer names the option, and a very large batch size no longer aborts the process
 - Android and Windows arm64 builds
@@ -327,13 +327,30 @@ Credentials SHALL NOT appear in errors, logs, `util.inspect` output, string conv
 
 ### NFR-SEC-003
 
-Applies to publishing, which is not part of the first change.
+Releases SHALL be published from CI with npm trusted publishing (OIDC on GitHub-hosted runners), which generates provenance for public repositories. It needs npm CLI 11.5.1 or later and Node 22.14 or later (verified (registry/docs): `docs.npmjs.com/trusted-publishers`, read 2026-12-31). Actions stay pinned to commit SHAs. No publishing token is stored.
 
-Releases SHALL be published from CI with npm trusted publishing (OIDC on GitHub-hosted runners), which generates provenance for public repositories. It needs npm CLI 11.5.1 or later and Node 22.14 or later (verified (registry/docs): `docs.npmjs.com/trusted-publishers`). Actions stay pinned to commit SHAs.
+- The release uses a direct `npm publish`, not staged publishing (maintainer decision of 2026-12-31).
+- The publish job runs only for a stable tag and only while the repository variable `NPM_PUBLISH` is `true`. It uses the `npm` environment, and no other publish job or the GitHub release depends on it.
+- The job that can request the publishing token runs no `npm ci` and no build: it publishes the tarball packed by an earlier job.
+- A version already on the registry is not published again: the job warns and succeeds.
+- `package.json` in the tree stays `"private": true`; the packing job removes the field in the runner's checkout.
+
+Nothing has been published from CI. The name holds a placeholder only (verified (registry/docs), 2027-01-01; owner `bug-ops`). The environment, the trusted publisher and the variable are still to be set up (#625). The registry signatures, the provenance and the key exchange of the token request are classical (#609).
 
 ### NFR-PERF-001
 
-The number of copies on the result path SHALL be documented and the package SHALL NOT be described as zero-copy. Throughput and peak memory SHALL be measured before release (with publishing, not in the first change); no target is set because nothing has been measured.
+The number of copies on the result path SHALL be documented and the package SHALL NOT be described as zero-copy. Throughput and peak memory SHALL be measured before release; no target is set.
+
+Measured on 2026-12-31 (verified (local trial)) with `node/scripts/measure.mjs`: release addon (5.3 MB), Node 24.24.0, Apple M3 Pro, raw chunks, one `INT` column, median of the last three runs.
+
+| Rows | Rows/s | MB/s | Client CPU | Peak RSS |
+|------|--------|------|------------|----------|
+| 100 000 | 1 464 000 | 5.9 | 26 ms | 55.8 MB |
+| 1 000 000 | 1 018 000 | 4.1 | 251 ms | 61.1 MB |
+
+- The server is the Python stand-in on loopback, which bounds the throughput; there is no real SAP HANA, TLS or network. Client CPU time is the figure to compare.
+- A row is about 4 bytes, so MB/s says little about wide results. A run outside the repository with ten `NVARCHAR` columns of 100 characters and 100 000 rows gave about 218 000 rows/s, 226 MB/s, 136 ms CPU and 316 MB peak RSS: peak memory depends on row width.
+- Peak RSS is process-wide and only grows, so the second line includes the first.
 
 ### NFR-POR-001
 
@@ -437,7 +454,7 @@ Verified (registry/docs).
 
 - TLS to HANA would use `rustls` 0.23.49 with `aws-lc-rs` and `prefer-post-quantum`; `ring` is not in the active tree.
 - Known open gaps apply unchanged: server negotiation of X25519MLKEM768 is unverified (#353) and certificate signatures are classical (#397).
-- **New with npm publishing (existing risk, no post-quantum option found)**: npm registry signatures are ECDSA (`docs.npmjs.com/about-registry-signatures`) and provenance attestations are signed with classical ECDSA (same class as #538). A decision to publish should come with a tracked risk issue for this.
+- **New with npm publishing (existing risk, no post-quantum option found)**: npm registry signatures are ECDSA (`docs.npmjs.com/about-registry-signatures`) and provenance attestations are signed with classical ECDSA (same class as #538). The token request of trusted publishing negotiates classical X25519 only. Tracked in #609.
 - `cargo deny check advisories` passed; OSV returned no advisories for `nodejs-polars` 0.26.2, `apache-arrow` 21.2.0, `napi` 3.18.0, `arrow-ipc` 60.3.0 and `polars` 0.55.2.
 
 ## 7. Alternatives Considered
@@ -484,7 +501,7 @@ Verified (registry/docs).
 
 ### Ask First
 
-- Publishing any package or reserving a name on npm
+- Publishing any package, setting `NPM_PUBLISH`, or claiming another name on npm
 - Moving connection code out of `hdbconnect-py`
 - Adding a crate or a new CI release pipeline
 
@@ -505,7 +522,7 @@ Maintainer decisions of 2026-12-30.
 | OQ-2 | Support Node 22? | No; Node 24 is the floor |
 | OQ-3 | Build now, or only the phase 0 recipe? | Build the package now |
 | OQ-4 | First release scope? | Queries, DML, stored procedures, transactions and pooling; writing DataFrames stays out |
-| OQ-5 | Package name, Windows arm64? | `pyhdb-rs`, private until publishing; no Windows arm64 |
+| OQ-5 | Package name, Windows arm64? | `pyhdb-rs`, one package, claimed on npm with a placeholder; `private` in the tree only (NFR-SEC-003); no Windows arm64 |
 
 Also approved: refusing unknown option keys, the transaction API, `fetchSize` on `connect` and on the pool, `Pool.status`, `HanaError.serverCode`, `connectTimeoutMs`, the edit of the crate table in [[constitution]], and delivery as one pull request.
 

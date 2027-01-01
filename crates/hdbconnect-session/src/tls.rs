@@ -4,6 +4,7 @@
 //! is given to rustls unparsed (it expects DER), so every PEM source is decoded here and
 //! handed to the driver as a private directory of DER files (`TrustDir`).
 
+use std::env::VarError;
 use std::path::{Path, PathBuf};
 
 use parking_lot::Mutex;
@@ -68,9 +69,8 @@ impl TlsMode {
                     }
                 }
                 TrustSource::Environment(variable) => {
-                    let pem = std::env::var(variable).map_err(|e| {
-                        HanaError::interface(format!("environment variable {variable}: {e}"))
-                    })?;
+                    let pem =
+                        std::env::var(variable).map_err(|e| unreadable_variable(variable, &e))?;
                     anchors.extend(parse_pem(
                         pem.as_bytes(),
                         &format!("environment variable {variable}"),
@@ -98,9 +98,18 @@ impl TlsMode {
     }
 }
 
+/// Matched rather than shown: the text of `VarError` quotes a value that is not UTF-8.
+fn unreadable_variable(variable: &str, error: &VarError) -> HanaError {
+    let problem = match error {
+        VarError::NotPresent => "is not set",
+        VarError::NotUnicode(_) => "is not valid UTF-8",
+    };
+    HanaError::interface(format!("environment variable {variable} {problem}"))
+}
+
 /// All `CERTIFICATE` blocks of a PEM text; other block types are ignored.
 ///
-/// `origin` names the text in the error.
+/// `origin` names the text in the error, which never quotes it: it may hold a private key.
 ///
 /// # Examples
 ///
@@ -112,7 +121,8 @@ impl TlsMode {
 pub fn parse_pem(pem: &[u8], origin: &str) -> Result<Vec<CertificateDer<'static>>, HanaError> {
     let certificates = CertificateDer::pem_slice_iter(pem)
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| HanaError::interface(format!("invalid PEM in {origin}: {e}")))?;
+        // The parser's error quotes the text, so it is dropped.
+        .map_err(|_| HanaError::interface(format!("invalid PEM in {origin}")))?;
     if certificates.is_empty() {
         return Err(HanaError::interface(format!(
             "no PEM certificate in {origin}"
@@ -332,6 +342,41 @@ mod tests {
         assert_matches!(
             parse_pem(b"not a certificate", "test"),
             Err(e) if e.kind() == ErrorKind::Interface
+        );
+    }
+
+    #[test]
+    fn a_pem_error_names_the_source_and_never_the_text() {
+        for text in [
+            // Line breaks lost, replaced by spaces, or left as a literal `\n`.
+            "-----BEGIN PRIVATE KEY-----c2VjcmV0-----END PRIVATE KEY-----",
+            "-----BEGIN PRIVATE KEY----- c2VjcmV0 -----END PRIVATE KEY-----",
+            "-----BEGIN PRIVATE KEY-----\\nc2VjcmV0\\n-----END PRIVATE KEY-----",
+            // A cut header, a missing end and a body that is not base64.
+            "-----BEGIN PRIVATE KEY c2VjcmV0\n",
+            "-----BEGIN PRIVATE KEY-----\nc2VjcmV0\n",
+            "-----BEGIN CERTIFICATE-----\n!secret!\n-----END CERTIFICATE-----\n",
+        ] {
+            let message = parse_pem(text.as_bytes(), "test")
+                .unwrap_err()
+                .into_message();
+            assert!(
+                ["invalid PEM in test", "no PEM certificate in test"].contains(&message.as_str()),
+                "{text:?} gave {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_variable_error_never_shows_the_value() {
+        let message = |error| unreadable_variable("CA", &error).into_message();
+        assert_eq!(
+            message(VarError::NotPresent),
+            "environment variable CA is not set"
+        );
+        assert_eq!(
+            message(VarError::NotUnicode("secret".into())),
+            "environment variable CA is not valid UTF-8"
         );
     }
 

@@ -1,6 +1,5 @@
 //! Pool of HANA sessions shared by all tool calls.
 
-use std::borrow::Cow;
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::ops::Deref;
@@ -8,12 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use deadpool::managed::{self, Metrics, RecycleError, RecycleResult};
-use hdbconnect_async::{
-    ConnectParamsBuilder, Connection, ConnectionConfiguration, HdbError, IntoConnectParamsBuilder,
-};
-use percent_encoding::percent_decode_str;
+use hdbconnect_async::{Connection, ConnectionConfiguration, HdbError};
 use tracing::Instrument;
-use url::Url;
 
 use crate::trust::ConnectTarget;
 use crate::{ConfigError, Error};
@@ -176,10 +171,10 @@ impl managed::Manager for ConnectionManager {
     type Error = HdbError;
 
     async fn create(&self) -> Result<Connection, HdbError> {
-        let url = self.target.url().map_err(|e| HdbError::ConnParams {
+        let params = self.target.params().map_err(|e| HdbError::ConnParams {
             source: Box::new(e),
         })?;
-        let connection = Connection::new(connect_params(&url)?).await?;
+        let connection = Connection::new(params).await?;
         connection.set_application(APPLICATION).await;
         connection
             .set_application_version(env!("CARGO_PKG_VERSION"))
@@ -193,34 +188,6 @@ impl managed::Manager for ConnectionManager {
         }
         Ok(())
     }
-}
-
-/// Parameters for `url`; the driver would pass user and password on still percent-encoded.
-fn connect_params(url: &str) -> Result<ConnectParamsBuilder, HdbError> {
-    fn invalid(e: impl std::error::Error + Send + Sync + 'static) -> HdbError {
-        HdbError::ConnParams {
-            source: Box::new(e),
-        }
-    }
-    let url = Url::parse(url).map_err(invalid)?;
-    let user = percent_decode_str(url.username())
-        .decode_utf8()
-        .map_err(invalid)?
-        .into_owned();
-    let password = url
-        .password()
-        .map(|password| percent_decode_str(password).decode_utf8())
-        .transpose()
-        .map_err(invalid)?
-        .map(Cow::into_owned);
-    let mut params = url.into_connect_params_builder()?;
-    if !user.is_empty() {
-        params.dbuser(user);
-    }
-    if let Some(password) = password {
-        params.password(password);
-    }
-    Ok(params)
 }
 
 /// Make `aws-lc-rs` the process-wide rustls provider, with post-quantum key exchange.
@@ -246,15 +213,20 @@ pub fn install_crypto_provider() {
 
 /// Create the connection pool. No connection is opened yet.
 ///
-/// Certificates named by `tls_certificate_dir` or `tls_certificate_env` may be PEM or
-/// DER; they are read now. An `hdbsqls` URL that names no certificate source trusts the
-/// bundled Mozilla roots. A path such as `/TENANT` names the database, as `db` does.
+/// The URL is read as the Python client reads it. A URL without a port means port 30015.
+/// A path such as `/TENANT` names the database, as `db` does. Certificate files of
+/// `tls_certificate_dir` may be PEM or DER, and the variable of `tls_certificate_env`
+/// holds PEM; both are read now. An `hdbsqls` URL that names no certificate source trusts
+/// the bundled Mozilla roots. Unlike the Python client, the server takes a URL without a
+/// user name or password and refuses one with a fragment.
 ///
 /// # Errors
 ///
-/// [`Error::Config`] if a certificate source cannot be read or holds no certificate, a
-/// flag option has a value other than `true`, `db` is empty or contradicts the path, or
-/// the URL has a fragment.
+/// [`Error::Config`] if the URL cannot be read: a scheme other than `hdbsql` or
+/// `hdbsqls`, no host, a fragment, an unknown option, an option with an empty value, a
+/// flag option with a value other than `true`, `db` contradicting the path, a TLS option
+/// without `hdbsqls`, `insecure_omit_server_certificate_check` together with a trust
+/// anchor, or a certificate source that cannot be read or holds no certificate.
 ///
 /// # Examples
 ///
@@ -316,40 +288,9 @@ pub async fn close_pool(pool: &Pool) {
 
 #[cfg(test)]
 mod tests {
-    use hdbconnect_async::ServerCerts;
     use rustls::NamedGroup;
 
     use super::*;
-
-    #[test]
-    fn the_driver_accepts_a_bare_tls_url() {
-        let url = ConnectTarget::new("hdbsqls://u:p@localhost:30015/T1")
-            .unwrap()
-            .url()
-            .unwrap();
-        let params = connect_params(&url).unwrap();
-        assert_eq!(
-            params.get_server_certs(),
-            Some(&vec![ServerCerts::RootCertificates])
-        );
-        assert_eq!(params.get_dbname(), Some("T1"));
-    }
-
-    #[test]
-    fn credentials_reach_the_driver_unencoded() {
-        for password in ["p@ss:w/rd #?", "100%1", "a%41b", "ключ"] {
-            let config = crate::ConfigBuilder::new()
-                .connection_url("hdbsql://old@localhost:30015".parse().unwrap())
-                .credential_overrides(Some("us@%41r".into()), Some(password.into()))
-                .build()
-                .unwrap();
-            let params = connect_params(config.connection_url.as_str()).unwrap();
-            assert_eq!(params.get_dbuser(), Some("us@%41r"));
-            assert_eq!(params.get_password().unwrap().unsecure(), password);
-        }
-        let params = connect_params("hdbsql://u:p%40ss@localhost:30015").unwrap();
-        assert_eq!(params.get_password().unwrap().unsecure(), "p@ss");
-    }
 
     #[test]
     fn fetch_size_follows_the_row_limit_up_to_the_driver_default() {

@@ -81,6 +81,15 @@ cursor.execute("SELECT * FROM users WHERE id = ?", [user_id])
 cursor.execute(f"SELECT * FROM users WHERE id = {user_id}")
 ```
 
+## npm Package
+
+The release workflow can publish `pyhdb-rs` to npm with trusted publishing and provenance. Once a version is released, `npm audit signatures` checks both.
+
+Two post-quantum gaps remain open ([#609](https://github.com/bug-ops/pyhdb-rs/issues/609)):
+
+- The npm registry signatures and the provenance attestation are classical ECDSA only.
+- The publishing token comes from `token.actions.githubusercontent.com`, which offers only the classical X25519 key exchange.
+
 ## Container Image
 
 The release workflow publishes `ghcr.io/bug-ops/hdbconnect-mcp` and attests each image. Verify the origin of an image before you run it:

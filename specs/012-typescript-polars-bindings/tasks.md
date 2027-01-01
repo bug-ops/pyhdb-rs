@@ -17,7 +17,7 @@ related:
 > [!info] References
 > **Spec**: [[012-typescript-polars-bindings/spec|spec]]
 > **Plan**: [[012-typescript-polars-bindings/plan|plan]]
-> **Total tasks**: 10
+> **Total tasks**: 11
 
 ## Progress
 
@@ -31,6 +31,7 @@ related:
 - [ ] T007: Seven-target builds and runtime coverage (commit 6)
 - [x] T008: Documentation and changelog (commit 7)
 - [x] T009: Final verification
+- [ ] T010: npm publishing (#608)
 
 ## Dependency Graph
 
@@ -40,7 +41,7 @@ graph TD
     T004 --> T005 --> T006
     T004 --> T007
     T006 --> T008
-    T007 --> T008 --> T009
+    T007 --> T008 --> T009 --> T010
 ```
 
 ---
@@ -186,6 +187,25 @@ graph TD
 
 ---
 
+### T010: npm publishing
+
+**Context**: A later change than T000 to T009 (#608). Nothing has been published from CI.
+**Spec reference**: NFR-SEC-003, NFR-PERF-001
+**Acceptance criteria**:
+- [x] `release.yml` has `build-node`, `pack-npm` and `publish-npm`; `publish-npm` is gated by a stable tag and `NPM_PUBLISH`, and no other publish job or the GitHub release needs it
+- [x] `publish-npm.sh` skips a published version, publishes a missing one and fails on any other registry answer (tested offline with fake tools)
+- [x] The name `pyhdb-rs` is claimed on npm with a placeholder
+- [x] Throughput and peak memory measured and recorded in NFR-PERF-001
+- [x] A `release.yml` dry run on the branch is green, `pack-npm` included
+- [x] Tarball size recorded here: 19.5 MB packed, 44.0 MB unpacked, seven binaries (dry run of 2027-01-01)
+- [ ] Owner setup: `npm` environment, trusted publisher, `NPM_PUBLISH` (#625)
+- [ ] First release published, with provenance and an install check per platform (#625)
+**Dependencies**: T009
+**Files**: `.github/`, `node/`
+**Complexity**: medium
+
+---
+
 ## Implementation Notes
 
 - Commits 1 to 4 are sequential; T007 (commit 6) may run in parallel with T005 and T006 (commit 5).
@@ -194,7 +214,7 @@ graph TD
 
 ## Verification Results
 
-Local runs on macOS against the HANA stand-in. The CI workflow has never run, nothing was run against a real SAP HANA (SC-004 open), and nothing is published.
+Local runs on macOS against the HANA stand-in. The CI workflow has never run, nothing was run against a real SAP HANA (SC-004 open), and no release is published (npm holds a placeholder only).
 
 | Item | Result |
 |------|--------|

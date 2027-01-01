@@ -112,6 +112,8 @@ url = { workspace = true }
 [dev-dependencies]
 async-trait = { workspace = true }
 criterion = { workspace = true, features = ["async_tokio"] }
+# No version: cargo then strips the unpublished crate from the published manifest.
+hdbconnect-session = { path = "../hdbconnect-session" }
 parking_lot = { workspace = true }
 proptest = { workspace = true }
 tokio-test = { workspace = true }

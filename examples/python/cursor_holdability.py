@@ -6,7 +6,7 @@ boundaries using CursorHoldability.
 
 from typing import Any
 
-from pyhdb_rs import ConnectionBuilder, CursorHoldability
+from pyhdb_rs import ConnectionBuilder, CursorHoldability, TlsConfig
 
 
 def example_none() -> None:
@@ -19,6 +19,7 @@ def example_none() -> None:
         .host("hana.example.com")
         .credentials("SYSTEM", "password")
         .cursor_holdability(CursorHoldability.None_)
+        .tls(TlsConfig.with_system_roots())
         .build()
     )
 
@@ -53,6 +54,7 @@ def example_commit() -> None:
         .host("hana.example.com")
         .credentials("SYSTEM", "password")
         .cursor_holdability(CursorHoldability.Commit)
+        .tls(TlsConfig.with_system_roots())
         .build()
     )
 
@@ -92,6 +94,7 @@ def example_rollback() -> None:
         .host("hana.example.com")
         .credentials("SYSTEM", "password")
         .cursor_holdability(CursorHoldability.Rollback)
+        .tls(TlsConfig.with_system_roots())
         .build()
     )
 
@@ -123,6 +126,7 @@ def example_commit_and_rollback() -> None:
         .host("hana.example.com")
         .credentials("SYSTEM", "password")
         .cursor_holdability(CursorHoldability.CommitAndRollback)
+        .tls(TlsConfig.with_system_roots())
         .build()
     )
 
@@ -164,6 +168,7 @@ def example_large_result_set() -> None:
         .host("hana.example.com")
         .credentials("SYSTEM", "password")
         .cursor_holdability(CursorHoldability.CommitAndRollback)
+        .tls(TlsConfig.with_system_roots())
         .build()
     )
 

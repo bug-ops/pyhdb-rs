@@ -126,7 +126,7 @@ cargo clippy --workspace --all-features --all-targets -- -D warnings
 
 Local builds fail on warnings, as CI does (`.cargo/config.toml`). While iterating, relax this with `--config 'build.warnings="warn"'`.
 
-Cargo's own lints are also denied (`[workspace.lints.cargo]`): unused dependencies, unused workspace dependencies and crates that do not inherit the workspace lints. Give a new crate `[lints] workspace = true`.
+Cargo's own lints also fail a build (`[workspace.lints.cargo]`): unused dependencies, unused workspace dependencies and crates that do not inherit the workspace lints. Give a new crate `[lints] workspace = true`. Unused workspace dependencies are only a warning in the manifest, so that the Python source distribution, which ships three crates, still builds; `.cargo/config.toml` turns the warning into a failure in the repository.
 
 `mise run lint:clippy-features` checks each `hdbconnect-mcp` feature on its own, because every feature must build alone.
 
@@ -181,7 +181,7 @@ The same checks run as mise tasks: `mise run test:rust`, `mise run test:rust-py`
 `node/` holds the TypeScript layer, `crates/hdbconnect-node` the addon behind it. The tests run against the HANA stand-in of `tests/e2e`, so they need Python and the `openssl` CLI, but no database.
 
 ```bash
-mise run node:build          # npm ci, the addon and the TypeScript layer
+mise run node:build          # npm ci, the addon (dev profile) and the TypeScript layer
 mise run lint:node           # Biome and type checks
 mise run test:node           # node --test
 mise run test:node-runtimes  # smoke test on Bun and Deno
@@ -189,7 +189,9 @@ mise run test:node-runtimes  # smoke test on Bun and Deno
 
 `mise run test:node-lowest-peers` reads the output with the lowest supported `nodejs-polars` and `apache-arrow`; run `npm ci` in `node/` afterwards to get the locked versions back.
 
-`MISE_ENV=node26 mise run test:node` runs the tests on Node.js 26. After a change to the addon, `npm run build` in `node/` rebuilds it.
+`MISE_ENV=node26 mise run test:node` runs the tests on Node.js 26. After a change to the addon, `npm run build:dev` in `node/` rebuilds it; `npm run build` builds the optimized release addon.
+
+After `npm run build`, `node scripts/measure.mjs` in `node/` prints the throughput, client CPU time and peak memory of reading raw chunks from the stand-in.
 
 ### End-to-end tests
 
@@ -233,7 +235,7 @@ The other targets are `connection_url`, `tool_arguments` and `json_numbers`. Cre
 Some tests require a HANA instance. Set the connection via environment variable:
 
 ```bash
-export HANA_TEST_URI="hdbsql://user:pass@host:39017"
+export HANA_TEST_URI="hdbsqls://user:pass@host:39017"
 ```
 
 Python tests that require HANA are skipped when `HANA_TEST_URI` is not set.

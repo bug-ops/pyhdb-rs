@@ -22,7 +22,9 @@ unused_qualifications = "warn"
 [workspace.lints.cargo]
 missing_lints_inheritance = "deny"
 unused_dependencies = "deny"
-unused_workspace_dependencies = "deny"
+# Warn, not deny: the Python sdist ships this manifest with three crates, which leave most of the
+# table unused (#624). In the repository .cargo/config.toml, not in the sdist, denies warnings.
+unused_workspace_dependencies = "warn"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

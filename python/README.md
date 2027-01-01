@@ -193,12 +193,17 @@ The async API provides full async/await support with connection pooling.
 ```python
 import asyncio
 import polars as pl
+from pyhdb_rs import TlsConfig
 from pyhdb_rs.aio import AsyncConnectionBuilder
 
 
 async def main():
     conn = await (
-        AsyncConnectionBuilder().host("hana.example.com").credentials("USER", "PASSWORD").build()
+        AsyncConnectionBuilder()
+        .host("hana.example.com")
+        .credentials("USER", "PASSWORD")
+        .tls(TlsConfig.with_system_roots())
+        .build()
     )
 
     async with conn:
@@ -406,6 +411,7 @@ TLS uses `rustls` with the `aws-lc-rs` provider and prefers post-quantum key exc
 
 - `close()` disconnects and invalidates the connection's cursors and readers. Consume readers first.
 - Read a pooled connection's results inside the `acquire()` block. A reader fails once the connection is released.
+- In `pyhdb_rs.aio`, a fetch still running when a pooled connection is released, or a connection is closed, gets one second to finish; after that the session is closed, and a pool opens a new one.
 - A returned pooled connection is rolled back before it is lent again. Autocommit, the original schema, and the configured fetch size, LOB lengths and read timeout are restored.
 - Client info cannot be unset. A connection on which you called a `set_application*` method is discarded, so the pool reconnects for a later borrower.
 - Session state set by SQL statements, such as session variables, the isolation level and temporary tables, is not reset.

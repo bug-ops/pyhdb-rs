@@ -24,3 +24,6 @@ proptest = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+hdbconnect-session = { workspace = true }

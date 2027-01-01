@@ -156,6 +156,7 @@ class PartKind(IntEnum):
     CLIENT_INFO = 57
     PARAMETER_METADATA = 47
     RESULTSET_METADATA = 48
+    DB_CONNECT_INFO = 67
 
 
 class FunctionCode(IntEnum):
@@ -854,6 +855,10 @@ class Session:
                 return self._authenticate(request)
             case MessageType.CONNECT:
                 return self._connect()
+            case MessageType.DB_CONNECT_INFO:
+                # One boolean option, 4: the client is on the database it asked for.
+                body = struct.pack("<BBb", 4, TypeId.BOOLEAN, 1)
+                return FunctionCode.NIL, [_part(PartKind.DB_CONNECT_INFO, body)]
             case MessageType.DISCONNECT:
                 return FunctionCode.DISCONNECT, []
             case MessageType.COMMIT:

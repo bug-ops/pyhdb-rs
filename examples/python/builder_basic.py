@@ -4,7 +4,7 @@ This example demonstrates the fundamental usage of ConnectionBuilder
 for creating synchronous connections to SAP HANA.
 """
 
-from pyhdb_rs import ConnectionBuilder
+from pyhdb_rs import ConnectionBuilder, TlsConfig
 
 
 def main() -> None:
@@ -15,6 +15,7 @@ def main() -> None:
         .port(30015)
         .credentials("SYSTEM", "password")
         .database("SYSTEMDB")
+        .tls(TlsConfig.with_system_roots())
         .build()
     )
 

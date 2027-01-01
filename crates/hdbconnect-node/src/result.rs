@@ -13,7 +13,7 @@ use hdbconnect_session::pool::SessionRef;
 use hdbconnect_session::runtime::InRuntime;
 use hdbconnect_session::session::CheckedOut;
 use hdbconnect_session::stream::{
-    BatchReceiver, ReaderConfig, ResultStatement, Start, StreamError,
+    BatchReceiver, InFlight, ReaderConfig, ResultStatement, Start, StreamError,
 };
 use napi::bindgen_prelude::{Buffer, Env, Object};
 use napi_derive::napi;
@@ -98,6 +98,7 @@ pub fn results(
                 statement,
                 config.clone(),
                 start,
+                InFlight::Finish,
                 core.activity(),
             )?;
             Ok(QueryResult::new(core, receiver))
