@@ -196,8 +196,8 @@ graph TD
 - [x] `publish-npm.sh` skips a published version, publishes a missing one and fails on any other registry answer (tested offline with fake tools)
 - [x] The name `pyhdb-rs` is claimed on npm with a placeholder
 - [x] Throughput and peak memory measured and recorded in NFR-PERF-001
-- [ ] A `release.yml` dry run on the branch is green, `pack-npm` included
-- [ ] Tarball size recorded here: pending the dry run
+- [x] A `release.yml` dry run on the branch is green, `pack-npm` included
+- [x] Tarball size recorded here: 19.5 MB packed, 44.0 MB unpacked, seven binaries (dry run of 2027-01-01)
 - [ ] Owner setup: `npm` environment, trusted publisher, `NPM_PUBLISH` (#625)
 - [ ] First release published, with provenance and an install check per platform (#625)
 **Dependencies**: T009
