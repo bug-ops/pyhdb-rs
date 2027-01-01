@@ -54,8 +54,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A database in the URL path is used instead of being ignored; a contradicting or empty `db` is refused (#620)
   - A connection URL with a fragment is refused (#620)
 - **`hdbconnect-mcp`**
-  - Connection URL options follow the Python client's rules; unknown options, bad schemes, TLS options on `hdbsql://` and `insecure_omit_server_certificate_check` with a trust anchor are refused at startup; `client_locale_from_env` reads `LANG` (#PR)
-  - A `tls_certificate_env` variable without a PEM certificate stops the server; `ConfigError::EmptyDatabase` is replaced by `EmptyValue` and `create_pool` refuses an unreadable URL (#PR)
+  - Connection URL options follow the Python client's rules; unknown options, bad schemes, TLS options on `hdbsql://` and `insecure_omit_server_certificate_check` with a trust anchor are refused at startup; `client_locale_from_env` reads `LANG` (#631)
+  - A `tls_certificate_env` variable without a PEM certificate stops the server; `ConfigError::EmptyDatabase` is replaced by `EmptyValue` and `create_pool` refuses an unreadable URL (#631)
 
 ### Added
 
@@ -76,7 +76,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`hdbconnect-mcp`**: warning about an OTLP endpoint without a scheme (#587)
 - **`hdbconnect-mcp`**: releases publish the container image `ghcr.io/bug-ops/hdbconnect-mcp` for linux/amd64 and linux/arm64 with SBOM, provenance and attestation; the Kubernetes sample names it (#598)
 - **`hdbconnect-mcp`**: stable releases are listed in the MCP Registry as `io.github.bug-ops/hdbconnect-mcp` (#598)
-- **TypeScript**: releases can publish `pyhdb-rs` to npm, once the repository owner enables it (#PR)
+- **TypeScript**: releases can publish `pyhdb-rs` to npm, once the repository owner enables it (#631)
 
 ### Changed
 
@@ -126,14 +126,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`hdbconnect-arrow`**: string and binary builders allocate the next data buffer on the next append, which lowers peak memory (#606)
 - **CI**: `cargo deny` checks every shipped Linux target, and the tool drift report covers the BuildKit, SBOM scanner and `mcp-publisher` pins (#606)
 - **Docs**: the MCP, root README, release note, `server.json` and deploy sample URLs use `hdbsqls://` (#606)
-- **`hdbconnect-mcp`**: a connection URL without a port connects to 30015 (#PR)
-- **`pyhdb-rs`**: a `pyhdb_rs.aio` fetch still running when its connection is released or closed gets one second, then the session is closed and the pool slot is freed (#PR)
-- **Packaging**: the wheel, sdist and npm tarball ship both license texts (#PR)
-- **TypeScript**: `npm run build` builds the addon with the release profile (#PR)
-- **CI**: the tool drift check covers every build image pin and every mise lockfile (#PR)
-- **Examples**: builder examples connect with TLS; the comparison notebook encrypts `hdbcli` for an `hdbsqls://` URL (#PR)
-- **Security**: certificate errors of `pyhdb-rs`, `hdbconnect-mcp` and the TypeScript package no longer quote PEM text, which may hold a private key, or the value of the certificate variable (#PR)
-- **Packaging**: a wheel builds from the Python sdist (#PR)
+- **`hdbconnect-mcp`**: a connection URL without a port connects to 30015 (#631)
+- **`pyhdb-rs`**: a `pyhdb_rs.aio` fetch still running when its connection is released or closed gets one second, then the session is closed and the pool slot is freed (#631)
+- **Packaging**: the wheel, sdist and npm tarball ship both license texts (#631)
+- **TypeScript**: `npm run build` builds the addon with the release profile (#631)
+- **CI**: the tool drift check covers every build image pin and every mise lockfile (#631)
+- **Examples**: builder examples connect with TLS; the comparison notebook encrypts `hdbcli` for an `hdbsqls://` URL (#631)
+- **Security**: certificate errors of `pyhdb-rs`, `hdbconnect-mcp` and the TypeScript package no longer quote PEM text, which may hold a private key, or the value of the certificate variable (#631)
+- **Packaging**: a wheel builds from the Python sdist (#631)
 
 ## [0.7.0] - 2026-12-21
 
