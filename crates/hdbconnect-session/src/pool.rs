@@ -14,6 +14,9 @@
 //! A borrower may [`detach`] a session on which a database exchange does not end. Such a
 //! session is never lent again, and while as many of them as the pool size still run no
 //! replacement is opened, so open sessions stay below twice the pool size.
+//!
+//! A request still in flight when [`release`] ends the borrow gets the grace period of a
+//! fetch, then its session is closed and the slot is free again.
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -212,9 +215,11 @@ pub type PooledSlot = Arc<Mutex<Option<Arc<Lease>>>>;
 /// Start a borrow of `object` in `slot`, ending the one it still holds.
 pub fn lend(slot: &PooledSlot, object: PooledObject) {
     release(slot);
+    let released = watch::Sender::new(false);
+    object.session().lent_under(released.subscribe());
     *slot.lock() = Some(Arc::new(Lease {
         object: Mutex::new(Some(object)),
-        released: watch::Sender::new(false),
+        released,
     }));
 }
 
@@ -286,16 +291,7 @@ impl SessionRef {
     }
 
     pub(crate) fn revocation(&self) -> Revocation {
-        self.lease.as_ref().map_or_else(
-            || Revocation {
-                signal: self.session.closed_signal(),
-                reason: "connection is closed",
-            },
-            |lease| Revocation {
-                signal: lease.released.subscribe(),
-                reason: "connection returned to pool",
-            },
-        )
+        self.session.revocation()
     }
 }
 

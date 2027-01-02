@@ -143,8 +143,8 @@ pub enum InFlight {
 }
 
 impl InFlight {
-    /// Resolves once a fetch in flight is to be abandoned.
-    async fn expired(self, mut revoked: watch::Receiver<bool>) {
+    /// Resolves once a request in flight is to be abandoned.
+    pub(crate) async fn expired(self, mut revoked: watch::Receiver<bool>) {
         match self {
             Self::Finish => std::future::pending().await,
             Self::AbandonAfter(grace) => {
