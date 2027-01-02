@@ -6,7 +6,8 @@
 //!
 //! Statements, and the transaction control of async callers, run through
 //! [`Session::exchange`], one at a time. Dropping such a future before its round trip
-//! completes closes the session.
+//! completes closes the session. A request still in flight when its pooled connection is
+//! released gets the grace period of a fetch and is then abandoned the same way.
 //!
 //! Closing sets the `closed` signal first and then empties the session. Whoever stores a
 //! driver value re-reads the signal afterwards, so no value survives [`Session::close`].
@@ -27,9 +28,11 @@ use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard, watch};
 use crate::arrow_params::{ArrowParameterStream, BoundParameterStream};
 use crate::error::{HanaError, map_batch_error};
 use crate::params::{ParameterBatch, ParameterRow};
+use crate::pool::Revocation;
 use crate::prepared_cache::{CacheStatistics, PreparedStatementCache, StatementCache};
 use crate::runtime::{InRuntime, block_on};
 use crate::statement::{RowCounts, StatementOutcome, total_row_count};
+use crate::stream::InFlight;
 use crate::target::ParameterType;
 use crate::tls::TrustDir;
 
@@ -39,6 +42,8 @@ const READ_AHEAD: usize = 256;
 const ABANDONED_READ_TIMEOUT: Duration = Duration::from_secs(1);
 /// Most time spent waiting for the driver's connection lock to set it.
 const ABANDONED_LOCK_TIMEOUT: Duration = Duration::from_millis(100);
+/// How long a request may outlast the release or close of its connection, as a fetch may.
+const ABANDON_GRACE: Duration = Duration::from_secs(1);
 
 /// Rows of a result, one at a time.
 pub trait RowSource: Send {
@@ -286,6 +291,9 @@ pub fn no_result_set() -> HanaError {
 #[derive(Debug)]
 pub struct Session {
     closed: watch::Sender<bool>,
+    /// Release signal of the pool lease the session is lent under; `None` for a session of
+    /// its own, which is revoked when it is closed.
+    lease_released: Mutex<Option<watch::Receiver<bool>>>,
     connection: Mutex<Option<InRuntime<Connection>>>,
     /// `None` when statement caching is disabled.
     cache: Option<Mutex<StatementCache>>,
@@ -311,6 +319,7 @@ impl Session {
     ) -> Arc<Self> {
         Arc::new(Self {
             closed: watch::Sender::new(false),
+            lease_released: Mutex::new(None),
             connection: Mutex::new(Some(InRuntime::new(connection))),
             cache: cache_size.map(|capacity| Mutex::new(PreparedStatementCache::new(capacity))),
             autocommit: AtomicBool::new(true),
@@ -355,13 +364,19 @@ impl Session {
     ///
     /// The round trips of a session run one at a time. Dropping the returned future while
     /// `request` is in flight closes the session: its reply would otherwise answer the next
-    /// request.
+    /// request. A request still in flight when its pooled connection is returned, or its
+    /// session of its own is closed, gets the grace period of a fetch; after that it is
+    /// dropped and the session closed the same way.
     ///
     /// # Errors
     ///
-    /// An operational error on a closed session. What `request` returns is passed on as is.
+    /// An operational error on a closed session, or when the connection was returned to the
+    /// pool before the server answered. What `request` returns is passed on as is.
     pub async fn exchange<T>(&self, request: impl Future<Output = T>) -> Result<T, HanaError> {
         let _turn = self.turn().await?;
+        let revocation = self.revocation();
+        // Cloned first: a closed session has none to give.
+        let connection = self.connection().ok();
         // Declared after the turn, so that the session is closed before the next one starts.
         let abandoned = DropGuard::new(self, |session| {
             // A panic of the driver unwinds through here too; it is reported as `DataError`
@@ -370,7 +385,17 @@ impl Session {
                 session.close();
             }
         });
-        let reply = request.await;
+        let abandon = InFlight::AbandonAfter(ABANDON_GRACE).expired(revocation.signal.clone());
+        let reply = tokio::select! {
+            biased;
+            reply = request => Some(reply),
+            () = abandon => None,
+        };
+        let Some(reply) = reply else {
+            self.abandon_connection(connection).await;
+            DropGuard::dismiss(abandoned);
+            return Err(HanaError::operational(revocation.reason));
+        };
         DropGuard::dismiss(abandoned);
         Ok(reply)
     }
@@ -392,17 +417,23 @@ impl Session {
             () = abandon => None,
         };
         if reply.is_none() {
-            // Dropping the result set sends a close request, which a hung server never
-            // answers. Setting the timeout takes the driver's connection lock, which such a
-            // request of another result may hold, hence the bound.
-            if let Some(connection) = connection {
-                let shorten = connection.set_read_timeout(Some(ABANDONED_READ_TIMEOUT));
-                // Best effort: the session is closed whether or not this worked.
-                drop(tokio::time::timeout(ABANDONED_LOCK_TIMEOUT, shorten).await);
-            }
-            self.close();
+            self.abandon_connection(connection).await;
         }
         reply
+    }
+
+    /// Close the session after giving up on a request in flight.
+    ///
+    /// Dropping the driver future sends a close request, which a hung server never answers.
+    /// Setting the timeout takes the driver's connection lock, which such a request of
+    /// another result may hold, hence the bound.
+    async fn abandon_connection(&self, connection: Option<InRuntime<Connection>>) {
+        // Best effort: the session is closed whether or not this worked.
+        if let Some(connection) = connection {
+            let shorten = connection.set_read_timeout(Some(ABANDONED_READ_TIMEOUT));
+            drop(tokio::time::timeout(ABANDONED_LOCK_TIMEOUT, shorten).await);
+        }
+        self.close();
     }
 
     /// The connection, configured for sending a statement, and the autocommit value it got.
@@ -476,6 +507,26 @@ impl Session {
     /// Signal that fires when the session is closed.
     pub(crate) fn closed_signal(&self) -> watch::Receiver<bool> {
         self.closed.subscribe()
+    }
+
+    /// Watch the release signal of the pool lease the session is lent under.
+    pub(crate) fn lent_under(&self, released: watch::Receiver<bool>) {
+        *self.lease_released.lock() = Some(released);
+    }
+
+    /// The revocation signal: the release of the pool lease the session is lent under, or
+    /// the close of a session of its own.
+    pub(crate) fn revocation(&self) -> Revocation {
+        self.lease_released.lock().as_ref().map_or_else(
+            || Revocation {
+                signal: self.closed_signal(),
+                reason: "connection is closed",
+            },
+            |released| Revocation {
+                signal: released.clone(),
+                reason: "connection returned to pool",
+            },
+        )
     }
 
     /// Release every driver handle; the disconnect is sent once running calls finish.
